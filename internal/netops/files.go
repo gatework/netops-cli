@@ -2,6 +2,7 @@ package netops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,26 @@ import (
 	"github.com/gatework/netops/store/disk"
 	"github.com/gatework/netops/term"
 )
+
+var (
+	errBackupArtifact = errors.New("批次中没有可核验的设备配置备份")
+	errBackupIdentity = errors.New("备份设备的 ID、管理地址、平台或视图不一致")
+)
+
+func (a artifact) configuration(run runResult) bool {
+	if a.Purpose != "" {
+		return a.Purpose == configurationArtifact
+	}
+	// Older reports identify the product through the producing operation.
+	switch strings.ReplaceAll(run.Operation, " ", ".") {
+	case "backup.run", "backup.save", "backup.tftp", "backup.remote", "deploy.apply":
+		return true
+	case "collect":
+		return len(run.Backups) > 0 && len(run.Receipts) == 0
+	default:
+		return false
+	}
+}
 
 func readArtifact(ctx context.Context, root, host string) ([]byte, artifact, device.Device, error) {
 	st, err := store.Open(root)
@@ -33,12 +54,14 @@ func readArtifact(ctx context.Context, root, host string) ([]byte, artifact, dev
 	var dev device.Device
 	for _, row := range doc.Result.Targets {
 		if row.Device.Mgmt.String() == host || row.Device.ID == host {
+			if dev.Mgmt.IsValid() {
+				return nil, artifact{}, device.Device{}, errBackupIdentity
+			}
 			dev = row.Device
-			break
 		}
 	}
 	for _, a := range doc.Result.Artifacts {
-		if a.Device == dev.ID && a.Durable {
+		if dev.Mgmt.IsValid() && a.Device == dev.ID && a.Durable && a.configuration(doc.Result) {
 			body, e := st.Read(ctx, a.Path, 64<<20)
 			if e != nil {
 				return nil, a, dev, e
@@ -49,7 +72,7 @@ func readArtifact(ctx context.Context, root, host string) ([]byte, artifact, dev
 			return body, a, dev, nil
 		}
 	}
-	return nil, artifact{}, dev, fmt.Errorf("no durable artifact")
+	return nil, artifact{}, dev, errBackupArtifact
 }
 func (r Runtime) files(ctx context.Context, action string, o options, host string) error {
 	if action == "export" {
@@ -62,9 +85,12 @@ func (r Runtime) files(ctx context.Context, action string, o options, host strin
 	if e != nil {
 		return e
 	}
-	b, bb, _, e := readArtifact(ctx, o.to, host)
+	b, bb, other, e := readArtifact(ctx, o.to, host)
 	if e != nil {
 		return e
+	}
+	if store.DeviceKey(dev, dev.Labels["view"]) != store.DeviceKey(other, other.Labels["view"]) {
+		return errBackupIdentity
 	}
 	changed := aa.SHA256 != bb.SHA256
 	var comparison any = struct {

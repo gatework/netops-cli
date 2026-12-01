@@ -173,17 +173,35 @@ func TestExecRejectsWriteBeforeDial(t *testing.T) {
 }
 func TestScriptThresholdDoesNotStartRemainingDevices(t *testing.T) {
 	d := &fakeDialer{s: &fakeSession{failWrite: true}}
-	r, _, _ := testRuntime(t, d)
+	r, out, _ := testRuntime(t, d)
 	r.Source = inventory.Static{Records: []device.Device{testDevice("1"), testDevice("2"), testDevice("3")}}
 	script := filepath.Join(t.TempDir(), "cmds")
 	if e := os.WriteFile(script, []byte("configure terminal\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if code := r.Run(t.Context(), []string{"deploy", "apply", "--script", script, "--parallel", "1", "--stop-after-failures", "1", "--yes", "--quiet"}); code != 1 {
+	if code := r.Run(t.Context(), []string{"deploy", "apply", "--script", script, "--parallel", "1", "--stop-after-failures", "1", "--yes", "--quiet", "--json"}); code != 1 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 1 {
 		t.Fatalf("opened %d", d.opened)
+	}
+	var doc struct {
+		Result struct {
+			Targets []target
+			Batch   struct{ Counts map[string]int }
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	counts := doc.Result.Batch.Counts
+	if counts["failed"] != 1 || counts["skipped"] != 2 || len(doc.Result.Targets) != 3 {
+		t.Fatalf("batch counts %v, targets %v", counts, doc.Result.Targets)
+	}
+	for i, status := range []string{"failed", "skipped", "skipped"} {
+		if doc.Result.Targets[i].Status != status {
+			t.Fatalf("target %d: got %q, want %q", i, doc.Result.Targets[i].Status, status)
+		}
 	}
 }
 func TestArtifactTamperingIsRejected(t *testing.T) {
@@ -191,7 +209,7 @@ func TestArtifactTamperingIsRejected(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	r := runResult{Targets: []target{{Device: testDevice("1")}}, Artifacts: []artifact{{Device: "1", Path: "config.txt", SHA256: strings.Repeat("0", 64), Bytes: 3, Durable: true}}}
+	r := runResult{Operation: "backup.run", Targets: []target{{Device: testDevice("1")}}, Artifacts: []artifact{{Device: "1", Path: "config.txt", SHA256: strings.Repeat("0", 64), Bytes: 3, Durable: true}}}
 	if _, e = st.WriteJSON(t.Context(), "report.json", map[string]any{"schema": "netops/v1", "generated": time.Now(), "result": r}); e != nil {
 		t.Fatal(e)
 	}

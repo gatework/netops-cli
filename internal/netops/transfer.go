@@ -223,7 +223,7 @@ func (r Runtime) transferOne(ctx context.Context, dev device.Device, d ops.Diale
 			return v, e
 		}
 		mu.Lock()
-		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: filepath.ToSlash(rel), Bytes: v.Archive.Bytes, SHA256: v.Archive.SHA256, Durable: true, Kind: info.Format})
+		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: filepath.ToSlash(rel), Bytes: v.Archive.Bytes, SHA256: v.Archive.SHA256, Durable: true, Kind: info.Format, Purpose: configurationArtifact})
 		mu.Unlock()
 	}
 	return v, err

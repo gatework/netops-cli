@@ -154,7 +154,7 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	return err
 }
 func backupArtifact(r backup.FileReceipt) artifact {
-	return artifact{Device: r.Identity.ID, Path: r.Path, Bytes: r.Bytes, SHA256: string(r.Digest), Durable: r.Durable, Kind: r.Format, ObservedAt: r.Finished}
+	return artifact{Device: r.Identity.ID, Path: r.Path, Bytes: r.Bytes, SHA256: string(r.Digest), Durable: r.Durable, Kind: r.Format, Purpose: configurationArtifact, ObservedAt: r.Finished}
 }
 
 func (r Runtime) reuseConfigurations(ctx context.Context, ds []device.Device, runs string, maxAge time.Duration, st *store.Store, result *runResult, receipts map[string]backup.FileReceipt) ([]device.Device, error) {
@@ -205,7 +205,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 	if o.maxAge > 0 {
 		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
 	}
-	req := ops.RefreshRequest{Devices: ds, Dimensions: []evidence.Dimension{"commands"}, Probes: ops.CommandSet{"commands": commands}, Dialer: d, Snapshots: snap, Workers: s.Parallel, Timeout: s.Timeout, Policy: policy, Now: r.Now}
+	req := ops.RefreshRequest{Devices: ds, Dimensions: []evidence.Dimension{"commands"}, Probes: ops.CommandSet{"commands": commands}, Dialer: d, Snapshots: snap, RequireIdentity: true, Workers: s.Parallel, Timeout: s.Timeout, Policy: policy, Now: r.Now}
 	data, err := r.collectRuntime(ctx, req, "采集设备回显")
 	result.Batch, result.Receipts = data.Rounds, data.Receipts
 	result.Success = err == nil && len(data.Receipts) == len(ds)
@@ -262,7 +262,7 @@ func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Devic
 	if err == nil {
 		err = snapshot.WriteDir(ctx, filepath.Join(st.Root(), dev.Mgmt.String()), c)
 	}
-	a := artifact{Device: dev.ID, Path: name, Bytes: len(body), SHA256: string(evidence.DigestOf(body)), Durable: rec.Durable, Kind: "text", ObservedAt: c.RecordedAt()}
+	a := artifact{Device: dev.ID, Path: name, Bytes: len(body), SHA256: string(evidence.DigestOf(body)), Durable: rec.Durable, Kind: "text", Purpose: commandArtifact, ObservedAt: c.RecordedAt()}
 	return a, err
 }
 
@@ -297,7 +297,7 @@ func (r Runtime) deploy(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	rep, err := batch.Run(ctx, ds, batch.Options[scriptResult]{Workers: s.Parallel, Timeout: s.Timeout, Events: batchEvents[scriptResult](r), Task: func(ctx context.Context, dev device.Device) (v scriptResult, err error) {
 		if o.stopAfter > 0 && failed.Load() >= int64(o.stopAfter) {
 			v.Skipped = true
-			return v, nil
+			return v, batch.ErrSkipped
 		}
 		cmds, ok := scripts[dev.Platform]
 		if !ok {
@@ -305,7 +305,7 @@ func (r Runtime) deploy(ctx context.Context, ds []device.Device, d ops.Dialer, s
 		}
 		if len(cmds) == 0 {
 			v.Skipped = true
-			return v, nil
+			return v, batch.ErrSkipped
 		}
 		op, ce := d.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
 			return scriptSession(ctx, session, cmds, o, dev, st, &v, &mu, result)
@@ -358,7 +358,7 @@ func scriptSession(ctx context.Context, session ops.Session, cmds []string, o op
 		}
 		rec, e := st.Write(ctx, filename(dev, ".txt"), []byte(text))
 		mu.Lock()
-		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: filename(dev, ".txt"), Bytes: len(text), SHA256: string(evidence.DigestString(text)), Durable: rec.Durable, Kind: "text"})
+		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: filename(dev, ".txt"), Bytes: len(text), SHA256: string(evidence.DigestString(text)), Durable: rec.Durable, Kind: "text", Purpose: configurationArtifact})
 		mu.Unlock()
 		return e
 	}

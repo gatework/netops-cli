@@ -45,10 +45,12 @@ bin/netops collection status --exclude 'site=hq role=lab'
 `--script-for 平台=文件`。空行与 `#` 注释忽略，其余按设备 CLI 原样发送，
 没有本地 shell 解释。平台脚本优先于通用脚本。保存与备份按顺序进行，单设备阶段
 失败后停止。`--stop-after-failures` 达到阈值后阻止新设备启动，已启动设备继续。
-脚本仅记录已接受数量与保存回执，不宣称任意脚本已完成领域状态核验。
+未启动的设备在逐台结果和批次汇总中均记为 `skipped`。脚本记录已接受数量与保存回执。
 脚本下发默认关闭持久会话录像；凭据与敏感命令不进入诊断或报告。
 
 清单和拓扑查询默认读取已保存的数据。`inventory list --collect` 刷新清单来源。
+`collect --command … --max-age` 只复用同一设备 ID、管理地址、平台和视图的运行态证据。
+`backup export` 与 `backup diff` 核对配置备份的用途、字节数和摘要。比较两个批次还会核对设备身份与视图。
 `topology plan --collect` 读取所选设备的邻居及配置，`topology plan --snapshot DIR` 使用指定快照。
 拓扑 apply 在下发前重新采集并核对邻居与描述指纹，
 使用 netops change/ops.Deploy 和 journal；计划过期、接口不明确或 HA 不可写时拒绝。

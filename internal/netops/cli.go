@@ -74,6 +74,8 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 	if r.Now == nil {
 		r.Now = time.Now
 	}
+	output := ncli.CheckedWriter(r.Out)
+	r.Out = output
 	root := r.commands(ctx)
 	ncli.Configure(root)
 	root.SetArgs(args)
@@ -83,6 +85,10 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 	err := root.ExecuteContext(ctx)
 	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 		return term.ExitInterrupted
+	}
+	if output.Err() != nil {
+		_ = term.Printf(r.Err, "netops：无法写入输出：%v\n", output.Err())
+		return term.ExitError
 	}
 	if err == nil {
 		return term.ExitOK
@@ -104,6 +110,10 @@ type exitError struct{ code int }
 func (e *exitError) Error() string { return "命令未完成" }
 func safeError(err error) string {
 	switch {
+	case errors.Is(err, errBackupIdentity):
+		return errBackupIdentity.Error()
+	case errors.Is(err, errBackupArtifact):
+		return errBackupArtifact.Error()
 	case errors.Is(err, errCollectionConflict):
 		return errCollectionConflict.Error()
 	case errors.Is(err, errMissingInventory):

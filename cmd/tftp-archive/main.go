@@ -2,7 +2,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -15,17 +17,29 @@ import (
 func main() { os.Exit(run()) }
 func run() int {
 	f := flag.NewFlagSet("tftp-archive", flag.ContinueOnError)
+	var usage bytes.Buffer
+	f.SetOutput(&usage)
 	root := f.String("root", "", "专用 TFTP 接收目录（绝对路径）")
 	version := f.Bool("version", false, "显示协议版本")
 	recoverFile := f.String("recover", "", "停妥全部上传后，人工解除该文件的隔离")
 	if e := f.Parse(os.Args[1:]); e != nil {
+		if errors.Is(e, flag.ErrHelp) {
+			if _, err := usage.WriteTo(os.Stdout); err != nil {
+				return 1
+			}
+			return 0
+		}
+		_, _ = usage.WriteTo(os.Stderr)
 		return 2
 	}
 	if *version {
-		fmt.Println("tftp-archive protocol", archive.Version)
+		if _, err := fmt.Fprintln(os.Stdout, "tftp-archive protocol", archive.Version); err != nil {
+			return 1
+		}
 		return 0
 	}
 	if *root == "" {
+		f.SetOutput(os.Stderr)
 		f.PrintDefaults()
 		return 2
 	}

@@ -48,7 +48,13 @@ type artifact struct {
 	SHA256     string    `json:"sha256"`
 	Durable    bool      `json:"durable"`
 	Kind       string    `json:"kind,omitempty"`
+	Purpose    string    `json:"purpose,omitempty"`
 }
+
+const (
+	configurationArtifact = "configuration"
+	commandArtifact       = "command_output"
+)
 
 func (r Runtime) execute(ctx context.Context, group, action string, o options, args []string) error {
 	if err := ctx.Err(); err != nil {

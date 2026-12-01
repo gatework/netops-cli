@@ -50,11 +50,19 @@ func selectedDevice(ctx context.Context, sel device.Selector, d device.Device, r
 		// damaged command evidence is reported against that host.
 		return d, sel.Match(d), ctx.Err()
 	}
+	if !matchesCapture(c, d) {
+		return d, sel.Match(d), nil
+	}
 	alias := capture.PromptHostname(c.Prompt)
 	if d.Name == "" {
 		d.Name = alias
 	}
 	return d, sel.MatchNames(d, alias), nil
+}
+
+// Portable legacy captures have no identity key.
+func matchesCapture(c capture.Capture, d device.Device) bool {
+	return c.DeviceKey == "" || c.DeviceKey == cache.DeviceKey(d, d.Labels["view"])
 }
 
 func topologyCommands(d device.Device, dim evidence.Dimension) []string {
@@ -178,6 +186,9 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 					code = failure.CodeIncomplete
 				}
 				err = failure.Wrap(code, "topology: read snapshot", err)
+			} else if !matchesCapture(c, dev) {
+				c = capture.Capture{}
+				err = failure.New(failure.CodeIncomplete, "topology: snapshot identity mismatch")
 			}
 			source := cache.SourceStored
 			if c.Empty() {
@@ -202,7 +213,7 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 	if o.maxAge > 0 {
 		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
 	}
-	req := ops.RefreshRequest{Devices: ds, Probes: probes, Dimensions: dims, Dialer: d, Snapshots: snaps, Policy: policy, Workers: s.Parallel, Timeout: s.Timeout, Now: r.Now}
+	req := ops.RefreshRequest{Devices: ds, Probes: probes, Dimensions: dims, Dialer: d, Snapshots: snaps, RequireIdentity: true, Policy: policy, Workers: s.Parallel, Timeout: s.Timeout, Now: r.Now}
 	req.Eligible = func(ctx context.Context, dev device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
 		_, err := neighborsFrom(ctx, c, dev.Platform)
 		eligible := map[evidence.Dimension]bool{"neighbors": err == nil}

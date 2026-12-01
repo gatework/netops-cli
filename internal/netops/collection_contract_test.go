@@ -258,6 +258,47 @@ func TestBackupDiffThresholdUsesReportedNormalizedChange(t *testing.T) {
 	}
 }
 
+func TestCollectionArtifactsStayWithTheirDeviceAndPurpose(t *testing.T) {
+	t.Parallel()
+	dialer := &fakeDialer{s: &fakeSession{text: "hostname lab\n"}}
+	r, out, stderr := testRuntime(t, dialer)
+	dev := testDevice("1")
+	collect := func(args ...string) string {
+		t.Helper()
+		r.Source = inventory.Static{Records: []device.Device{dev}}
+		out.Reset()
+		if code := r.Run(t.Context(), append([]string{"collect", "--quiet", "--json"}, args...)); code != 0 {
+			t.Fatal(code, stderr)
+		}
+		var doc struct{ Result runResult }
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc.Result.Directory
+	}
+	first := collect()
+	commands := []string{"--command", "show version", "--max-age", "1h"}
+	runtimeBatch := collect(commands...)
+	collect(commands...)
+	dev.ID = "replacement"
+	collect(commands...)
+	dev.Labels = map[string]string{"view": "second"}
+	collect(commands...)
+	second := collect()
+	if dialer.opened != 5 {
+		t.Fatalf("opened %d sessions, want 5", dialer.opened)
+	}
+	for _, args := range [][]string{
+		{"backup", "export", dev.Mgmt.String(), "--batch", runtimeBatch},
+		{"backup", "diff", dev.Mgmt.String(), "--from", first, "--to", second},
+	} {
+		out.Reset()
+		if code := r.Run(t.Context(), args); code != 1 || out.Len() != 0 {
+			t.Fatalf("%v: exit %d, stdout %q", args, code, out)
+		}
+	}
+}
+
 func TestCollectionStatusVerifiesBackupBytes(t *testing.T) {
 	t.Parallel()
 	d := &fakeDialer{s: &fakeSession{text: "hostname sw1\n"}}
