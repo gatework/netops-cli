@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gatework/net-connector/driver"
-	"github.com/gatework/net-connector/vendors"
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
@@ -32,12 +30,12 @@ import (
 // accounting to ops.Backup. Exact current bytes survive a later Close failure.
 type backupDialer struct {
 	ops.Dialer
-	save      bool
-	st        *store.Store
-	now       func() time.Time
-	mu        sync.Mutex
-	artifacts []artifact
-	progress  *backupProgress
+	save     bool
+	st       *store.Store
+	now      func() time.Time
+	mu       sync.Mutex
+	receipts []backup.FileReceipt
+	progress *backupProgress
 }
 type backupSession struct {
 	ops.Session
@@ -76,10 +74,9 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 		d.progress.stage(dev, backupStore, time.Now())
 		pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		rel := filename(dev, ".txt")
-		receipt, err := d.st.Write(pc, rel, []byte(wrapped.text))
+		receipt, err := backup.Save(pc, d.st, dev, []byte(wrapped.text), d.now(), cache.SourceCollected)
 		d.mu.Lock()
-		d.artifacts = append(d.artifacts, artifact{Device: dev.ID, Path: rel, Bytes: len(wrapped.text), SHA256: string(evidence.DigestString(wrapped.text)), Durable: receipt.Durable, Kind: "text", ObservedAt: d.now().UTC()})
+		d.receipts = append(d.receipts, receipt)
 		d.mu.Unlock()
 		op = errors.Join(op, err)
 	}
@@ -117,15 +114,14 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	}
 	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details || o.save)
 	adapted := &backupDialer{Dialer: d, save: o.save, st: st, progress: display.stages, now: r.Now}
-	rep, err := ops.Backup(ctx, ops.BackupRequest{Devices: live, Dialer: adapted, Archive: ar, Workers: s.Parallel, Timeout: s.Timeout, Events: display.events, Dialect: dialect, Command: configReadCommand, Now: r.Now})
+	rep, err := ops.Backup(ctx, ops.BackupRequest{Devices: live, Dialer: adapted, Archive: ar, Workers: s.Parallel, Timeout: s.Timeout, Events: display.events, Dialect: dialect, Now: r.Now})
 	if display.close != nil {
 		err = errors.Join(err, display.close(rep.Results))
 	}
 	result.Batch = rep.Summary()
-	result.Artifacts = append(result.Artifacts, adapted.artifacts...)
-	artifacts := map[string]artifact{}
-	for _, a := range adapted.artifacts {
-		artifacts[a.Device] = a
+	for _, receipt := range adapted.receipts {
+		result.Artifacts = append(result.Artifacts, backupArtifact(receipt))
+		outcomes[receipt.Identity.ID] = receipt
 	}
 	result.Success = !rep.Failed() && err == nil
 	for _, x := range rep.Results {
@@ -134,12 +130,10 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 			code = string(failure.CodeCancelled)
 		}
 		updateTarget(result, x.Device.ID, string(x.State), code)
-		row := backup.FileReceipt{Selection: backup.Target(x.Device), Status: "failed", Code: code, Source: cache.SourceUnavailable}
-		if x.State == batch.StateSucceeded {
-			a := artifacts[x.Device.ID]
-			row.Status, row.Source, row.Format, row.Path, row.Bytes, row.Digest, row.Finished = "backed_up", cache.SourceCollected, "text", a.Path, a.Bytes, evidence.Digest(a.SHA256), a.ObservedAt
+		if x.State != batch.StateSucceeded {
+			outcomes[x.Device.ID] = backup.FileReceipt{Selection: backup.Target(x.Device), Status: "failed", Code: code, Source: cache.SourceUnavailable}
 		}
-		outcomes[x.Device.ID] = row
+
 	}
 	valid := 0
 	for _, dev := range ds {
@@ -159,20 +153,8 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	}
 	return err
 }
-func configReadCommand(dev device.Device) string {
-	drv, err := vendors.Builtin().Lookup(dev.Platform)
-	if err != nil {
-		return ""
-	}
-	reader, ok := driver.As[driver.ConfigReader](drv)
-	if !ok {
-		return ""
-	}
-	steps := reader.ConfigSteps()
-	if len(steps) == 0 {
-		return ""
-	}
-	return steps[0].Text
+func backupArtifact(r backup.FileReceipt) artifact {
+	return artifact{Device: r.Identity.ID, Path: r.Path, Bytes: r.Bytes, SHA256: string(r.Digest), Durable: r.Durable, Kind: r.Format, ObservedAt: r.Finished}
 }
 
 func (r Runtime) reuseConfigurations(ctx context.Context, ds []device.Device, runs string, maxAge time.Duration, st *store.Store, result *runResult, receipts map[string]backup.FileReceipt) ([]device.Device, error) {
@@ -200,7 +182,7 @@ func (r Runtime) reuseConfigurations(ctx context.Context, ds []device.Device, ru
 		if err != nil {
 			return nil, err
 		}
-		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: rec.Path, Bytes: rec.Bytes, SHA256: string(rec.Digest), Durable: true, Kind: "text", ObservedAt: at})
+		result.Artifacts = append(result.Artifacts, backupArtifact(rec))
 		receipts[dev.ID] = rec
 		updateTarget(result, dev.ID, "succeeded", "")
 	}
