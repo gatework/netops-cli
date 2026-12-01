@@ -1,0 +1,19 @@
+declared:
+  - ./cmd/netops
+  - ./cmd/tftp-archive
+  - ./internal/netops
+  - ./internal/archive
+
+rules:
+  - name: operator command only calls the CLI
+    packages: [./cmd/netops]
+    only_local: [./internal/netops]
+
+  - name: worker command only calls the archive protocol
+    packages: [./cmd/tftp-archive]
+    only_local: [./internal/archive]
+    deny: [github.com/gatework/net-connector/...]
+
+  - name: archive has no device conversation knowledge
+    packages: [./internal/archive]
+    deny: [./internal/netops, github.com/gatework/net-connector/...]
