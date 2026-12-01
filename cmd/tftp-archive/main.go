@@ -9,12 +9,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gatework/netops-cli/internal/archive"
 )
 
-func main() { os.Exit(run()) }
+func main() {
+	// A disconnected reader is an output error, including during a transfer.
+	signal.Ignore(syscall.SIGPIPE)
+	os.Exit(run())
+}
 func run() int {
 	f := flag.NewFlagSet("tftp-archive", flag.ContinueOnError)
 	var usage bytes.Buffer
