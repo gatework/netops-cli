@@ -176,7 +176,7 @@ func (r Runtime) transferOne(ctx context.Context, dev device.Device, d ops.Diale
 	if err != nil {
 		return v, err
 	}
-	perform := func() error {
+	perform := func(ctx context.Context) error {
 		op, ce := d.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
 			if o.save {
 				if err := session.Save(ctx); err != nil {
@@ -198,13 +198,13 @@ func (r Runtime) transferOne(ctx context.Context, dev device.Device, d ops.Diale
 		if fixed {
 			return v, failure.New(failure.CodeUnsupported, "export: fixed filename needs verification")
 		}
-		return v, perform()
+		return v, perform(ctx)
 	}
 	channel, err := r.archiveChannel(ctx, s.TFTP.Root, s, env)
 	if err != nil {
 		return v, err
 	}
-	defer channel.Close()
+	defer func() { err = errors.Join(err, channel.Close()) }()
 	local := filepath.Join(st.Root(), "transfers", store.Name(dev.ID))
 	v.Archive, err = (archiveclient.Client{Stream: channel, Validate: func(proof archiveclient.Receipt) error { return validateTransferProof(v.Receipt, proof, file) }}).Upload(ctx, runID, file, fixed, local, perform)
 	if v.Archive.LocalDurable {

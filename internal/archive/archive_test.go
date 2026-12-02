@@ -23,7 +23,19 @@ func TestTransactionRetainsServerArchiveAndCleansStaging(t *testing.T) {
 	c := Client{Stream: a}
 	defer a.Close()
 	local := t.TempDir()
-	receipt, err := c.Upload(context.Background(), "run1", "sw.cfg", false, local, func() error { return os.WriteFile(filepath.Join(root, "sw.cfg"), []byte("config\n"), 0600) })
+	var callbackDone <-chan struct{}
+	receipt, err := c.Upload(t.Context(), "run1", "sw.cfg", false, local, func(ctx context.Context) error {
+		callbackDone = ctx.Done()
+		if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+			return errors.New("upload callback needs an active deadline")
+		}
+		return os.WriteFile(filepath.Join(root, "sw.cfg"), []byte("config\n"), 0600)
+	})
+	select {
+	case <-callbackDone:
+	default:
+		t.Fatal("upload kept the callback context after completion")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +58,7 @@ func TestFixedNameFailedUploadQuarantines(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { defer b.Close(); done <- Serve(context.Background(), root, b, b) }()
 	c := Client{Stream: a}
-	_, err := c.Upload(context.Background(), "run1", "running-config.xml", true, t.TempDir(), func() error { return context.Canceled })
+	_, err := c.Upload(context.Background(), "run1", "running-config.xml", true, t.TempDir(), func(context.Context) error { return context.Canceled })
 	a.Close()
 	if err == nil {
 		t.Fatal("failure not reported")
@@ -106,7 +118,7 @@ func TestClientRejectsDigestMismatchWithoutCommit(t *testing.T) {
 		line, _ := r.ReadString('\n')
 		done <- line
 	}()
-	_, err := (Client{Stream: a}).Upload(context.Background(), "r", "x.cfg", false, t.TempDir(), func() error { return nil })
+	_, err := (Client{Stream: a}).Upload(context.Background(), "r", "x.cfg", false, t.TempDir(), func(context.Context) error { return nil })
 	_ = a.Close()
 	if err == nil {
 		t.Fatal("bad hash accepted")
@@ -134,7 +146,7 @@ func TestClientDoesNotAckDeviceEvidenceMismatch(t *testing.T) {
 	a, b := net.Pipe()
 	done := make(chan error, 1)
 	go func() { defer b.Close(); done <- Serve(context.Background(), root, b, b) }()
-	receipt, err := (Client{Stream: a, Validate: func(Receipt) error { return errors.New("device byte count mismatch") }}).Upload(context.Background(), "run", "x.cfg", true, t.TempDir(), func() error { return os.WriteFile(filepath.Join(root, "x.cfg"), []byte("body"), 0600) })
+	receipt, err := (Client{Stream: a, Validate: func(Receipt) error { return errors.New("device byte count mismatch") }}).Upload(context.Background(), "run", "x.cfg", true, t.TempDir(), func(context.Context) error { return os.WriteFile(filepath.Join(root, "x.cfg"), []byte("body"), 0600) })
 	_ = a.Close()
 	<-done
 	if err == nil || receipt.ServerVerified {
@@ -152,7 +164,7 @@ func TestFIFOStagingDoesNotBlockWorker(t *testing.T) {
 	go func() { defer b.Close(); done <- Serve(context.Background(), root, b, b) }()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err := (Client{Stream: a}).Upload(ctx, "r", "fifo.cfg", false, t.TempDir(), func() error { return unix.Mkfifo(filepath.Join(root, "fifo.cfg"), 0600) })
+	_, err := (Client{Stream: a}).Upload(ctx, "r", "fifo.cfg", false, t.TempDir(), func(context.Context) error { return unix.Mkfifo(filepath.Join(root, "fifo.cfg"), 0600) })
 	_ = a.Close()
 	if err == nil {
 		t.Fatal("FIFO accepted")

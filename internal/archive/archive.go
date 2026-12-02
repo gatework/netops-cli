@@ -78,6 +78,20 @@ func (w wire) receive() (frame, error) {
 	}
 	return f, nil
 }
+func (w wire) startUpload(run, file string, fixed bool) error {
+	if err := w.send(frame{Op: "prepare", Run: run, File: file, Fixed: fixed}); err != nil {
+		return err
+	}
+	f, err := w.receive()
+	if err != nil {
+		return err
+	}
+	if f.Op != "ready" {
+		return protocolError("not_ready")
+	}
+	return nil
+}
+
 func leaf(s string) bool {
 	return s != "" && s != "." && s != ".." && filepath.Base(s) == s && !strings.ContainsAny(s, "\\/\x00\r\n") && len(s) < 230
 }
@@ -308,29 +322,25 @@ func (c Client) Probe(ctx context.Context) error {
 
 // Upload invokes upload exactly once after ready and acknowledges only after a
 // matching body is durably committed locally. Failed transactions are not retried.
-func (c Client) Upload(ctx context.Context, run, file string, fixed bool, local string, upload func() error) (receipt Receipt, err error) {
+func (c Client) Upload(ctx context.Context, run, file string, fixed bool, local string, upload func(context.Context) error) (receipt Receipt, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = c.Stream.Close() })
 	defer stop()
 	w := wire{r: bufio.NewReaderSize(c.Stream, maxFrame+1), w: c.Stream}
-	if err = w.send(frame{Op: "prepare", Run: run, File: file, Fixed: fixed}); err != nil {
+	if err = w.startUpload(run, file, fixed); err != nil {
 		return receipt, err
 	}
-	f, err := w.receive()
-	if err != nil {
+	if err = ctx.Err(); err != nil {
 		return receipt, err
 	}
-	if f.Op != "ready" {
-		return receipt, protocolError("not_ready")
-	}
-	if err = upload(); err != nil {
+	if err = upload(ctx); err != nil {
 		return receipt, err
 	}
 	if err = w.send(frame{Op: "verify"}); err != nil {
 		return receipt, err
 	}
-	f, err = w.receive()
+	f, err := w.receive()
 	if err != nil {
 		return receipt, err
 	}
