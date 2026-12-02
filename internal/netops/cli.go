@@ -142,7 +142,7 @@ func (r Runtime) commands() *cobra.Command {
 	base := options{method: "cli", protocol: "scp", policy: "selected", sample: -1, nameMatch: "contains", modelMatch: "contains"}
 	root := &cobra.Command{Use: "netops", Short: "网络设备采集、备份、下发与拓扑管理", SilenceErrors: true, SilenceUsage: true, Args: cobra.NoArgs}
 	root.Long = "按设备清单采集配置和运行回显，核对备份，审阅并执行脚本或接口描述变更。"
-	root.Example = "  netops collect --select 192.0.2.10\n  netops collect --platform cisco_ios --command 'show version'\n  netops inventory list"
+	root.Example = "  netops collect --select 192.0.2.10\n  netops collect --platform cisco_ios --command 'show version'\n  netops inventory list\n  netops change --plan --kind deploy --script ntp.txt"
 	root.RunE = func(c *cobra.Command, _ []string) error { return c.Help() }
 
 	root.PersistentFlags().StringVar(&base.environment, "environment", "", "设备环境名称")
@@ -236,18 +236,27 @@ func bindAction(c *cobra.Command, o *options, group, action string) {
 		return
 	}
 	bindOptions(c, o, group)
-	if group == "inventory" || group == "topology" {
-		f.BoolVar(&o.acquire, "live", false, "联机读取")
-		f.BoolVar(&o.offline, "offline", false, "仅读取本地证据")
-		c.MarkFlagsMutuallyExclusive("live", "offline")
+	switch group {
+	case "topology":
+		bindTopologyEvidence(c, o)
+	case "inventory":
+		bindReadMode(c, o)
 	}
-	if group == "topology" {
-		ncli.CollectionFlags(f, &o.collect, &o.maxAge)
-		f.StringVar(&o.snapshot, "snapshot", "", "固定运行态快照 ID")
-		c.MarkFlagsMutuallyExclusive("snapshot", "live", "collect")
-		c.MarkFlagsMutuallyExclusive("offline", "collect")
-		c.MarkFlagsMutuallyExclusive("live", "max-age")
-	}
+}
+
+func bindReadMode(c *cobra.Command, o *options) {
+	c.Flags().BoolVar(&o.acquire, "live", false, "联机读取")
+	c.Flags().BoolVar(&o.offline, "offline", false, "仅读取本地证据")
+	c.MarkFlagsMutuallyExclusive("live", "offline")
+}
+
+func bindTopologyEvidence(c *cobra.Command, o *options) {
+	bindReadMode(c, o)
+	ncli.CollectionFlags(c.Flags(), &o.collect, &o.maxAge)
+	c.Flags().StringVar(&o.snapshot, "snapshot", "", "固定运行态快照 ID")
+	c.MarkFlagsMutuallyExclusive("snapshot", "live", "collect")
+	c.MarkFlagsMutuallyExclusive("offline", "collect")
+	c.MarkFlagsMutuallyExclusive("live", "max-age")
 }
 
 func (o options) withGlobals(base *options) options {
@@ -299,7 +308,7 @@ func bindOptions(c *cobra.Command, o *options, group string) {
 	f.BoolVar(&o.all, "all", false, "取消抽样限制")
 	f.IntVarP(&o.parallel, "parallel", "p", 0, "并发数量（1–500）")
 	f.IntVar(&o.sample, "sample", -1, "每平台抽样；0 不限制")
-	if group != "deploy" && c.Name() != "topology" {
+	if group != "deploy" {
 		f.StringVar(&o.directory, "collection-dir", "", "本工具采集与批次目录（含 latest 和 runs）")
 	}
 	f.StringVar(&o.inventory, "inventory", "", "静态清单文件")
@@ -338,12 +347,8 @@ func bindOptions(c *cobra.Command, o *options, group string) {
 		f.BoolVar(&o.backup, "backup", false, "下发后备份")
 		f.IntVar(&o.stopAfter, "stop-after-failures", 0, "达到失败数量后停止启动设备")
 	}
-	if group == "topology" && c.Name() == "topology" {
-		f.StringVar(&o.description, "description-format", "", "netops 描述模板")
-		f.BoolVar(&o.fullNames, "full-port-names", false, "保留完整端口名")
-		f.BoolVar(&o.lowercase, "lowercase-ports", false, "小写端口名")
-	}
 }
+
 func (r Runtime) settingsCommand(base *options) *cobra.Command {
 	group := settingcli.DocumentCommand(r.env(), func(ctx context.Context, doc bootstrap.SettingsFile) error {
 		s, _, err := r.loadDocument(ctx, *base, doc)

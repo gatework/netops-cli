@@ -118,61 +118,27 @@ func loadPlan(ctx context.Context, root, ref string) (reviewedPlan, error) {
 	return p, nil
 }
 
-func (r Runtime) changeCommand(base *options) *cobra.Command {
-	group := &cobra.Command{Use: "change", Short: "审阅、执行及复核设备变更"}
-	plan := &cobra.Command{Use: "plan", Short: "固定变更范围、设备操作和保存策略"}
-	for _, kind := range []string{"deploy", "topology"} {
-		o := *base
-		cmd := &cobra.Command{Use: kind, Short: groupDescription(kind), Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-			var err error
-			o.selection, err = ncli.DeviceSelector(c)
-			if err != nil {
-				return err
-			}
-			return r.issuePlan(c, kind, o.withGlobals(base))
-		}}
-		bindAction(cmd, &o, kind, "plan")
-		if kind == "topology" {
-			cmd.Flags().BoolVar(&o.save, "save", false, "核实接口描述后保存配置")
-		}
-		plan.AddCommand(cmd)
+func (r Runtime) showChange(c *cobra.Command, o options, ref string) error {
+	s, _, err := r.load(c.Context(), o)
+	if err != nil {
+		return err
 	}
-	show := &cobra.Command{Use: "show PLAN_ID|ATTEMPT_ID", Short: "离线查看已审计划或指定执行回执", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
-		s, _, err := r.load(c.Context(), *base)
+	root := r.changeRoot(s)
+	if evidence.Digest(ref).Valid() {
+		p, err := loadPlan(c.Context(), root, ref)
 		if err != nil {
 			return err
 		}
-		root := r.changeRoot(s)
-		if evidence.Digest(args[0]).Valid() {
-			p, err := loadPlan(c.Context(), root, args[0])
-			if err != nil {
-				return err
-			}
-			return printReview(c, p.review(evidence.Digest(args[0])))
-		}
-		j, a, err := readAttempt(c.Context(), root, args[0])
-		if err != nil {
-			return err
-		}
-		if err = a.lastVerification(c.Context(), root, j); err != nil {
-			return err
-		}
-		return printAttempt(c, a)
-	}}
-	var confirm string
-	apply := &cobra.Command{Use: "apply PLAN_ID", Short: "按已审摘要执行并保存独立回执", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
-		if !evidence.Digest(args[0]).Valid() {
-			return fmt.Errorf("%w: 请指定完整计划摘要", ncli.ErrUsage)
-		}
-		if err := ncli.ConfirmDigest(evidence.Digest(args[0]), confirm); err != nil {
-			return err
-		}
-		return r.runChange(c, *base, args[0], false)
-	}}
-	apply.Flags().StringVar(&confirm, "confirm", "", "已审阅的完整计划摘要")
-	verify := &cobra.Command{Use: "verify ATTEMPT_ID", Short: "从原执行回执核对设备状态", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error { return r.runChange(c, *base, args[0], true) }}
-	group.AddCommand(plan, show, apply, verify)
-	return group
+		return printReview(c, "show", p.review(evidence.Digest(ref)))
+	}
+	j, a, err := readAttempt(c.Context(), root, ref)
+	if err != nil {
+		return err
+	}
+	if err = a.lastVerification(c.Context(), root, j); err != nil {
+		return err
+	}
+	return printAttempt(c, "show", a)
 }
 
 func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
@@ -240,7 +206,7 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if _, err = st.Write(ctx, "plans/"+string(id)+".json", b); err != nil {
 		return err
 	}
-	return printReview(c, p.review(id))
+	return printReview(c, "plan."+kind, p.review(id))
 }
 
 func reviewTopologyTargets(result *runResult) (int, bool) {
@@ -264,9 +230,9 @@ func reviewTopologyTargets(result *runResult) (int, bool) {
 	return ready, undecided
 }
 
-func printReview(c *cobra.Command, v review) error {
+func printReview(c *cobra.Command, action string, v review) error {
 	if enabled, _ := c.Flags().GetBool("json"); enabled {
-		return ncli.WriteCommandResult(c, v, nil)
+		return ncli.WriteResult(c.OutOrStdout(), "netops.change."+action+".v1", v, nil)
 	}
 	w := c.OutOrStdout()
 	if err := term.Printf(w, "计划 %s  %s  环境 %s  并发 %d  保存 %t  备份 %t  停止阈值 %d  策略 %s\n", v.Digest, v.Kind, cmp.Or(v.Environment, "default"), v.Parallel, v.Save, v.Backup, v.StopAfter, v.Policy); err != nil {
@@ -314,10 +280,17 @@ type attemptSummary struct {
 	State string `json:"state"`
 }
 
+func validAttemptID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	raw, err := hex.DecodeString(id)
+	return err == nil && hex.EncodeToString(raw) == id
+}
+
 func readAttempt(ctx context.Context, root, id string) (*journal.Attempt, attemptSummary, error) {
 	var a attemptSummary
-	raw, err := hex.DecodeString(id)
-	if err != nil || len(raw) != 16 || hex.EncodeToString(raw) != id {
+	if !validAttemptID(id) {
 		return nil, a, fmt.Errorf("%w: 需要 32 位执行 ID", ncli.ErrUsage)
 	}
 	j, err := journal.OpenAttempt(ctx, root, id)
@@ -367,9 +340,9 @@ func (a *attemptSummary) lastVerification(ctx context.Context, root string, j *j
 	return nil
 }
 
-func printAttempt(c *cobra.Command, a attemptSummary) error {
+func printAttempt(c *cobra.Command, action string, a attemptSummary) error {
 	if enabled, _ := c.Flags().GetBool("json"); enabled {
-		return ncli.WriteCommandResult(c, a, nil)
+		return ncli.WriteResult(c.OutOrStdout(), "netops.change."+action+".v1", a, nil)
 	}
 	if err := term.Printf(c.OutOrStdout(), "执行 %s  计划 %s  状态 %s\n", a.ID, a.Plan, a.State); err != nil {
 		return err

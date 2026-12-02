@@ -23,12 +23,15 @@ import (
 func issueTestPlan(t *testing.T, r Runtime, out *bytes.Buffer, kind string, args ...string) string {
 	t.Helper()
 	out.Reset()
-	args = append([]string{"change", "plan", kind, "--quiet", "--json"}, args...)
+	args = append([]string{"change", "--plan", "--kind", kind, "--quiet", "--json"}, args...)
 	if code := r.Run(t.Context(), args); code != 0 {
 		t.Fatalf("%v: %d: %s %v", args, code, out, r.Err)
 	}
-	var doc struct{ Result review }
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || !doc.Result.Digest.Valid() {
+	var doc struct {
+		Schema string
+		Result review
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.change.plan."+kind+".v1" || !doc.Result.Digest.Valid() {
 		t.Fatalf("invalid plan: %s, %v", out, err)
 	}
 	out.Reset()
@@ -84,6 +87,29 @@ func importTestSnapshot(t *testing.T, r *Runtime, out *bytes.Buffer, dir string,
 	return d.Result.Snapshot
 }
 
+func TestChangeRejectsCrossActionInputsBeforeReadingSettings(t *testing.T) {
+	t.Parallel()
+	d := &fakeDialer{s: &fakeSession{}}
+	r, out, diagnostic := testRuntime(t, d)
+	r.Environ["NETOPS_CONFIG"] = filepath.Join(r.Home, "missing")
+	digest := strings.Repeat("a", 64)
+	attempt := strings.Repeat("b", 32)
+	for _, args := range [][]string{
+		{}, {"--plan"}, {"--plan", "--show", digest}, {"--plan", "--apply", digest}, {"--plan", "--verify", attempt},
+		{"--show", digest, "--apply", digest}, {"--show", digest, "--verify", attempt}, {"--apply", digest, "--verify", attempt},
+		{"--show", digest, "--confirm", digest}, {"--show", digest, "--select", "id=1"}, {"--verify", attempt, "--backup"},
+		{"--apply", digest, "--confirm", digest, "--exclude", "id=1"}, {"--show", "short"}, {"--verify", digest},
+		{"--plan", "--kind", "deploy", "--live"}, {"--plan", "--kind", "topology", "--script", "test"},
+		{"--plan", "--kind", "topology", "--collect", "--max-age", "-1m"},
+	} {
+		diagnostic.Reset()
+		cmd := append([]string{"change"}, args...)
+		if code := r.Run(t.Context(), cmd); code != 2 || out.Len() != 0 || d.opened != 0 || !strings.Contains(diagnostic.String(), "命令用法错误") {
+			t.Fatalf("%v: exit %d, opens %d, diagnostic %q", cmd, code, d.opened, diagnostic)
+		}
+	}
+}
+
 func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 	t.Parallel()
 	d := &fakeDialer{s: &fakeSession{text: "hostname applied\n"}}
@@ -94,10 +120,21 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--save", "--backup")
-	if err := os.WriteFile(script, []byte("different command"), 0600); err != nil {
+	if err := os.Remove(script); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"change", "apply", id}, {"change", "apply", id, "--confirm", id[:12]}, {"change", "apply", id, "--confirm", strings.Repeat("0", 64)}, {"change", "apply", id, "--confirm", id, "--save"}} {
+	if code := r.Run(t.Context(), []string{"change", "--show", id, "--format", "json"}); code != 0 || d.opened != 0 {
+		t.Fatalf("offline review: exit %d, opens %d: %s", code, d.opened, diag)
+	}
+	var reviewed struct {
+		Schema string
+		Result review
+	}
+	if err := json.Unmarshal(out.Bytes(), &reviewed); err != nil || reviewed.Schema != "netops.change.show.v1" ||
+		string(reviewed.Result.Digest) != id || reviewed.Result.Scripts[""].Count != 1 || strings.Contains(out.String(), original) {
+		t.Fatalf("incorrect offline review: %s", out)
+	}
+	for _, args := range [][]string{{"change", "--apply", id}, {"change", "--apply", id, "--confirm", id[:12]}, {"change", "--apply", id, "--confirm", strings.Repeat("0", 64)}, {"change", "--apply", id, "--confirm", id, "--save"}} {
 		if code := r.Run(t.Context(), args); code != 2 || d.opened != 0 {
 			t.Fatalf("%v: %d, dials %d", args, code, d.opened)
 		}
@@ -117,36 +154,39 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 		if strings.Contains(out.String()+diag.String(), original) {
 			t.Fatal("sensitive script in output")
 		}
-		var doc struct{ Result attemptSummary }
-		if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
-			t.Fatal(err)
+		var doc struct {
+			Schema string
+			Result attemptSummary
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.change."+strings.TrimPrefix(args[1], "--")+".v1" {
+			t.Fatalf("incorrect action result: %s", out)
 		}
 		return doc.Result
 	}
-	a := run(0, "change", "apply", id, "--confirm", id)
+	a := run(0, "change", "--apply", id, "--confirm", id)
 	if a.ID == "" || a.Plan != id || a.State != "completed" || !a.Success || !slices.Equal(d.s.calls, []string{original, "save", "config"}) {
 		t.Fatalf("apply: %+v, calls %v", a, d.s.calls)
 	}
 	if len(a.Artifacts) != 1 || !a.Artifacts[0].Durable {
 		t.Fatal("missing durable backup")
 	}
-	shown := run(0, "change", "show", a.ID)
+	shown := run(0, "change", "--show", a.ID)
 	if shown.Plan != a.Plan || shown.Directory != a.Directory || d.opened != 1 {
 		t.Fatal("attempt not independently readable")
 	}
-	if got := run(0, "change", "verify", a.ID); got.Targets[0].Status != "verified" || !slices.Equal(d.s.calls, []string{original, "save", "config", "config"}) {
+	if got := run(0, "change", "--verify", a.ID); got.Targets[0].Status != "verified" || !slices.Equal(d.s.calls, []string{original, "save", "config", "config"}) {
 		t.Fatal("readback failed")
 	}
 	d.s.text = "hostname drifted\n"
-	got := run(1, "change", "verify", a.ID)
+	got := run(1, "change", "--verify", a.ID)
 	if got.Targets[0].Reason != "drifted" {
 		t.Fatalf("drift passed: %+v", got)
 	}
-	history := run(0, "change", "show", a.ID)
+	history := run(0, "change", "--show", a.ID)
 	if history.State != "completed" || history.Verification == nil || history.Verification.State != "unverified" || history.Verification.Targets[0].Reason != "drifted" {
 		t.Fatalf("lost the original or latest verification: %+v", history)
 	}
-	second := run(0, "change", "apply", id, "--confirm", id)
+	second := run(0, "change", "--apply", id, "--confirm", id)
 	if a.ID == second.ID || a.Directory == second.Directory {
 		t.Fatal("reused attempt")
 	}
@@ -155,7 +195,7 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 	}
 	dials := d.opened
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id}); code != 1 || d.opened != dials {
+	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id}); code != 1 || d.opened != dials {
 		t.Fatalf("tampered plan: %d", code)
 	}
 }
@@ -249,7 +289,7 @@ func TestEnvironmentCacheAccountsForUnobservedMembersAndPins(t *testing.T) {
 	if !evidence.Digest(issued).Valid() || d.opened != 0 {
 		t.Fatal("offline plan opened a device")
 	}
-	run(1, "change", "plan", "topology", "--select", "id=2")
+	run(1, "change", "--plan", "--kind", "topology", "--select", "id=2")
 	run(0, "collect", "--select", "id=2")
 	if err := json.Unmarshal(run(0, "cache", "status"), &status); err != nil || status.Result.Devices[1].Configuration == nil || status.Result.Backup == nil || status.Result.Backup.Counts.Available != 1 || d.opened != 1 {
 		t.Fatalf("domain receipt and shared archive: %+v %v", status, err)
@@ -267,7 +307,7 @@ func TestCloseFailureAndReassignedDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--backup")
-	args := []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}
+	args := []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}
 	if code := r.Run(t.Context(), args); code != 4 {
 		t.Fatalf("close failure: %d %s %s", code, out, diag)
 	}
@@ -276,7 +316,7 @@ func TestCloseFailureAndReassignedDevice(t *testing.T) {
 		t.Fatalf("lost receipt: %v %v", doc, err)
 	}
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "verify", doc.Result.ID, "--quiet", "--json"}); code != 4 || d.opened != 1 {
+	if code := r.Run(t.Context(), []string{"change", "--verify", doc.Result.ID, "--quiet", "--json"}); code != 4 || d.opened != 1 {
 		t.Fatalf("uncertain receipt: %d dials %d", code, d.opened)
 	}
 	dev.ID = "replacement"

@@ -12,6 +12,7 @@
 make build
 ./bin/netops collect --select 'site=hq role=access' --exclude 'hostname=LAB-*'
 ./bin/netops cache status
+./bin/netops change --plan --kind deploy --script ntp.txt
 ```
 
 使用并列仓库验证固定候选依赖时运行 `python3 scripts/verify-modules.py`。脚本生成临时 Go 模块代理，再以 `GOWORK=off -mod=readonly` 构建五个命令。各仓库完成 `make build` 后，`python3 scripts/check-collections.py` 会在隔离的主目录中用本地 SSH 检查采集、回放、取消和备份互通。

@@ -40,7 +40,9 @@ func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
 		{[]string{"topology", "apply"}, "apply"},
 		{[]string{"cache", "unknown", "--help"}, "unknown"},
 		{[]string{"settings", "unknown", "--help"}, "unknown"},
-		{[]string{"change", "plan", "typo", "--help"}, "typo"},
+		{[]string{"topology", "typo", "--help"}, "typo"},
+		{[]string{"change", "plan", "deploy"}, "plan"},
+		{[]string{"change", "--plan", "--kind", "typo"}, "--kind"},
 	} {
 		stderr.Reset()
 		if code := r.Run(t.Context(), tc.args); code != 2 || !strings.Contains(stderr.String(), tc.hint) || d.opened != 0 {

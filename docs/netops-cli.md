@@ -24,11 +24,11 @@ bin/netops snapshot list --environment lab
 bin/netops snapshot show "$SNAPSHOT" --environment lab
 bin/netops topology discover --environment lab --offline
 bin/netops topology discover --environment lab --collect --max-age 10m
-bin/netops change plan deploy --environment lab --script-for h3c=ntp.txt --save --backup
-bin/netops change plan topology --environment lab --snapshot "$SNAPSHOT"
-bin/netops change show "$PLAN" --environment lab
-bin/netops change apply "$PLAN" --confirm "$PLAN" --environment lab
-bin/netops change verify "$ATTEMPT" --environment lab
+bin/netops change --plan --kind deploy --environment lab --script-for h3c=ntp.txt --save --backup
+bin/netops change --plan --kind topology --environment lab --snapshot "$SNAPSHOT"
+bin/netops change --show "$PLAN" --environment lab
+bin/netops change --apply "$PLAN" --confirm "$PLAN" --environment lab
+bin/netops change --verify "$ATTEMPT" --environment lab
 bin/netops backup export 192.0.2.1 --batch /path/to/batch --output saved.txt
 bin/netops backup diff 192.0.2.1 --from /path/to/older --to /path/to/newer
 ```
@@ -47,7 +47,7 @@ bin/netops cache status --exclude 'site=hq role=lab'
 默认每平台 5 台。`--parallel` 上限为 netops 的 500。
 
 `collect --command` 和 `collect --commands-file` 采集运行态回显，全部目标平台的命令必须
-通过驱动只读判断才会打开会话。`change plan deploy` 必须提供 `--script` 或
+通过驱动只读判断才会打开会话。`change --plan --kind deploy` 必须提供 `--script` 或
 `--script-for 平台=文件`。空行与 `#` 注释忽略，其余按设备 CLI 原样发送，
 没有本地 shell 解释。平台脚本优先于通用脚本。保存与备份按顺序进行，单设备阶段
 失败后停止。`--stop-after-failures` 达到阈值后阻止新设备启动，已启动设备继续。
@@ -63,11 +63,11 @@ bin/netops cache status --exclude 'site=hq role=lab'
 `cache status` 列出所选清单成员，即使从未采到也有记录。备份缺失、字节损坏或运行态不完整会反映在结果和退出码中。
 
 生成计划时固定目标身份、连接设置、并发和持久化选择。脚本原文保存在私有计划文件中。
-`change show PLAN` 显示每台目标使用的脚本命令数和摘要。脚本摘要采用解析后的命令字符串数组的紧凑 JSON 的 SHA-256。
-`change apply PLAN --confirm PLAN` 要求完整的 64 位小写十六进制计划摘要，每次执行有独立的 32 位执行 ID。
+`change --show PLAN` 显示每台目标使用的脚本命令数和摘要。脚本摘要采用解析后的命令字符串数组的紧凑 JSON 的 SHA-256。
+`change --apply PLAN --confirm PLAN` 要求完整的 64 位小写十六进制计划摘要，每次执行有独立的 32 位执行 ID。
 执行期间记录命令发送意图、已接受数量和保存结果。`--backup` 还保存实际配置字节及持久化回执。
 拓扑写入前重读邻居与接口描述，写入后核对目标描述和未涉及端口。
-`change show ATTEMPT` 可离线查看原执行，`change verify ATTEMPT` 只读回原设备。
+`change --show ATTEMPT` 可离线查看原执行，`change --verify ATTEMPT` 只读回原设备。
 脚本复核比对执行结束时的运行配置摘要，可证明该配置是否保持一致。任意 CLI 脚本的业务效果仍需对应领域检查。
 
 ## 配置和凭据
