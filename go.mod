@@ -30,9 +30,9 @@ require (
 )
 
 require (
-	github.com/gatework/expect v0.5.1-0.20261201231008-60c07e84b8aa
-	github.com/gatework/net-connector v0.15.2-0.20261202022244-34057d6c8f95
-	github.com/gatework/netops v0.15.1-0.20261202022122-35d169ddf03f
+	github.com/gatework/expect v0.5.1
+	github.com/gatework/net-connector v0.15.2
+	github.com/gatework/netops v0.15.1
 	github.com/spf13/cobra v1.10.2
 	go.yaml.in/yaml/v3 v3.0.6
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
