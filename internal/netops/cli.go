@@ -355,15 +355,14 @@ func (r Runtime) configuration(ctx context.Context, action string, o options) er
 	s := defaults(r.env())
 	path := ""
 	var err error
-	var credentials map[string]string
 	if action != "defaults" {
-		s, credentials, path, err = r.load(ctx, o)
+		s, path, err = r.load(ctx, o)
 		if err != nil {
 			return err
 		}
 	}
 	if action == "check" {
-		if _, err := r.source(ctx, s, credentials, options{}); err != nil {
+		if err := r.validateSource(ctx, s); err != nil {
 			return err
 		}
 		if o.json {

@@ -46,7 +46,7 @@ bin/netops collection status --exclude 'site=hq role=lab'
 没有本地 shell 解释。平台脚本优先于通用脚本。保存与备份按顺序进行，单设备阶段
 失败后停止。`--stop-after-failures` 达到阈值后阻止新设备启动，已启动设备继续。
 未启动的设备在逐台结果和批次汇总中均记为 `skipped`。脚本记录已接受数量与保存回执。
-脚本下发默认关闭持久会话录像；凭据与敏感命令不进入诊断或报告。
+脚本下发始终关闭持久会话录像。凭据与敏感命令不进入诊断或报告。
 
 清单和拓扑查询默认读取已保存的数据。`inventory list --collect` 刷新清单来源。
 `collect --command … --max-age` 只复用同一设备 ID、管理地址、平台和视图的运行态证据。
@@ -65,9 +65,10 @@ bin/netops collection status --exclude 'site=hq role=lab'
 
 凭据文件查找顺序为 `--env-file`、与配置同名的 `.env`（如
 `~/.gatework/netops.env`）、配置目录中的 `.env`。进程环境覆盖凭据文件。
-凭据文件须为 0600。
+凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
+Netdisco 使用来源身份定位缓存。设备采集支持在凭据文件中设置 `EXPECT_RECORD_*` 控制会话录像。
 
-`--settings FILE` 与 `--config FILE` 均选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`config check` 在本地检查配置及清单来源。`backup plan` 会进一步读取清单，
+`--settings FILE` 与 `--config FILE` 均选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`config check` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
 并显示本次选中的目标。
 
 ```text
@@ -108,7 +109,7 @@ ssh:
   connect_retries: 1
 ```
 
-devices.yml 采用 netops inventory.File：
+`devices.yml` 使用一个符合 `inventory.File` 结构的 YAML 文档，每台设备的管理地址和 ID 均须唯一。
 
 ```yaml
 defaults: {platform: h3c, site: hq}

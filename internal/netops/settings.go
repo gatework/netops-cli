@@ -83,43 +83,34 @@ func (s settings) validate() error {
 func (r Runtime) env() bootstrap.Env {
 	return bootstrap.Env{App: "netops", Home: r.Home, Environ: r.Environ}
 }
-func (r Runtime) load(ctx context.Context, o options) (settings, map[string]string, string, error) {
+func (r Runtime) load(ctx context.Context, o options) (settings, string, error) {
 	e := r.env()
 	s := defaults(e)
 	document, err := e.ReadSettings(ctx, o.config, o.noSettings)
 	if err != nil {
-		return s, nil, "", bootstrap.ErrConfig
+		return s, "", bootstrap.ErrConfig
 	}
 	path := document.Path
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
-		return s, nil, path, bootstrap.ErrConfig
-	}
-	envFile := bootstrap.ResolvePath(o.envFile, ".", r.Home)
-	if envFile == "" && path != "" {
-		dedicated := strings.TrimSuffix(path, filepath.Ext(path)) + ".env"
-		if _, err := os.Lstat(dedicated); !errors.Is(err, fs.ErrNotExist) {
-			envFile = dedicated
-		}
-	}
-	env, err := bootstrap.LoadEnv(ctx, envFile, path, r.Environ)
-	if err != nil {
-		return s, nil, path, bootstrap.ErrConfig
+		return s, path, bootstrap.ErrConfig
 	}
 	for key, dst := range map[string]*string{"NETOPS_DIRECTORY": &s.Directory, "NETOPS_INVENTORY": &s.Inventory, "NETOPS_PROTOCOL": &s.SSH.Protocol, "NETOPS_HOST_KEY_POLICY": &s.SSH.Policy, "NETOPS_KNOWN_HOSTS": &s.SSH.KnownHosts, "NETOPS_JUMP_HOST": &s.SSH.Jump, "ND_URL": &s.Netdisco.URL, "ND_CACHE_MODE": &s.Netdisco.CacheMode, "NETOPS_TFTP_SERVER": &s.TFTP.Server, "NETOPS_TFTP_ROOT": &s.TFTP.Root} {
 		if v, ok := r.Environ[key]; ok {
 			*dst = v
 		}
 	}
-	if v, ok := r.Environ["NETOPS_PARALLEL"]; ok {
+	if o.parallel != 0 {
+		s.Parallel = o.parallel
+	} else if v, ok := r.Environ["NETOPS_PARALLEL"]; ok {
 		s.Parallel, err = strconv.Atoi(v)
 		if err != nil {
-			return s, nil, path, bootstrap.ErrConfig
+			return s, path, bootstrap.ErrConfig
 		}
 	}
 	if v, ok := r.Environ["NETOPS_TIMEOUT"]; ok {
 		s.Timeout, err = time.ParseDuration(v)
 		if err != nil {
-			return s, nil, path, bootstrap.ErrConfig
+			return s, path, bootstrap.ErrConfig
 		}
 	}
 	base := "."
@@ -129,8 +120,35 @@ func (r Runtime) load(ctx context.Context, o options) (settings, map[string]stri
 	for _, p := range []*string{&s.Directory, &s.Inventory, &s.SSH.KnownHosts, &s.Netdisco.CacheDirectory} {
 		*p = bootstrap.ResolvePath(*p, base, r.Home)
 	}
-	return s, env, path, s.validate()
+	if o.directory != "" {
+		s.Directory = filepath.Join(bootstrap.ResolvePath(o.directory, ".", r.Home), "runs")
+	}
+	if o.inventory != "" {
+		s.Inventory = bootstrap.ResolvePath(o.inventory, ".", r.Home)
+	}
+	if o.server != "" {
+		s.TFTP.Server = o.server
+	}
+	if o.root != "" {
+		s.TFTP.Root = o.root
+	}
+	return s, path, s.validate()
 }
+func (r Runtime) loadCredentials(ctx context.Context, path, explicit string) (map[string]string, error) {
+	envFile := bootstrap.ResolvePath(explicit, ".", r.Home)
+	if envFile == "" && path != "" {
+		dedicated := strings.TrimSuffix(path, filepath.Ext(path)) + ".env"
+		if _, err := os.Lstat(dedicated); !errors.Is(err, fs.ErrNotExist) {
+			envFile = dedicated
+		}
+	}
+	env, err := bootstrap.LoadEnv(ctx, envFile, path, r.Environ)
+	if err != nil {
+		return nil, bootstrap.ErrConfig
+	}
+	return env, nil
+}
+
 func initialize(ctx context.Context, e bootstrap.Env) (string, error) {
 	path := e.ConfigPath()
 	if path == "" {

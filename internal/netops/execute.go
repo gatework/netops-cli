@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gatework/expect/record"
@@ -69,14 +70,14 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 	var progressErr error
 	r.outputErr = &progressErr
 	r.quiet = o.quiet
-	s, env, scripts, err := r.prepareCommand(ctx, group, action, &o)
+	s, credentials, scripts, err := r.prepareCommand(ctx, group, action, &o)
 	if err != nil {
 		return err
 	}
 	if action == "run" && (group == "backup" || group == "exec") {
 		r.emit("正在读取采集目标…\n")
 	}
-	devices, rows, err := r.selectTargets(ctx, group, action, s, env, o)
+	devices, rows, err := r.selectTargets(ctx, group, action, s, credentials, o)
 	result := runResult{Operation: strings.TrimPrefix(o.canonical, "netops."), Targets: rows, Success: err == nil}
 	if errors.Is(err, errStaleInventory) {
 		result.Reason = "inventory_refresh_failed"
@@ -95,10 +96,9 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		_ = r.render(result, o)
 		return err
 	}
-	if group == "backup" && (o.method == "tftp" || o.method == "remote") {
-		if err := validateExports(devices, s, env, o); err != nil {
-			return err
-		}
+	env, err := o.prepareAccess(group, action, devices, s, credentials)
+	if err != nil {
+		return err
 	}
 	if action == "plan" && group != "topology" {
 		return r.render(result, o)
@@ -125,9 +125,34 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 	err = r.runOperation(ctx, group, action, devices, dialer, s, env, o, scripts, batchStore, &result)
 	return r.finish(ctx, o, batchStore, &result, err)
 }
-func (r Runtime) selectTargets(ctx context.Context, group, action string, s settings, env map[string]string, o options) ([]device.Device, []target, error) {
+
+// prepareAccess resolves credentials only for operations that consume them
+// and checks each selected platform's export procedure before the first dial.
+func (o options) prepareAccess(group, action string, devices []device.Device, s settings, load credentialLoader) (map[string]string, error) {
+	var env map[string]string
+	plan := action == "plan" && group != "topology"
+	if len(devices) > 0 && !o.storedTopology(group, action) && (!plan || o.method == "remote") {
+		var err error
+		env, err = load()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if group == "backup" && (o.method == "tftp" || o.method == "remote") {
+		if err := validateExports(devices, s, env, o); err != nil {
+			return nil, err
+		}
+	}
+	return env, nil
+}
+
+func (o options) storedTopology(group, action string) bool {
+	return group == "topology" && action != "apply" && !o.acquire
+}
+
+func (r Runtime) selectTargets(ctx context.Context, group, action string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
 	query := group == "inventory" || group == "topology" && action != "apply"
-	if group == "topology" && action != "apply" && !o.acquire {
+	if o.storedTopology(group, action) {
 		o.selectionSnapshot = r.topologySnapshot(o.snapshot)
 	}
 	if query {
@@ -136,14 +161,14 @@ func (r Runtime) selectTargets(ctx context.Context, group, action string, s sett
 			s.Netdisco.CacheMode = string(inventory.CacheRefresh)
 		}
 	}
-	devices, rows, err := r.devices(ctx, s, env, o)
-	if group == "topology" && action != "apply" && !o.acquire && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
+	devices, rows, err := r.devices(ctx, s, credentials, o)
+	if o.storedTopology(group, action) && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
 		source, readErr := r.snapshotInventory(ctx, o)
 		if readErr != nil {
 			return nil, nil, readErr
 		}
 		r.Source = source
-		devices, rows, err = r.devices(ctx, s, env, o)
+		devices, rows, err = r.devices(ctx, s, credentials, o)
 	}
 	if query {
 		rows = slices.DeleteFunc(rows, func(t target) bool { return t.Status != "ready" })
@@ -152,7 +177,7 @@ func (r Runtime) selectTargets(ctx context.Context, group, action string, s sett
 }
 
 func (r Runtime) operationDialer(ctx context.Context, group, action string, o options, s settings, env map[string]string) (ops.Dialer, error) {
-	if group == "topology" && action != "apply" && !o.acquire {
+	if o.storedTopology(group, action) {
 		return nil, nil //nolint:nilnil // stored analysis has no device session
 	}
 	if group == "deploy" || group == "topology" && action == "apply" || o.save {
@@ -312,7 +337,7 @@ func (r Runtime) renderObservationTimes(receipts []cache.Receipt) error {
 func (r Runtime) dialer(s settings, env map[string]string, disableRecording bool) (ops.Dialer, error) {
 	var tr transport.Dialer
 	if s.SSH.Protocol == "telnet" {
-		tr = &telnet.Dialer{}
+		tr = telnet.New(telnet.Options{})
 	} else {
 		d, err := sshtransport.New(sshtransport.Options{KnownHosts: s.SSH.KnownHosts, HostKeys: sshtransport.Policy(s.SSH.Policy), Jump: s.SSH.Jump, Legacy: s.SSH.Legacy})
 		if err != nil {
@@ -324,7 +349,10 @@ func (r Runtime) dialer(s settings, env map[string]string, disableRecording bool
 	if disableRecording {
 		opts.Recorder = record.Disabled()
 	}
-	d, err := connector.NewDialer(opts)
+	d, err := connector.NewDialerFromEnv(opts, env)
+	if errors.Is(err, record.ErrConfig) {
+		return nil, bootstrap.ErrConfig
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +424,7 @@ func filename(d device.Device, ext string) string {
 	return store.Name(d.Name+"-"+d.Mgmt.String()) + ext
 }
 
-func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *options) (settings, map[string]string, map[string][]string, error) {
+func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *options) (settings, credentialLoader, map[string][]string, error) {
 	var s settings
 	scripts, err := readScripts(ctx, *o)
 	if err != nil {
@@ -405,17 +433,8 @@ func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *op
 	if group == "exec" && len(scripts[""]) == 0 || group == "deploy" && len(scripts) == 1 && len(scripts[""]) == 0 || o.stopAfter < 0 {
 		return s, nil, nil, errUsage
 	}
-	s, env, _, err := r.load(ctx, *o)
+	s, path, err := r.load(ctx, *o)
 	if err != nil {
-		return s, nil, nil, err
-	}
-	if o.directory != "" {
-		s.Directory = filepath.Join(bootstrap.ResolvePath(o.directory, ".", r.Home), "runs")
-	}
-	if o.parallel != 0 {
-		s.Parallel = o.parallel
-	}
-	if err = s.validate(); err != nil {
 		return s, nil, nil, err
 	}
 	if action == "tftp" || action == "remote" {
@@ -424,7 +443,10 @@ func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *op
 	if !slices.Contains([]string{"cli", "tftp", "remote"}, o.method) || !slices.Contains([]string{"strict", "selected", "verified"}, o.policy) || o.policy == "verified" && o.method != "tftp" {
 		return s, nil, nil, errUsage
 	}
-	return s, env, scripts, nil
+	credentials := sync.OnceValues(func() (map[string]string, error) {
+		return r.loadCredentials(ctx, path, o.envFile)
+	})
+	return s, credentials, scripts, nil
 }
 func admitCommands(group string, devices []device.Device, scripts map[string][]string, result *runResult) ([]device.Device, error) {
 	if group == "exec" {

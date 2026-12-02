@@ -80,12 +80,6 @@ func (r Runtime) archiveChannel(ctx context.Context, root string, s settings, en
 	return openArchiveWorker(ctx, d, transport.Target{Host: u.Hostname(), Port: port}, auth, quote(s.TFTP.Worker)+" --root "+quote(u.Path), s.Timeout)
 }
 func (r Runtime) transfer(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, env map[string]string, o options, st *store.Store, result *runResult) error {
-	if o.server != "" {
-		s.TFTP.Server = o.server
-	}
-	if o.root != "" {
-		s.TFTP.Root = o.root
-	}
 	if s.TFTP.Server == "" {
 		return errUsage
 	}
@@ -126,11 +120,7 @@ func exportRequest(dev device.Device, s settings, env map[string]string, o optio
 	if err != nil {
 		return driver.Export{}, err
 	}
-	server := s.TFTP.Server
-	if o.server != "" {
-		server = o.server
-	}
-	e := driver.Export{Protocol: "tftp", Server: server, File: file, VRF: s.TFTP.VRF, Source: s.TFTP.Source, SourceInterface: s.TFTP.SourceInterface, Timeout: 3 * time.Minute}
+	e := driver.Export{Protocol: "tftp", Server: s.TFTP.Server, File: file, VRF: s.TFTP.VRF, Source: s.TFTP.Source, SourceInterface: s.TFTP.SourceInterface, Timeout: 3 * time.Minute}
 	if o.method == "remote" {
 		e.Protocol = driver.Protocol(o.protocol)
 		e.Username = o.remoteUser
@@ -154,7 +144,7 @@ func exportRequest(dev device.Device, s settings, env map[string]string, o optio
 func validateExports(ds []device.Device, s settings, env map[string]string, o options) error {
 	for _, dev := range ds {
 		info, e := exportInfo(dev.Platform)
-		if o.method == "tftp" && (o.policy == "verified" || info.FixedFile != "") && s.TFTP.Root == "" && o.root == "" {
+		if o.method == "tftp" && (o.policy == "verified" || info.FixedFile != "") && s.TFTP.Root == "" {
 			return errUsage
 		}
 		if e != nil {

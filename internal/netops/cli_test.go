@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gatework/netops/bootstrap"
 )
 
 func TestSharedSettingsAndFormat(t *testing.T) {
@@ -106,5 +109,104 @@ func TestNetdiscoConfigCheckAcceptsHTTPDefaults(t *testing.T) {
 	r := Runtime{Home: t.TempDir(), Environ: map[string]string{"ND_URL": "https://example.invalid", "ND_CACHE_MODE": "only"}, Out: &out, Err: &diag}
 	if code := r.Run(t.Context(), []string{"config", "check"}); code != 0 {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, &out, &diag)
+	}
+}
+
+func TestStaticInventoryCommandsIgnoreUnusedCredentials(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, "site.yml")
+	if err := os.WriteFile(cfg, []byte("inventory: devices.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "devices.yml"), []byte("devices: [{id: edge, mgmt: 192.0.2.11, platform: cisco_ios}]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "site.env"), []byte("invalid\x00test-secret\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{
+		{[]string{"inventory", "list"}, 0},
+		{[]string{"collection", "status"}, 1}, // No stored observations.
+		{[]string{"config", "show"}, 0},
+		{[]string{"config", "check"}, 0},
+		{[]string{"backup", "plan"}, 0},
+		{[]string{"collect"}, 2},
+	} {
+		var out, diag bytes.Buffer
+		r := Runtime{Home: home, Environ: map[string]string{"NETOPS_CONFIG": cfg}, Out: &out, Err: &diag}
+		if code := r.Run(t.Context(), tc.args); code != tc.code || strings.Contains(out.String()+diag.String(), "test-secret") {
+			t.Fatalf("%v: exit %d, expected %d; diagnostic %s", tc.args, code, tc.code, diag.String())
+		}
+	}
+}
+
+func TestInventoryCheckAndReadAgree(t *testing.T) {
+	home := t.TempDir()
+	cfg := filepath.Join(home, "netops.yml")
+	body := "devices: [{id: a, mgmt: 192.0.2.1}, {id: b, mgmt: 192.0.2.1}]"
+	if err := os.WriteFile(filepath.Join(home, "devices.yml"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, config := range []string{"inventory: devices.yml\n", "netdisco: {url: https://example.invalid, name_match: glob, exclude_names: ['[']}\n"} {
+		if err := os.WriteFile(cfg, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"config", "check"}, {"inventory", "list"}} {
+			var out, diag bytes.Buffer
+			r := Runtime{Home: home, Environ: map[string]string{"NETOPS_CONFIG": cfg}, Out: &out, Err: &diag}
+			if code := r.Run(t.Context(), args); code != 2 || out.Len() > 0 {
+				t.Errorf("%v: exit %d, stdout %s", args, code, out.String())
+			}
+		}
+	}
+}
+
+func TestParallelOverrideUsesHighestPrecedence(t *testing.T) {
+	r, _, _ := testRuntime(t, &fakeDialer{})
+	cfg := filepath.Join(r.Home, "netops.yml")
+	if err := os.WriteFile(cfg, []byte("parallel: 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r.Environ["NETOPS_CONFIG"] = cfg
+	r.Environ["NETOPS_PARALLEL"] = "invalid"
+	if s, _, err := r.load(t.Context(), options{parallel: 2}); err != nil || s.Parallel != 2 {
+		t.Fatalf("flag parallel %d, error %v", s.Parallel, err)
+	}
+	r.Environ["NETOPS_PARALLEL"] = "3"
+	if s, _, err := r.load(t.Context(), options{}); err != nil || s.Parallel != 3 {
+		t.Fatalf("environment parallel %d, error %v", s.Parallel, err)
+	}
+	delete(r.Environ, "NETOPS_PARALLEL")
+	if code := r.Run(t.Context(), []string{"settings", "validate"}); code != 2 {
+		t.Fatalf("invalid source setting: exit %d", code)
+	}
+}
+
+func TestRecorderUsesEffectiveCredentialsEnvironment(t *testing.T) {
+	r := Runtime{Home: t.TempDir(), Environ: map[string]string{}}
+	file := filepath.Join(r.Home, "recording.env")
+	if err := os.WriteFile(file, []byte("EXPECT_RECORD=invalid-setting\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dial := func(deploy bool) error {
+		env, err := r.loadCredentials(t.Context(), "", file)
+		if err != nil {
+			return err
+		}
+		_, err = r.dialer(defaults(r.env()), env, deploy)
+		return err
+	}
+	if err := dial(false); !errors.Is(err, bootstrap.ErrConfig) {
+		t.Fatalf("invalid recording setting in credentials file: %v", err)
+	}
+	if err := dial(true); err != nil {
+		t.Fatalf("deployment with recording disabled: %v", err)
+	}
+	r.Environ["EXPECT_RECORD"] = "off"
+	if err := dial(false); err != nil {
+		t.Fatalf("explicit environment override: %v", err)
 	}
 }

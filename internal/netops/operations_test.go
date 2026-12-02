@@ -294,3 +294,22 @@ func TestProgressOutputFailureLowersPersistedSuccess(t *testing.T) {
 		t.Fatal("report claimed success after progress failure")
 	}
 }
+
+func TestInvalidExclusionsStopBeforeDeploy(t *testing.T) {
+	d := &fakeDialer{s: &fakeSession{}}
+	r, out, diag := testRuntime(t, d)
+	script := filepath.Join(r.Home, "commands")
+	if err := os.WriteFile(script, []byte("show clock\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"name", "model"} {
+		for _, action := range []string{"plan", "apply"} {
+			out.Reset()
+			diag.Reset()
+			args := []string{"deploy", action, "--script", script, "--yes", "--" + field + "-match", "glob", "--exclude-" + field, "["}
+			if code := r.Run(t.Context(), args); code != 2 || d.opened != 0 || out.Len() != 0 || !strings.Contains(diag.String(), "--"+field+"-match") {
+				t.Fatalf("%v: exit %d, dials %d, stderr %s", args, code, d.opened, diag.String())
+			}
+		}
+	}
+}

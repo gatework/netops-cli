@@ -40,7 +40,7 @@ func (r Runtime) collectionStatus(ctx context.Context, base *options) *cobra.Com
 			return err
 		}
 		r.collectionRoot = bootstrap.ResolvePath(root, ".", r.Home)
-		s, _, _, err := r.load(ctx, *base)
+		s, _, err := r.load(ctx, *base)
 		if err != nil {
 			return err
 		}
