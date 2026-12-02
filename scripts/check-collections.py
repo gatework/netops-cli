@@ -129,6 +129,8 @@ def check_selection(run, work, peer):
                         (["--exclude", "127.0.0.1-127.0.0.256"], (2,)),
                     ]
                     archive = home / ".local/share/gatework" / tool
+                    if tool == "netops":
+                        archive = home / ".local/share/gatework/environments/default/tools/netops"
                     for scope, codes in empty_scopes:
                         attempt = run(tool, ["collect", *live_flags, *scope, "--json", "--quiet"],
                                       codes=codes, machine=False, home=home)
@@ -146,7 +148,7 @@ def check_selection(run, work, peer):
 
                     # Both management addresses have saved evidence. Address and
                     # name terms within one exclusion clause must both match.
-                    status = ["collection", "status"]
+                    status = ["cache", "status"] if tool == "netops" else ["collection", "status"]
                     expect([*status, *mixed, "--exclude", "hostname=LAB-V4,::1/128"], both, True)
                     expect([*status, *mixed, "--exclude", "hostname=LAB-V4"], ["::1"], True)
                     vendor = "h3c" if tool == "wireless" else "cisco"
@@ -216,10 +218,10 @@ def check(binary_dir, work):
             assert not before.exists()
             run(tool, ["collect", *selection, *flags])
             assert before.read_text().splitlines() == ["1"]
-            query = {"netops": ["collection", "status"], "baseline": ["check", "--topic", "snmp"],
+            query = {"netops": ["cache", "status"], "baseline": ["check", "--topic", "snmp"],
                      "fabric": ["health"], "wireless": ["health"], "swtele": ["health"]}[tool]
             run(tool, [*query, *selection])
-            run(tool, ["collection", "status", *selection])
+            run(tool, ["cache" if tool == "netops" else "collection", "status", *selection])
             assert before.read_text().splitlines() == ["1"]
             server.terminate()
             server.wait(timeout=3)
@@ -232,7 +234,7 @@ def check(binary_dir, work):
                 server.terminate()
                 server.wait(timeout=3)
 
-    source = work / ".local/share/gatework/netops/latest"
+    source = work / ".local/share/gatework/environments/default/tools/netops/latest"
     assert (source / "backup/SIM-LEAF-127.0.0.1.txt").is_file()
     workbook = work / "snmp.xlsx"
     report = run("baseline", ["check", "--source", str(source), "--topic", "snmp", "--export", str(workbook)])

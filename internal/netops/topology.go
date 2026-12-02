@@ -3,12 +3,10 @@ package netops
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
-	"net/netip"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/batch"
@@ -19,10 +17,10 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/neighbor"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/rollout"
-	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
 )
 
@@ -37,7 +35,7 @@ func topologyFingerprint(m describe.Model) evidence.Digest {
 	h := evidence.NewHasher("netops/topology/v1")
 	h.Set("descriptions", []string{string(describe.Fingerprint(m))})
 	for i, n := range m.Neighbors {
-		h.Set(strconv.Itoa(i), []string{n.LocalPort, n.System, n.Port})
+		h.Set(strconv.Itoa(i), []string{n.LocalPort, n.System, n.Port, n.ChassisID, string(n.Protocol)})
 	}
 	return h.Sum()
 }
@@ -76,12 +74,13 @@ func neighborsFrom(ctx context.Context, c capture.Capture, platform string) ([]n
 	}
 	return peers, nil
 }
-func (r Runtime) planDescription(model describe.Model, dev device.Device, policy describe.Policy, st *store.Store) (v topologyResult, p *change.Plan[describe.Model], err error) {
+func (r Runtime) planDescription(model describe.Model, dev device.Device, policy describe.Policy) (v topologyResult, p *change.Plan[describe.Model], err error) {
 	audit, e := policy.Audit(model)
 	if e != nil {
 		return v, nil, e
 	}
 	v.Audit = &audit
+	v.Neighbors = model.Neighbors
 	c, ok := audit.Change()
 	if !ok {
 		return v, nil, nil
@@ -93,7 +92,7 @@ func (r Runtime) planDescription(model describe.Model, dev device.Device, policy
 	if !profile.Writable() {
 		return v, nil, nil
 	}
-	p, e = change.NewPlan(change.Meta{ID: store.Name(filepath.Base(st.Root()) + "-" + dev.ID), Author: "netops", Created: r.Now().UTC()}, dev, model, c, topologyFingerprint)
+	p, e = change.NewPlan(change.Meta{ID: dev.ID, Author: "netops", Created: r.Now().UTC()}, dev, model, c, topologyFingerprint)
 	if errors.Is(e, change.ErrSatisfied) {
 		return v, nil, nil
 	}
@@ -104,64 +103,33 @@ func (r Runtime) planDescription(model describe.Model, dev device.Device, policy
 	v.Plan = &env
 	return v, p, e
 }
-func (r Runtime) topology(ctx context.Context, action string, ds []device.Device, d ops.Dialer, s settings, o options, st *store.Store, result *runResult) error {
+func (r Runtime) topology(ctx context.Context, action string, ds []device.Device, d ops.Dialer, s settings, o options, result *runResult) error {
 	policy := describe.Policy{Template: o.description, FullNames: o.fullNames, Lowercase: o.lowercase}
-	plans := map[string]*change.Plan[describe.Model]{}
-	var mu sync.Mutex
-	var captures map[netip.Addr]capture.Capture
-	if action != "apply" {
-		var err error
-		captures, err = r.topologyEvidence(ctx, action, ds, d, s, o, result)
-		if err != nil {
-			result.Success = false
-			for _, rec := range result.Receipts {
-				updateTarget(result, rec.Device.ID, "not_started", string(cmp.Or(receiptFailure(rec), failure.Primary(err))))
-			}
-			return err
+	captures, err := r.topologyEvidence(ctx, action, ds, d, s, o, result)
+	if err != nil && (ctx.Err() != nil || len(result.Receipts) == 0) {
+		result.Success = false
+		for _, rec := range result.Receipts {
+			updateTarget(result, rec.Device.ID, "not_started", string(cmp.Or(receiptFailure(rec), failure.Primary(err))))
 		}
+		return err
 	}
-	var events batch.Events[topologyResult]
-	if action == "apply" {
-		events = batchEvents[topologyResult](r)
-	}
-	rep, err := batch.Run(ctx, ds, batch.Options[topologyResult]{Workers: s.Parallel, Timeout: s.Timeout, Events: events, Task: func(ctx context.Context, dev device.Device) (v topologyResult, err error) {
+	acquisitionErr := err
+	rep, err := batch.Run(ctx, ds, batch.Options[topologyResult]{Workers: s.Parallel, Timeout: s.Timeout, Task: func(ctx context.Context, dev device.Device) (v topologyResult, err error) {
 		if action == "discover" {
 			v.Neighbors, err = neighborsFrom(ctx, captures[dev.Mgmt], dev.Platform)
 			return v, err
 		}
-		model, err := topologyModel(ctx, dev, d, captures[dev.Mgmt], action == "apply")
+		model, err := topologyModel(ctx, dev, captures[dev.Mgmt])
 		if err != nil {
 			return v, err
 		}
-		v, p, e := r.planDescription(model, dev, policy, st)
-		if p != nil {
-			mu.Lock()
-			plans[dev.ID] = p
-			mu.Unlock()
-		}
-		if action == "apply" && v.Audit != nil {
-			profile, profileErr := describe.Lookup(dev.Platform)
-			if profileErr != nil || !profile.Writable() {
-				return v, failure.New(failure.CodeUnsupported, "topology: read-only profile")
-			}
-		}
-		return v, e
-	}, Sink: func(ctx context.Context, x batch.Result[topologyResult]) error {
-		_, e := st.WriteJSON(ctx, "topology/"+store.Name(x.Device.ID)+".json", x.Value)
-		return e
+		v, _, err = r.planDescription(model, dev, policy)
+		return v, err
 	}})
 	result.Batch = rep.Summary()
-	result.Success = !rep.Failed() && err == nil
+	result.Success = !rep.Failed() && err == nil && acquisitionErr == nil
 	settleTopologyAnalysis(ctx, result, rep)
-	if action == "apply" {
-		for id := range plans {
-			updateTarget(result, id, "not_started", "")
-		}
-	}
-	if action != "apply" || !result.Success {
-		return err
-	}
-	return r.applyTopology(ctx, ds, d, s, o, st, plans, result)
+	return err
 }
 func settleTopologyAnalysis(ctx context.Context, result *runResult, rep batch.Report[topologyResult]) {
 	byDevice := make(map[string]*cache.Receipt, len(result.Receipts))
@@ -190,16 +158,7 @@ func settleTopologyAnalysis(ctx context.Context, result *runResult, rep batch.Re
 	}
 }
 
-func topologyModel(ctx context.Context, dev device.Device, dialer ops.Dialer, c capture.Capture, apply bool) (describe.Model, error) {
-	if apply {
-		var model describe.Model
-		op, teardown := dialer.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
-			var err error
-			model, err = readTopology(ctx, session, dev.Platform)
-			return err
-		})
-		return model, errors.Join(op, teardown)
-	}
+func topologyModel(ctx context.Context, dev device.Device, c capture.Capture) (describe.Model, error) {
 	profile, err := describe.Lookup(dev.Platform)
 	if err != nil {
 		return describe.Model{}, failure.Wrap(failure.CodeUnsupported, "topology: profile", err)
@@ -211,43 +170,46 @@ func topologyModel(ctx context.Context, dev device.Device, dialer ops.Dialer, c 
 	return model, nil
 }
 
-func (r Runtime) applyTopology(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, st *store.Store, plans map[string]*change.Plan[describe.Model], result *runResult) error {
-	j, e := journal.Open(filepath.Join(st.Root(), "journal"), r.Now)
-	if e != nil {
-		return e
+func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan, j *journal.Attempt, locks *lease.Manager, result *runResult) error {
+	codec, err := change.NewCodec(topologyFingerprint, describe.Decoder())
+	if err != nil {
+		return err
 	}
-	ps := []*change.Plan[describe.Model]{}
-	for _, dev := range ds {
-		p := plans[dev.ID]
-		if p == nil {
+	var ps []*change.Plan[describe.Model]
+	neighbors := make(map[string]evidence.Digest)
+	for _, ob := range p.Topology {
+		if ob.Plan == nil {
 			continue
 		}
-		env, e := p.Envelope()
-		if e != nil {
-			return e
+		body, err := json.Marshal(ob.Plan)
+		if err != nil {
+			return err
 		}
-		if e = j.SavePlan(ctx, env, "netops"); e != nil {
-			return e
+		plan, err := codec.Decode(body)
+		if err != nil {
+			return err
 		}
-		ps = append(ps, p)
-		updateTarget(result, dev.ID, "not_started", "")
-	}
-	if len(ps) == 0 {
-		return nil
+		neighbors[ob.Device.ID] = topologyFingerprint(describe.Model{Neighbors: ob.Neighbors})
+		ps = append(ps, plan)
 	}
 	deployed, e := ops.Deploy(ctx, ops.DeployRequest[describe.Model]{
 		Mode:   apply.ModeExecute,
 		Plans:  ps,
 		Dialer: d,
 		Read: func(ctx context.Context, session ops.Session, p *change.Plan[describe.Model]) (describe.Model, error) {
-			return readTopology(ctx, session, p.Target().Platform)
+			model, err := readTopology(ctx, session, p.Target().Platform)
+			if err == nil && neighbors[p.Target().ID] != topologyFingerprint(describe.Model{Neighbors: model.Neighbors}) {
+				err = change.ErrDrifted
+			}
+			return model, err
 		},
 		Journal: func(p *change.Plan[describe.Model]) apply.Journal {
 			return j.Execution(p.Meta().ID, p.Target().ID)
 		},
-		Strategy: rollout.Strategy{WaveSize: s.Parallel},
+		Strategy: rollout.Strategy{WaveSize: p.Parallel},
 		Events:   batchEvents[ops.Outcome](r),
-		Save:     o.save,
+		Save:     p.Save,
+		Leases:   locks, Holder: lease.Holder{Tool: "netops", Purpose: j.ID},
 	})
 	settleTopology(result, deployed)
 	return e
@@ -258,6 +220,8 @@ func settleTopology(result *runResult, deployed ops.DeployReport) {
 			status := "failed"
 			if outcome.Succeeded() {
 				status = "succeeded"
+			} else if outcome.Record.Status == apply.StatusUncertain || outcome.Record.Unconfirmed || outcome.Record.Sent() && len(outcome.Codes) > 0 {
+				status = "uncertain"
 			}
 			reason := string(outcome.Record.Failure)
 			if len(outcome.Codes) > 0 {

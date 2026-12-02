@@ -10,20 +10,22 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
 	settingcli "github.com/gatework/netops/cli/settings"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 )
 
 // Runtime supplies process boundaries. Tests inject sources and the device port.
 type Runtime struct {
+	profile        *bootstrap.Environment
 	collectionRoot string
 	quiet          bool
 	outputErr      *error
@@ -36,6 +38,9 @@ type Runtime struct {
 	Now            func() time.Time
 }
 type options struct {
+	environment       string
+	offline, auto     bool
+	fixed             *snapshot.Set
 	selection         device.Selector
 	selectionSnapshot string
 	snapshot          string
@@ -74,33 +79,26 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 	if r.Now == nil {
 		r.Now = time.Now
 	}
-	output := ncli.CheckedWriter(r.Out)
-	r.Out = output
-	root := r.commands(ctx)
+	root := r.commands() //nolint:contextcheck // Cobra supplies the invocation context to RunE through ncli.Execute.
 	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(r.In)
 	root.SetOut(r.Out)
 	root.SetErr(r.Err)
-	err := root.ExecuteContext(ctx)
-	if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-		return term.ExitInterrupted
-	}
-	if output.Err() != nil {
-		_ = term.Printf(r.Err, "netops：无法写入输出：%v\n", output.Err())
-		return term.ExitError
-	}
-	if err == nil {
-		return term.ExitOK
+	_, err := ncli.Execute(ctx, root)
+	if ctx.Err() != nil {
+		return ncli.ExitCode(ctx.Err())
 	}
 	if exit, ok := errors.AsType[*exitError](err); ok {
 		return exit.code
 	}
-	_ = term.Printf(r.Err, "netops：%s\n", safeError(err))
-	if errors.Is(err, bootstrap.ErrConfig) || errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) || errors.Is(err, ncli.ErrUsage) || strings.Contains(err.Error(), "unknown command") || strings.Contains(err.Error(), "arg(s)") {
-		return term.ExitUsage
+	if err != nil {
+		_ = term.Printf(r.Err, "netops：%s\n", safeError(err))
 	}
-	return term.ExitError
+	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
+		err = errors.Join(ncli.ErrUsage, err)
+	}
+	return ncli.ExitCode(err)
 }
 
 var errUsage = errors.New("参数无效，请查看 --help")
@@ -134,59 +132,61 @@ func safeError(err error) string {
 		}
 		return errUsage.Error()
 	}
-	return "操作未完成；请查看逐设备报告和失败代码"
+	if errors.Is(err, ncli.ErrNoData) {
+		return err.Error()
+	}
+	return "操作未完成，请查看逐设备报告和失败代码"
 }
-func (r Runtime) commands(ctx context.Context) *cobra.Command {
+func (r Runtime) commands() *cobra.Command {
 	base := options{method: "cli", protocol: "scp", policy: "selected", sample: -1, nameMatch: "contains", modelMatch: "contains"}
 	root := &cobra.Command{Use: "netops", Short: "网络设备采集、备份、下发与拓扑管理", SilenceErrors: true, SilenceUsage: true, Args: cobra.NoArgs}
-	root.Long = "配置归档和运行态快照默认保存在 ~/.local/share/gatework/netops/latest 下的 configs 与 runtime。GATEWORK_COLLECTIONS_DIR 可更改采集根目录。批次审计报告默认写入 ~/.local/share/gatework/netops/runs。"
+	root.Long = "按设备清单采集配置和运行回显，核对备份，审阅并执行脚本或接口描述变更。"
 	root.Example = "  netops collect --select 192.0.2.10\n  netops collect --platform cisco_ios --command 'show version'\n  netops inventory list"
 	root.RunE = func(c *cobra.Command, _ []string) error { return c.Help() }
 
-	root.PersistentFlags().StringVar(&base.config, "config", "", "配置文件")
+	root.PersistentFlags().StringVar(&base.environment, "environment", "", "设备环境名称")
 	root.PersistentFlags().StringVar(&base.config, "settings", "", "工具运行设置 YAML 文件（默认 ~/.gatework/netops.yml）")
 	root.PersistentFlags().BoolVar(&base.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
-	root.MarkFlagsMutuallyExclusive("config", "no-settings")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.PersistentFlags().StringVar(&base.envFile, "env-file", "", "私有凭据文件")
 	root.PersistentFlags().BoolVar(&base.json, "json", false, "输出 JSON")
 	root.PersistentFlags().BoolVar(&base.quiet, "quiet", false, "隐藏进度")
 	root.Version = ncli.Version()
-	root.AddGroup(&cobra.Group{ID: "collect", Title: "采集与数据"}, &cobra.Group{ID: "changes", Title: "拓扑与变更"}, &cobra.Group{ID: "settings", Title: "设置与工具"})
-	root.SetHelpCommandGroupID("settings")
-	root.AddCommand(&cobra.Command{Use: "version", GroupID: "settings", Short: "显示版本", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-		_, err := fmt.Fprintln(c.OutOrStdout(), "netops", root.Version)
-		return err
-	}})
-	settingsCmd := settingcli.Command(r.env(), func(body []byte) error {
-		s := defaults(r.env())
-		if err := bootstrap.DecodeYAML(body, &s); err != nil {
-			return err
+	root.AddCommand(r.settingsCommand(&base), r.collectCommand(&base), r.changeCommand(&base))
+	resolve := func(cmd *cobra.Command) (cachecmd.Scope, error) {
+		s, _, err := r.load(cmd.Context(), base)
+		if err != nil {
+			return cachecmd.Scope{}, err
 		}
-		return s.validate()
-	})
-	settingsCmd.GroupID = "settings"
-	root.AddCommand(settingsCmd, r.collectCommand(ctx, &base), r.collectionStatus(ctx, &base))
-	configuration := &cobra.Command{Use: "config", GroupID: "settings", Short: "默认配置、初始化、有效配置与检查"}
-	for _, action := range []string{"defaults", "init", "show", "check"} {
-		c := &cobra.Command{Use: action, Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-			return r.configuration(ctx, action, base)
-		}}
-		configuration.AddCommand(c)
+		if s.profile == nil {
+			return cachecmd.Scope{}, fmt.Errorf("%w: 请用 --environment 指定设备环境", ncli.ErrUsage)
+		}
+		sel, err := ncli.DeviceSelector(cmd)
+		if err != nil {
+			return cachecmd.Scope{}, err
+		}
+		return cachecmd.Open(cmd.Context(), *s.profile, sel, nil)
 	}
-	root.AddCommand(configuration)
-	for _, group := range []string{"backup", "inventory", "exec", "deploy", "topology"} {
-		root.AddCommand(r.operationGroup(ctx, group, &base))
+	cache := cachecmd.Command(resolve)
+	status, _, _ := cache.Find([]string{"status"})
+	cache.RemoveCommand(status)
+	cache.AddCommand(r.cacheStatus(&base))
+	cache.PersistentFlags().StringArray("select", nil, "选择设备，可重复")
+	root.AddCommand(cache, cachecmd.Snapshots(resolve))
+	for _, group := range []string{"backup", "inventory", "exec", "topology"} {
+		root.AddCommand(r.operationGroup(group, &base))
 	}
+	ncli.ApplySections(root,
+		ncli.Section{ID: "collection", Title: "设备与采集", Commands: []string{"inventory", "collect", "exec", "backup"}},
+		ncli.Section{ID: "network", Title: "拓扑与变更", Commands: []string{"topology", "change"}},
+		ncli.Section{ID: "evidence", Title: "证据与设置", Commands: []string{"cache", "snapshot", "settings"}},
+	)
 	return root
 }
 
-func (r Runtime) operationGroup(ctx context.Context, group string, base *options) *cobra.Command {
-	g := &cobra.Command{Use: group, GroupID: "collect", Short: groupDescription(group)}
-	if group == "deploy" || group == "topology" {
-		g.GroupID = "changes"
-	}
-	actions := map[string][]string{"backup": {"plan", "save", "tftp", "remote", "export", "diff"}, "inventory": {"list"}, "exec": {"plan"}, "deploy": {"plan", "apply"}, "topology": {"discover", "plan", "apply"}}[group]
+func (r Runtime) operationGroup(group string, base *options) *cobra.Command {
+	g := &cobra.Command{Use: group, Short: groupDescription(group)}
+	actions := map[string][]string{"backup": {"plan", "save", "tftp", "remote", "export", "diff"}, "inventory": {"list"}, "exec": {"plan"}, "topology": {"discover"}}[group]
 	for _, action := range actions {
 		o := *base
 		c := &cobra.Command{Use: action, Short: groupDescription(group) + "：" + action, Args: cobra.NoArgs}
@@ -204,7 +204,7 @@ func (r Runtime) operationGroup(ctx context.Context, group string, base *options
 				selected.save = true
 			}
 			if selected.acquire && selected.snapshot != "" {
-				return fmt.Errorf("%w: --snapshot 与 --collect 不能一起使用", ncli.ErrUsage)
+				return fmt.Errorf("%w: --snapshot 与 --live 不能一起使用", ncli.ErrUsage)
 			}
 			if err := ncli.ValidateCollection(selected.acquire, selected.maxAge); err != nil {
 				return err
@@ -212,18 +212,11 @@ func (r Runtime) operationGroup(ctx context.Context, group string, base *options
 			if group == "backup" && (action == "tftp" || o.method == "tftp") && !c.Flags().Changed("success-policy") {
 				selected.policy = "verified"
 			}
-			return r.execute(ctx, group, action, selected, args)
+			r.Out = c.OutOrStdout()
+			return r.execute(c.Context(), group, action, selected, args)
 		}
 		bindAction(c, &o, group, action)
 		g.AddCommand(c)
-	}
-	switch group {
-	case "backup":
-		g.AddCommand(ncli.RetiredCommand("run", "netops collect（设备端归档使用 netops backup tftp 或 remote）"))
-	case "exec":
-		g.AddCommand(ncli.RetiredCommand("run", "netops collect --command CMD"))
-	case "deploy":
-		g.AddCommand(ncli.RetiredCommand("run", "netops deploy apply"))
 	}
 	return g
 }
@@ -244,27 +237,30 @@ func bindAction(c *cobra.Command, o *options, group, action string) {
 		return
 	}
 	bindOptions(c, o, group)
-	if group == "inventory" {
-		f.BoolVar(&o.acquire, "collect", false, "从清单数据源重新采集设备清单")
+	if group == "inventory" || group == "topology" {
+		f.BoolVar(&o.acquire, "live", false, "联机读取")
+		f.BoolVar(&o.offline, "offline", false, "仅读取本地证据")
+		c.MarkFlagsMutuallyExclusive("live", "offline")
 	}
-	if group == "topology" && action != "apply" {
-		ncli.CollectionFlags(f, &o.acquire, &o.maxAge)
-		f.StringVar(&o.snapshot, "snapshot", "", "从指定运行态快照读取")
+	if group == "topology" {
+		f.StringVar(&o.snapshot, "snapshot", "", "固定运行态快照 ID")
+		c.MarkFlagsMutuallyExclusive("snapshot", "live")
 	}
 }
 
 func (o options) withGlobals(base *options) options {
 	o.config, o.envFile, o.noSettings = base.config, base.envFile, base.noSettings
+	o.environment = base.environment
 	o.json, o.quiet = base.json, base.quiet
 	return o
 }
 
 // collectCommand uses the same read-only workflows and reports as backup run
 // and exec run. An explicit command always goes through the driver's admission.
-func (r Runtime) collectCommand(ctx context.Context, base *options) *cobra.Command {
+func (r Runtime) collectCommand(base *options) *cobra.Command {
 	o := *base
 	cmd := &cobra.Command{
-		Use: "collect", GroupID: "collect", Short: "采集设备配置，或采集指定只读命令的运行态回显", Args: cobra.NoArgs,
+		Use: "collect", Short: "采集设备配置，或采集指定只读命令的运行态回显", Args: cobra.NoArgs,
 		Example: "  netops collect --select site=hq\n  netops collect --select 192.0.2.10 --command 'show version'",
 		RunE: func(c *cobra.Command, args []string) error {
 			sel, err := ncli.DeviceSelector(c)
@@ -280,7 +276,8 @@ func (r Runtime) collectCommand(ctx context.Context, base *options) *cobra.Comma
 			if c.Flags().Changed("command") || c.Flags().Changed("commands-file") {
 				group = "exec"
 			}
-			return r.execute(ctx, group, "run", o.withGlobals(base), args)
+			r.Out = c.OutOrStdout()
+			return r.execute(c.Context(), group, "run", o.withGlobals(base), args)
 		},
 	}
 	bindOptions(cmd, &o, "collect")
@@ -294,13 +291,15 @@ func groupDescription(s string) string {
 }
 func bindOptions(c *cobra.Command, o *options, group string) {
 	f := c.Flags()
-	if group != "collect" {
+	if group == "backup" && c.Name() != "plan" {
 		f.BoolVar(&o.yes, "yes", false, "明确确认设备变更")
 	}
 	f.BoolVar(&o.all, "all", false, "取消抽样限制")
 	f.IntVarP(&o.parallel, "parallel", "p", 0, "并发数量（1–500）")
 	f.IntVar(&o.sample, "sample", -1, "每平台抽样；0 不限制")
-	f.StringVar(&o.directory, "collection-dir", "", "采集根目录（含 latest 和 runs，默认 ~/.local/share/gatework/netops）")
+	if group != "deploy" && c.Name() != "topology" {
+		f.StringVar(&o.directory, "collection-dir", "", "本工具采集与批次目录（含 latest 和 runs）")
+	}
 	f.StringVar(&o.inventory, "inventory", "", "静态清单文件")
 	f.StringSliceVar(&o.hosts, "hosts", nil, "设备 IP、CIDR 或范围")
 	f.StringSliceVar(&o.excludeHosts, "exclude-hosts", nil, "排除地址范围")
@@ -314,7 +313,9 @@ func bindOptions(c *cobra.Command, o *options, group string) {
 	f.StringArrayVar(&o.excludeVendors, "exclude-vendor", nil, "排除厂商")
 	f.StringArrayVar(&o.platforms, "platform", nil, "平台键")
 	f.StringArray("select", nil, "包含匹配的设备，可重复")
-	f.StringVar(&o.policy, "success-policy", "selected", "strict、selected 或 verified")
+	if group == "backup" || group == "collect" || group == "deploy" {
+		f.StringVar(&o.policy, "success-policy", "selected", "strict 或 selected，TFTP 亦支持 verified")
+	}
 	if group == "backup" {
 		f.StringVar(&o.method, "method", "cli", "cli、tftp 或 remote")
 		f.BoolVar(&o.save, "save", false, "采集前保存配置")
@@ -335,51 +336,92 @@ func bindOptions(c *cobra.Command, o *options, group string) {
 		f.BoolVar(&o.backup, "backup", false, "下发后备份")
 		f.IntVar(&o.stopAfter, "stop-after-failures", 0, "达到失败数量后停止启动设备")
 	}
-	if group == "topology" {
+	if group == "topology" && c.Name() == "topology" {
 		f.StringVar(&o.description, "description-format", "", "netops 描述模板")
 		f.BoolVar(&o.fullNames, "full-port-names", false, "保留完整端口名")
 		f.BoolVar(&o.lowercase, "lowercase-ports", false, "小写端口名")
 	}
 }
-func (r Runtime) configuration(ctx context.Context, action string, o options) error {
-	if action == "init" {
-		p, err := initialize(ctx, r.env())
+func (r Runtime) settingsCommand(base *options) *cobra.Command {
+	group := settingcli.DocumentCommand(r.env(), func(ctx context.Context, doc bootstrap.SettingsFile) error {
+		s, _, err := r.loadDocument(ctx, *base, doc)
+		if err == nil {
+			err = r.validateSource(ctx, s)
+		}
+		return err
+	})
+	validate, _, _ := group.Find([]string{"validate"})
+	validate.RunE = func(c *cobra.Command, args []string) error {
+		o := *base
+		if len(args) > 0 {
+			if o.config != "" || o.noSettings {
+				return fmt.Errorf("%w: 请仅指定一个设置文件", ncli.ErrUsage)
+			}
+			o.config = args[0]
+		}
+		s, path, err := r.load(c.Context(), o)
 		if err != nil {
 			return err
 		}
-		if o.json {
-			return term.WriteJSON(r.Out, term.Document{Schema: "netops.config." + action + ".v1", Generated: r.Now().UTC(), Result: map[string]string{"path": p}})
+		if err = r.validateSource(c.Context(), s); err != nil {
+			return err
 		}
-		return term.Printf(r.Out, "配置文件：%s\n", p)
+		json, _ := c.Flags().GetBool("json")
+		if json {
+			return ncli.WriteCommandResult(c, map[string]any{"valid": true, "path": path}, nil)
+		}
+		return term.Printf(c.OutOrStdout(), "设置有效 %s\n", path)
 	}
-	s := defaults(r.env())
-	path := ""
-	var err error
-	if action != "defaults" {
-		s, path, err = r.load(ctx, o)
+	show, _, _ := group.Find([]string{"show"})
+	show.Short = "显示设置来源和实际生效的公开设置"
+	show.RunE = func(c *cobra.Command, _ []string) error {
+		doc, err := r.env().ReadSettings(c.Context(), base.config, base.noSettings)
+		if err != nil {
+			return bootstrap.ErrConfig
+		}
+		s, _, err := r.loadDocument(c.Context(), *base, doc)
 		if err != nil {
 			return err
 		}
+		return r.printSettings(c, s, doc)
 	}
-	if action == "check" {
-		if err := r.validateSource(ctx, s); err != nil {
+	defaultCmd := &cobra.Command{Use: "defaults", Short: "显示内置设置", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		return r.printSettings(c, defaults(r.env()), bootstrap.SettingsFile{})
+	}}
+	initCmd := &cobra.Command{Use: "init", Short: "创建用户默认设置，保留已有文件", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		path, err := initialize(c.Context(), r.env())
+		if err != nil {
 			return err
 		}
-		if o.json {
-			return term.WriteJSON(r.Out, term.Document{Schema: "netops.config." + action + ".v1", Generated: r.Now().UTC(), Result: map[string]any{"path": path, "valid": true}})
+		json, _ := c.Flags().GetBool("json")
+		if json {
+			return ncli.WriteCommandResult(c, map[string]string{"path": path}, nil)
 		}
-		return term.Printf(r.Out, "配置检查通过（未验证远程访问）\n")
+		return term.Printf(c.OutOrStdout(), "配置文件：%s\n", path)
+	}}
+	group.AddCommand(defaultCmd, initCmd)
+	return group
+}
+
+func (r Runtime) printSettings(c *cobra.Command, s settings, doc bootstrap.SettingsFile) error {
+	locations := settingcli.DescribeResolved(r.env(), doc, s.profile, s.Inventory)
+	if s.profile == nil && s.Inventory != "" && r.Environ["NETOPS_INVENTORY"] != "" {
+		locations.InventorySource = "NETOPS_INVENTORY"
 	}
-	if o.json {
-		return term.WriteJSON(r.Out, term.Document{Schema: "netops.config." + action + ".v1", Generated: r.Now().UTC(), Result: struct {
-			Path     string   `json:"path,omitempty"`
+	asJSON, _ := c.Flags().GetBool("json")
+	if asJSON {
+		return ncli.WriteCommandResult(c, struct {
+			settingcli.Locations
 			Settings settings `json:"settings"`
-		}{path, s}})
+		}{locations, s}, nil)
 	}
 	body, err := yaml.Marshal(s)
 	if err != nil {
 		return err
 	}
-	_, err = r.Out.Write(body)
+	if err = locations.WriteText(c.OutOrStdout()); err != nil {
+		return err
+	}
+	_, err = c.OutOrStdout().Write(body)
 	return err
 }

@@ -62,10 +62,13 @@ func (r Runtime) latest() string {
 	if r.collectionRoot != "" {
 		return store.LatestDir(r.collectionRoot)
 	}
+	if r.profile != nil {
+		return store.LatestDir(r.env().ToolDir(r.profile.Name))
+	}
 	return store.LatestDir(r.env().CollectionDir())
 }
 func (r Runtime) collectionPath(name, legacy string) (string, error) {
-	if r.collectionRoot != "" {
+	if r.collectionRoot != "" || r.profile != nil {
 		return filepath.Join(r.latest(), name), nil
 	}
 	return collectionPath(r.env(), name, legacy)

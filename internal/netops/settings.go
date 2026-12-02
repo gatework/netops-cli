@@ -1,6 +1,7 @@
 package netops
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,18 +16,22 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/store/disk"
 )
 
 type settings struct {
-	Inventory string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
-	Netdisco  inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
-	Directory string                   `yaml:"directory" json:"directory"`
-	Parallel  int                      `yaml:"parallel" json:"parallel"`
-	Timeout   time.Duration            `yaml:"timeout" json:"timeout"`
-	SSH       sshSettings              `yaml:"ssh" json:"ssh"`
-	TFTP      transferSettings         `yaml:"tftp" json:"tftp"`
+	profile     *bootstrap.Environment
+	Environment string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
+	Snapshot    string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
+	Inventory   string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
+	Netdisco    inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
+	Directory   string                   `yaml:"directory" json:"directory"`
+	Parallel    int                      `yaml:"parallel" json:"parallel"`
+	Timeout     time.Duration            `yaml:"timeout" json:"timeout"`
+	SSH         sshSettings              `yaml:"ssh" json:"ssh"`
+	TFTP        transferSettings         `yaml:"tftp" json:"tftp"`
 }
 type sshSettings struct {
 	Protocol   string `yaml:"protocol" json:"protocol"`
@@ -52,6 +57,9 @@ func defaults(e bootstrap.Env) settings {
 		Netdisco: inventory.NetdiscoConfig{DBSSLMode: "verify-full", CacheMode: "prefer", CacheTTL: 72 * time.Hour, CacheDirectory: filepath.Join(e.DataDir(), "inventory")}}
 }
 func (s settings) validate() error {
+	if s.Snapshot != "" && !evidence.Digest(s.Snapshot).Valid() {
+		return bootstrap.FieldError("snapshot")
+	}
 	for _, raw := range []string{s.Netdisco.URL, s.TFTP.Root} {
 		if strings.Contains(raw, "://") {
 			u, e := url.Parse(raw)
@@ -85,12 +93,34 @@ func (r Runtime) env() bootstrap.Env {
 }
 func (r Runtime) load(ctx context.Context, o options) (settings, string, error) {
 	e := r.env()
-	s := defaults(e)
 	document, err := e.ReadSettings(ctx, o.config, o.noSettings)
 	if err != nil {
-		return s, "", bootstrap.ErrConfig
+		return settings{}, "", errors.Join(bootstrap.ErrConfig, err)
 	}
+	return r.loadDocument(ctx, o, document)
+}
+func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap.SettingsFile) (settings, string, error) {
+	e := r.env()
+	s := defaults(e)
 	path := document.Path
+	var configured struct {
+		Environment string `yaml:"environment"`
+	}
+	if err := yaml.Unmarshal(document.Body, &configured); err != nil {
+		return s, path, bootstrap.ErrConfig
+	}
+	profile, err := e.ReadEnvironment(ctx, o.environment, configured.Environment)
+	if err != nil {
+		return s, path, err
+	}
+	if profile != nil {
+		tool := e.ToolDir(profile.Name)
+		s.Directory, s.Netdisco.CacheDirectory = filepath.Join(tool, "runs"), filepath.Join(tool, "inventory")
+		s.SSH.Port, s.SSH.KnownHosts, s.SSH.Jump = profile.SSH.Port, profile.SSH.KnownHosts, profile.SSH.Jump
+		s.SSH.Policy = cmp.Or(profile.SSH.HostKeyPolicy, s.SSH.Policy)
+		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
+		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
+	}
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
@@ -131,6 +161,15 @@ func (r Runtime) load(ctx context.Context, o options) (settings, string, error) 
 	}
 	if o.root != "" {
 		s.TFTP.Root = o.root
+	}
+	if profile != nil {
+		if s.Inventory != "" && filepath.Clean(s.Inventory) != filepath.Clean(profile.Inventory) {
+			return s, path, fmt.Errorf("%w: inventory 与所选环境不一致", bootstrap.ErrConfig)
+		}
+		if profile.Inventory == "" {
+			return s, path, bootstrap.ErrConfig
+		}
+		s.Inventory, s.Environment, s.profile = profile.Inventory, profile.Name, profile
 	}
 	return s, path, s.validate()
 }

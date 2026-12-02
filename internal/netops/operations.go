@@ -7,13 +7,11 @@ import (
 	"net/netip"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
@@ -30,6 +28,8 @@ import (
 // accounting to ops.Backup. Exact current bytes survive a later Close failure.
 type backupDialer struct {
 	ops.Dialer
+
+	shared   *archive.Archive
 	save     bool
 	st       *store.Store
 	now      func() time.Time
@@ -70,11 +70,22 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 		wrapped = &backupSession{Session: s, cfg: cfg}
 		return fn(ctx, wrapped)
 	})
-	if wrapped != nil && wrapped.text != "" {
+	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	at := d.now()
+	var text string
+	if wrapped != nil {
+		text = wrapped.text
+	}
+	if d.shared != nil {
+		_, storeErr := d.shared.ObserveSession(pc, dev, dev.Labels["view"], cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+			return archive.ReadResult{Text: text, ObservedAt: at, CloseErr: closeErr}, op
+		})
+		op = errors.Join(op, storeErr)
+	}
+	if text != "" {
 		d.progress.stage(dev, backupStore, time.Now())
-		pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		receipt, err := backup.Save(pc, d.st, dev, []byte(wrapped.text), d.now(), cache.SourceCollected)
+		receipt, err := backup.Save(pc, d.st, dev, []byte(text), at, cache.SourceCollected)
 		d.mu.Lock()
 		d.receipts = append(d.receipts, receipt)
 		d.mu.Unlock()
@@ -114,6 +125,12 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	}
 	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details || o.save)
 	adapted := &backupDialer{Dialer: d, save: o.save, st: st, progress: display.stages, now: r.Now}
+	if s.profile != nil {
+		adapted.shared, err = archive.Open(filepath.Join(s.profile.CacheDir, "configurations"))
+		if err != nil {
+			return err
+		}
+	}
 	rep, err := ops.Backup(ctx, ops.BackupRequest{Devices: live, Dialer: adapted, Archive: ar, Workers: s.Parallel, Timeout: s.Timeout, Events: display.events, Dialect: dialect, Now: r.Now})
 	if display.close != nil {
 		err = errors.Join(err, display.close(rep.Results))
@@ -193,11 +210,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 	if len(commands) == 0 {
 		return errUsage
 	}
-	dir, err := r.collectionPath("runtime", "snapshots")
-	if err != nil {
-		return err
-	}
-	snap, err := snapshot.Open(dir)
+	snap, err := r.runtimeStore(ds)
 	if err != nil {
 		return err
 	}
@@ -207,7 +220,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 	}
 	req := ops.RefreshRequest{Devices: ds, Dimensions: []evidence.Dimension{"commands"}, Probes: ops.CommandSet{"commands": commands}, Dialer: d, Snapshots: snap, RequireIdentity: true, Workers: s.Parallel, Timeout: s.Timeout, Policy: policy, Now: r.Now}
 	data, err := r.collectRuntime(ctx, req, "采集设备回显")
-	result.Batch, result.Receipts = data.Rounds, data.Receipts
+	result.Batch, result.Receipts, result.Freshness = data.Rounds, data.Receipts, data.Freshness
 	result.Success = err == nil && len(data.Receipts) == len(ds)
 	for _, receipt := range data.Receipts {
 		status := batch.StateSucceeded
@@ -251,6 +264,18 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 	return err
 }
 
+func (r Runtime) runtimeStore(ds []device.Device) (ops.Snapshots, error) {
+	if r.profile != nil {
+		inv, _ := device.New(ds)
+		return snapshot.NewFleet(r.profile.CacheDir, inv), nil
+	}
+	dir, err := r.collectionPath("runtime", "snapshots")
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.Open(dir)
+}
+
 func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Device, c capture.Capture) (artifact, error) {
 	var body []byte
 	for _, output := range c.Outputs {
@@ -279,88 +304,4 @@ func (r Runtime) collectRuntime(ctx context.Context, req ops.RefreshRequest, pha
 	data, err := ops.Refresh(ctx, req)
 	progress.Close()
 	return data, errors.Join(err, progress.Err())
-}
-
-type scriptResult struct {
-	Accepted int          `json:"accepted"`
-	Saved    bool         `json:"saved"`
-	Skipped  bool         `json:"skipped"`
-	Code     failure.Code `json:"code,omitempty"`
-}
-
-func (r Runtime) deploy(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, scripts map[string][]string, st *store.Store, result *runResult) error {
-	if o.stopAfter < 0 {
-		return errUsage
-	}
-	var failed atomic.Int64
-	var mu sync.Mutex
-	rep, err := batch.Run(ctx, ds, batch.Options[scriptResult]{Workers: s.Parallel, Timeout: s.Timeout, Events: batchEvents[scriptResult](r), Task: func(ctx context.Context, dev device.Device) (v scriptResult, err error) {
-		if o.stopAfter > 0 && failed.Load() >= int64(o.stopAfter) {
-			v.Skipped = true
-			return v, batch.ErrSkipped
-		}
-		cmds, ok := scripts[dev.Platform]
-		if !ok {
-			cmds = scripts[""]
-		}
-		if len(cmds) == 0 {
-			v.Skipped = true
-			return v, batch.ErrSkipped
-		}
-		op, ce := d.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
-			return scriptSession(ctx, session, cmds, o, dev, st, &v, &mu, result)
-		})
-		err = errors.Join(op, ce)
-		if err != nil {
-			failed.Add(1)
-			v.Code = failure.Primary(err)
-		}
-		return v, err
-	}, Sink: func(ctx context.Context, res batch.Result[scriptResult]) error {
-		_, e := st.WriteJSON(ctx, "scripts/"+store.Name(res.Device.ID)+".json", res.Value)
-		return e
-	}})
-	result.Batch = rep.Summary()
-	result.Success = !rep.Failed() && err == nil
-	for _, x := range rep.Results {
-		status := string(x.State)
-		reason := string(failure.Primary(x.Err))
-		if x.Value.Skipped {
-			status = "skipped"
-			reason = "not_admitted"
-		}
-		updateTarget(result, x.Device.ID, status, reason)
-	}
-	return err
-}
-
-func scriptSession(ctx context.Context, session ops.Session, cmds []string, o options, dev device.Device, st *store.Store, v *scriptResult, mu *sync.Mutex, result *runResult) error {
-	for _, line := range cmds {
-		if e := session.Write(ctx, change.Command{Text: line, Sensitive: true}); e != nil {
-			return e
-		}
-		v.Accepted++
-	}
-	if o.save {
-		if e := session.Save(ctx); e != nil {
-			return e
-		}
-		v.Saved = true
-	}
-	if o.backup {
-		cfg, ok := session.(ops.ConfigReader)
-		if !ok {
-			return failure.New(failure.CodeUnsupported, "deploy: backup")
-		}
-		text, e := cfg.Config(ctx)
-		if e != nil {
-			return e
-		}
-		rec, e := st.Write(ctx, filename(dev, ".txt"), []byte(text))
-		mu.Lock()
-		result.Artifacts = append(result.Artifacts, artifact{Device: dev.ID, Path: filename(dev, ".txt"), Bytes: len(text), SHA256: string(evidence.DigestString(text)), Durable: rec.Durable, Kind: "text", Purpose: configurationArtifact})
-		mu.Unlock()
-		return e
-	}
-	return nil
 }

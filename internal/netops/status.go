@@ -19,32 +19,60 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/backup"
 	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 )
 
+type coverageRow struct {
+	FailedAnswers        int           `json:"failed_answers,omitempty"`
+	Failure              failure.Code  `json:"failure,omitempty"`
+	Device               string        `json:"device"`
+	Covered              bool          `json:"covered"`
+	Answers              int           `json:"answers"`
+	RecordedAt           time.Time     `json:"recorded_at,omitzero"`
+	Configuration        *archive.Head `json:"configuration,omitempty"`
+	Attempt              *cache.Status `json:"attempt,omitempty"`
+	ConfigurationAttempt *cache.Status `json:"configuration_attempt,omitempty"`
+}
 type collectionObservations struct {
-	Directory string               `json:"directory"`
-	Backup    *backup.Observations `json:"backup,omitempty"`
-	Runtime   []cache.Receipt      `json:"runtime,omitempty"`
+	Environment string               `json:"environment,omitempty"`
+	Devices     []coverageRow        `json:"devices"`
+	Directory   string               `json:"directory"`
+	Backup      *backup.Observations `json:"backup,omitempty"`
+	Runtime     []cache.Receipt      `json:"runtime,omitempty"`
 }
 
-func (r Runtime) collectionStatus(ctx context.Context, base *options) *cobra.Command {
-	group := &cobra.Command{Use: "collection", GroupID: "collect", Short: "查看采集证据"}
+func (r Runtime) cacheStatus(base *options) *cobra.Command {
 	var root string
-	cmd := &cobra.Command{Use: "status", Short: "查看配置备份和运行态的采集回执", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd := &cobra.Command{Use: "status", Short: "按清单核对配置备份、运行回显和最近采集结果", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		ctx := cmd.Context()
 		sel, err := ncli.DeviceSelector(cmd)
 		if err != nil {
 			return err
 		}
 		r.collectionRoot = bootstrap.ResolvePath(root, ".", r.Home)
-		s, _, err := r.load(ctx, *base)
+		s, path, err := r.load(ctx, *base)
 		if err != nil {
 			return err
 		}
+		r.profile = s.profile
 		status, err := r.observations(ctx, s.Directory, sel)
+		if err != nil {
+			return err
+		}
+		s.Netdisco.CacheMode = string(inventory.CacheOnly)
+		inv, err := r.readInventory(ctx, s, func() (map[string]string, error) { return r.loadCredentials(ctx, path, base.envFile) }, false)
+		switch {
+		case err == nil:
+			err = status.coverage(ctx, inv, sel, s.profile)
+		case errors.Is(err, errMissingInventory), errors.Is(err, inventory.ErrCacheEmpty):
+			err = nil // Standalone backups retain their own durable selection manifest.
+		}
 		if err != nil {
 			return err
 		}
@@ -61,10 +89,78 @@ func (r Runtime) collectionStatus(ctx context.Context, base *options) *cobra.Com
 		}
 		return nil
 	}}
-	cmd.Flags().StringVar(&root, "collection-dir", "", "采集根目录")
-	cmd.Flags().StringArray("select", nil, "包含匹配的采集记录，可重复")
-	group.AddCommand(cmd)
-	return group
+	cmd.Flags().StringVar(&root, "collection-dir", "", "本工具批次与采集目录")
+	return cmd
+}
+
+func (s *collectionObservations) coverage(ctx context.Context, inv *device.Inventory, sel device.Selector, profile *bootstrap.Environment) error {
+	var fleet *snapshot.Fleet
+	var configs *archive.Archive
+	if profile != nil {
+		s.Environment = profile.Name
+		fleet = snapshot.NewFleet(profile.CacheDir, inv)
+		var err error
+		configs, err = archive.OpenExisting(filepath.Join(profile.CacheDir, "configurations"))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	covered := make(map[string]bool)
+	for _, rec := range s.Runtime {
+		if d, ok := inv.ByAddr(rec.Device.Mgmt); ok && matchesDevice(rec.Device, d) && receiptFailure(rec) == "" {
+			covered[d.ID] = true
+		}
+	}
+	if s.Backup != nil {
+		for _, rec := range s.Backup.Records {
+			if d, ok := inv.ByAddr(rec.Host); ok && rec.Matches(d) && rec.Status == backup.StatusAvailable {
+				covered[d.ID] = true
+			}
+		}
+	}
+	s.Devices = []coverageRow{}
+	for _, d := range inv.Select(sel) {
+		row := coverageRow{Device: d.ID, Covered: covered[d.ID]}
+		if fleet != nil {
+			if err := row.sharedCoverage(ctx, d, fleet, configs); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				row.Failure = failure.CodeStorage
+			}
+		}
+		s.Devices = append(s.Devices, row)
+	}
+	return ctx.Err()
+}
+
+func (row *coverageRow) sharedCoverage(ctx context.Context, d device.Device, fleet *snapshot.Fleet, configs *archive.Archive) error {
+	c, _, err := fleet.Load(ctx, d.Mgmt)
+	if err != nil {
+		return err
+	}
+	for _, out := range c.Outputs {
+		if out.OK() {
+			row.Answers++
+		} else {
+			row.FailedAnswers++
+		}
+	}
+	row.RecordedAt = c.RecordedAt()
+	if st, ok, err := fleet.Status(ctx, d.Mgmt); err != nil {
+		return err
+	} else if ok {
+		row.Attempt = &st
+	}
+	if configs != nil {
+		head, st, err := configs.Status(ctx, store.DeviceKey(d, d.Labels["view"]))
+		if err != nil && !errors.Is(err, archive.ErrNotFound) {
+			return err
+		}
+		row.Configuration, row.ConfigurationAttempt = head, st
+	}
+	row.Covered = row.Covered || row.Answers > 0 || row.Configuration != nil
+	return nil
 }
 
 func (r Runtime) observations(ctx context.Context, runs string, sel device.Selector) (collectionObservations, error) {
@@ -108,7 +204,7 @@ func (r Runtime) observations(ctx context.Context, runs string, sel device.Selec
 			return status, err
 		}
 		if ok {
-			dev, match, err := selectedDevice(ctx, sel, rec.Device, path)
+			dev, match, err := selectedDevice(ctx, sel, rec.Device, path, nil)
 			if err != nil {
 				return status, err
 			}
@@ -193,8 +289,16 @@ func receiptFailure(rec cache.Receipt) failure.Code {
 	return failure.CodeUnset
 }
 
-func (s collectionObservations) incomplete() bool {
-	if s.Backup == nil && len(s.Runtime) == 0 || s.Backup != nil && s.Backup.Counts.Available != s.Backup.Counts.Selected {
+func (s *collectionObservations) incomplete() bool {
+	for _, row := range s.Devices {
+		if !row.Covered || row.FailedAnswers > 0 || row.Failure != "" || row.Attempt != nil && row.Attempt.Failed() || row.ConfigurationAttempt != nil && row.ConfigurationAttempt.Failed() {
+			return true
+		}
+	}
+	if s.Devices != nil && len(s.Devices) == 0 {
+		return true
+	}
+	if len(s.Devices) == 0 && s.Backup == nil && len(s.Runtime) == 0 || s.Backup != nil && s.Backup.Counts.Available != s.Backup.Counts.Selected {
 		return true
 	}
 	for _, rec := range s.Runtime {
@@ -205,7 +309,7 @@ func (s collectionObservations) incomplete() bool {
 	return false
 }
 
-func (s collectionObservations) render(w io.Writer) error {
+func (s *collectionObservations) render(w io.Writer) error {
 	if err := term.Printf(w, "采集目录 %s\n", term.SingleLine(s.Directory)); err != nil {
 		return err
 	}
@@ -215,8 +319,13 @@ func (s collectionObservations) render(w io.Writer) error {
 			return err
 		}
 	}
+	if len(s.Devices) > 0 {
+		if err := renderCoverage(w, s.Devices); err != nil {
+			return err
+		}
+	}
 	if len(s.Runtime) == 0 {
-		if s.Backup == nil {
+		if s.Backup == nil && len(s.Devices) == 0 {
 			return term.Printf(w, "所选范围暂无采集证据，请运行 netops collect\n")
 		}
 		return nil
@@ -242,4 +351,32 @@ func (s collectionObservations) render(w io.Writer) error {
 		return err
 	}
 	return term.Printf(w, "另有 %d 台，使用 --select 筛选或 --format json 查看全部\n", remaining)
+}
+
+func renderCoverage(w io.Writer, rows []coverageRow) error {
+	table := term.NewTable("设备", "覆盖", "成功回显", "最近回显", "配置观测", "最近失败")
+	for _, row := range rows {
+		state := "缺少证据"
+		if row.Covered {
+			state = "可用"
+		}
+		var configAt time.Time
+		if row.Configuration != nil {
+			configAt = row.Configuration.Checked
+		}
+		code := row.Failure
+		if row.Attempt != nil && row.Attempt.Failed() {
+			code = row.Attempt.Failure
+		}
+		if row.ConfigurationAttempt != nil && row.ConfigurationAttempt.Failed() {
+			code = row.ConfigurationAttempt.Failure
+		}
+		if row.FailedAnswers > 0 && code == "" {
+			code = failure.CodeIncomplete
+		}
+		table.Add(row.Device, state, fmt.Sprint(row.Answers), term.Time(row.RecordedAt), term.Time(configAt), term.Chinese().Text(string(code)))
+	}
+
+	_, err := table.Render(w, 0)
+	return err
 }

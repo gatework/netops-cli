@@ -160,7 +160,7 @@ func TestPlanAndInvalidScriptNeverDial(t *testing.T) {
 	if d.opened != 0 {
 		t.Fatal("plan dialed")
 	}
-	if code := r.Run(t.Context(), []string{"deploy", "apply", "--script", "/missing", "--yes"}); code != 2 {
+	if code := r.Run(t.Context(), []string{"change", "plan", "deploy", "--script", "/missing"}); code != 2 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 0 {
@@ -188,22 +188,43 @@ func TestTopologyApplyVerifiesConfirmedDescription(t *testing.T) {
 	}
 	d := &fakeDialer{s: s}
 	r, out, diag := testRuntime(t, d)
-	args := []string{"topology", "apply", "--select", "sw1", "--quiet", "--json"}
-	if code := r.Run(t.Context(), args); code == 0 || d.opened != 0 {
-		t.Fatalf("unconfirmed apply: exit %d, opened %d sessions", code, d.opened)
+	id := issueTestPlan(t, r, out, "topology", "--live", "--select", "sw1")
+	previous := d.opened
+	for _, confirm := range []string{"", id[:12]} {
+		if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", confirm}); code != 2 || d.opened != previous {
+			t.Fatalf("unexpected confirmation: exit %d, dials %d", code, d.opened)
+		}
 	}
 	out.Reset()
 	diag.Reset()
-	if code := r.Run(t.Context(), append(args, "--yes")); code != 0 {
-		t.Fatalf("confirmed apply: exit %d, stderr %q, stdout %s", code, diag, out)
+	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 0 {
+		t.Fatalf("confirmed apply: %d: %s %s", code, diag, out)
 	}
-	var doc struct{ Result runResult }
+	var doc struct{ Result attemptSummary }
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(s.calls, edit) || !doc.Result.Success || len(doc.Result.Targets) != 1 || doc.Result.Targets[0].Status != "succeeded" {
 		t.Fatalf("writes %v, targets %+v", s.calls, doc.Result.Targets)
 	}
+	attempt := doc.Result.ID
+	before := slices.Clone(s.calls)
+	out.Reset()
+	if code := r.Run(t.Context(), []string{"change", "verify", attempt, "--quiet", "--json"}); code != 0 || !slices.Equal(before, s.calls) {
+		t.Fatalf("verify wrote commands, or failed: %v %s", code, out)
+	}
+	id = issueTestPlan(t, r, out, "topology", "--offline")
+	s.reply = func(cmd string) string {
+		if cmd == "show cdp neighbors detail" {
+			return "Device ID: recabled\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n"
+		}
+		return "interface GigabitEthernet1/0/1\n description To_peer_Gi1/0/2\n!\n"
+	}
+	out.Reset()
+	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 || !slices.Equal(before, s.calls) {
+		t.Fatalf("applied despite a changed neighbor: %v %s", code, out)
+	}
+
 }
 func TestExecRejectsWriteBeforeDial(t *testing.T) {
 	d := &fakeDialer{s: &fakeSession{}}
@@ -223,7 +244,9 @@ func TestScriptThresholdDoesNotStartRemainingDevices(t *testing.T) {
 	if e := os.WriteFile(script, []byte("configure terminal\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if code := r.Run(t.Context(), []string{"deploy", "apply", "--script", script, "--parallel", "1", "--stop-after-failures", "1", "--yes", "--quiet", "--json"}); code != 1 {
+	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--parallel", "1", "--stop-after-failures", "1")
+	out.Reset()
+	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 1 {
@@ -266,7 +289,7 @@ func TestArtifactTamperingIsRejected(t *testing.T) {
 }
 
 func TestEmptyAndUnmatchedInputsNeverDial(t *testing.T) {
-	for _, args := range [][]string{{"exec", "plan"}, {"deploy", "apply", "--yes"}, {"deploy", "plan"}} {
+	for _, args := range [][]string{{"exec", "plan"}, {"change", "apply", "--yes"}, {"change", "plan", "deploy"}} {
 		d := &fakeDialer{s: &fakeSession{}}
 		r, _, _ := testRuntime(t, d)
 		if code := r.Run(t.Context(), args); code != 2 {
@@ -298,7 +321,7 @@ func TestConfigShowRejectsCredentialURL(t *testing.T) {
 			key = "NETOPS_TFTP_ROOT"
 		}
 		r.Environ[key] = raw
-		if code := r.Run(t.Context(), []string{"config", "show"}); code != 2 {
+		if code := r.Run(t.Context(), []string{"settings", "show"}); code != 2 {
 			t.Fatalf("%s code=%d", key, code)
 		}
 		if strings.Contains(out.String()+diag.String(), "secret") {
@@ -310,7 +333,7 @@ func TestConfigShowRejectsCredentialURL(t *testing.T) {
 func TestApplySettlementOverwritesDiscoveryStatuses(t *testing.T) {
 	result := runResult{Success: true, Targets: []target{{Device: testDevice("1"), Status: "succeeded"}, {Device: testDevice("2"), Status: "succeeded"}}}
 	settleTopology(&result, ops.DeployReport{Pending: []device.Device{testDevice("2")}, Waves: []ops.WaveReport{{Outcomes: []ops.Outcome{{Device: testDevice("1"), Record: apply.Record{Status: apply.StatusUncertain, Failure: failure.CodeRejected}}}}}})
-	if result.Success || result.Targets[0].Status != "failed" || result.Targets[1].Status != "not_started" {
+	if result.Success || result.Targets[0].Status != "uncertain" || result.Targets[1].Status != "not_started" {
 		t.Fatalf("%+v", result)
 	}
 }
@@ -347,13 +370,12 @@ func TestInvalidExclusionsStopBeforeDeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"name", "model"} {
-		for _, action := range []string{"plan", "apply"} {
-			out.Reset()
-			diag.Reset()
-			args := []string{"deploy", action, "--script", script, "--yes", "--" + field + "-match", "glob", "--exclude-" + field, "["}
-			if code := r.Run(t.Context(), args); code != 2 || d.opened != 0 || out.Len() != 0 || !strings.Contains(diag.String(), "--"+field+"-match") {
-				t.Fatalf("%v: exit %d, dials %d, stderr %s", args, code, d.opened, diag.String())
-			}
+		out.Reset()
+		diag.Reset()
+		args := []string{"change", "plan", "deploy", "--script", script, "--" + field + "-match", "glob", "--exclude-" + field, "["}
+		if code := r.Run(t.Context(), args); code != 2 || d.opened != 0 || out.Len() != 0 || !strings.Contains(diag.String(), "--"+field+"-match") {
+			t.Fatalf("%v: exit %d, dials %d, stderr %s", args, code, d.opened, diag)
 		}
+
 	}
 }

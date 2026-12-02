@@ -1,14 +1,19 @@
 package netops
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/cli/cachecmd"
 
 	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
@@ -30,6 +35,8 @@ import (
 )
 
 type runResult struct {
+	Scripts   []scriptResult        `json:"scripts,omitempty"`
+	Freshness []cache.Freshness     `json:"-"`
 	Topology  []topologyObservation `json:"topology,omitempty"`
 	Receipts  []cache.Receipt       `json:"receipts,omitempty"`
 	Backups   []backup.FileReceipt  `json:"backups,omitempty"`
@@ -74,10 +81,11 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 	if err != nil {
 		return err
 	}
+	r.profile = s.profile
 	if action == "run" && (group == "backup" || group == "exec") {
 		r.emit("正在读取采集目标…\n")
 	}
-	devices, rows, err := r.selectTargets(ctx, group, action, s, credentials, o)
+	devices, rows, err := r.selectTargets(ctx, group, s, credentials, o)
 	result := runResult{Operation: strings.TrimPrefix(o.canonical, "netops."), Targets: rows, Success: err == nil}
 	if errors.Is(err, errStaleInventory) {
 		result.Reason = "inventory_refresh_failed"
@@ -108,7 +116,7 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		_ = r.render(result, o)
 		return &exitError{term.ExitError}
 	}
-	dialer, err := r.operationDialer(ctx, group, action, o, s, env)
+	dialer, err := r.operationDialer(ctx, group, o, s, env)
 	if err != nil {
 		return err
 	}
@@ -131,7 +139,7 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 func (o options) prepareAccess(group, action string, devices []device.Device, s settings, load credentialLoader) (map[string]string, error) {
 	var env map[string]string
 	plan := action == "plan" && group != "topology"
-	if len(devices) > 0 && !o.storedTopology(group, action) && (!plan || o.method == "remote") {
+	if len(devices) > 0 && !o.storedTopology(group) && (!plan || o.method == "remote") {
 		var err error
 		env, err = load()
 		if err != nil {
@@ -146,14 +154,14 @@ func (o options) prepareAccess(group, action string, devices []device.Device, s 
 	return env, nil
 }
 
-func (o options) storedTopology(group, action string) bool {
-	return group == "topology" && action != "apply" && !o.acquire
+func (o options) storedTopology(group string) bool {
+	return group == "topology" && !o.acquire && !o.auto
 }
 
-func (r Runtime) selectTargets(ctx context.Context, group, action string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
-	query := group == "inventory" || group == "topology" && action != "apply"
-	if o.storedTopology(group, action) {
-		o.selectionSnapshot = r.topologySnapshot(o.snapshot)
+func (r Runtime) selectTargets(ctx context.Context, group string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
+	query := group == "inventory" || group == "topology"
+	if o.storedTopology(group) && s.profile == nil {
+		o.selectionSnapshot = r.topologySnapshot()
 	}
 	if query {
 		s.Netdisco.CacheMode = string(inventory.CacheOnly)
@@ -162,8 +170,8 @@ func (r Runtime) selectTargets(ctx context.Context, group, action string, s sett
 		}
 	}
 	devices, rows, err := r.devices(ctx, s, credentials, o)
-	if o.storedTopology(group, action) && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
-		source, readErr := r.snapshotInventory(ctx, o)
+	if o.storedTopology(group) && s.profile == nil && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
+		source, readErr := r.snapshotInventory(ctx)
 		if readErr != nil {
 			return nil, nil, readErr
 		}
@@ -176,11 +184,11 @@ func (r Runtime) selectTargets(ctx context.Context, group, action string, s sett
 	return devices, rows, err
 }
 
-func (r Runtime) operationDialer(ctx context.Context, group, action string, o options, s settings, env map[string]string) (ops.Dialer, error) {
-	if o.storedTopology(group, action) {
+func (r Runtime) operationDialer(ctx context.Context, group string, o options, s settings, env map[string]string) (ops.Dialer, error) {
+	if o.storedTopology(group) {
 		return nil, nil //nolint:nilnil // stored analysis has no device session
 	}
-	if group == "deploy" || group == "topology" && action == "apply" || o.save {
+	if group == "backup" && o.save {
 		if err := r.confirm(ctx, o); err != nil {
 			return nil, err
 		}
@@ -188,7 +196,7 @@ func (r Runtime) operationDialer(ctx context.Context, group, action string, o op
 	if r.Dialer != nil {
 		return r.Dialer, nil
 	}
-	return r.dialer(s, env, group == "deploy")
+	return r.dialer(s, env, false)
 }
 
 func (r Runtime) runOperation(ctx context.Context, group, action string, devices []device.Device, dialer ops.Dialer, s settings, env map[string]string, o options, scripts map[string][]string, batchStore *store.Store, result *runResult) (err error) {
@@ -201,10 +209,8 @@ func (r Runtime) runOperation(ctx context.Context, group, action string, devices
 		}
 	case "exec":
 		err = r.collect(ctx, devices, dialer, s, o, scripts[""], batchStore, result)
-	case "deploy":
-		err = r.deploy(ctx, devices, dialer, s, o, scripts, batchStore, result)
 	case "topology":
-		err = r.topology(ctx, action, devices, dialer, s, o, batchStore, result)
+		err = r.topology(ctx, action, devices, dialer, s, o, result)
 	}
 	return err
 }
@@ -222,7 +228,7 @@ func (r Runtime) finish(ctx context.Context, o options, batchStore *store.Store,
 	if err != nil || ctx.Err() != nil {
 		result.Success = false
 	}
-	doc := term.Document{Schema: o.canonical + ".v1", Generated: r.Now().UTC(), Result: result}
+	doc := term.Document{Schema: o.canonical + ".v1", Generated: r.Now().UTC(), Result: result, Freshness: result.Freshness}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if _, e := batchStore.WriteJSON(persistCtx, "report.json", doc); e != nil {
@@ -249,7 +255,7 @@ func (r Runtime) finish(ctx context.Context, o options, batchStore *store.Store,
 	return nil
 }
 func (r Runtime) render(result runResult, o options) error {
-	doc := term.Document{Schema: o.canonical + ".v1", Generated: r.Now().UTC(), Result: result}
+	doc := term.Document{Schema: o.canonical + ".v1", Generated: r.Now().UTC(), Result: result, Freshness: result.Freshness}
 	return r.renderDocument(doc, result, o)
 }
 
@@ -443,10 +449,36 @@ func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *op
 	if !slices.Contains([]string{"cli", "tftp", "remote"}, o.method) || !slices.Contains([]string{"strict", "selected", "verified"}, o.policy) || o.policy == "verified" && o.method != "tftp" {
 		return s, nil, nil, errUsage
 	}
+	if group == "topology" {
+		if err := r.resolveTopologySource(ctx, s, o); err != nil {
+			return s, nil, nil, err
+		}
+	}
+	if s.profile != nil && !o.noSettings {
+		o.envFile = cmp.Or(o.envFile, s.profile.EnvFile)
+	}
 	credentials := sync.OnceValues(func() (map[string]string, error) {
 		return r.loadCredentials(ctx, path, o.envFile)
 	})
 	return s, credentials, scripts, nil
+}
+func (r Runtime) resolveTopologySource(ctx context.Context, s settings, o *options) error {
+	if !o.acquire {
+		o.snapshot = cmp.Or(o.snapshot, s.Snapshot)
+	}
+	o.auto = s.profile != nil && o.snapshot == "" && !o.offline && !o.acquire
+	if o.snapshot == "" {
+		return nil
+	}
+	set, err := cachecmd.Pinned(ctx, r.env(), o.environment, s.Environment, o.snapshot)
+	if err != nil {
+		return err
+	}
+	if set.Manifest.Kind != "runtime" {
+		return fmt.Errorf("%w: 拓扑需要运行回显快照", ncli.ErrUsage)
+	}
+	o.fixed = set
+	return nil
 }
 func admitCommands(group string, devices []device.Device, scripts map[string][]string, result *runResult) ([]device.Device, error) {
 	if group == "exec" {

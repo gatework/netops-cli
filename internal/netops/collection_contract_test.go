@@ -27,13 +27,17 @@ func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
 		args []string
 		hint string
 	}{
-		{[]string{"collect", "--host", "192.0.2.1"}, "--select"},
-		{[]string{"collect", "--workers", "5"}, "--parallel"},
-		{[]string{"topology", "discover", "--online"}, "--collect"},
-		{[]string{"topology", "discover", "--collect", "--snapshot", "existing"}, "--snapshot"},
-		{[]string{"backup", "run", "--json"}, "netops collect"},
-		{[]string{"exec", "run"}, "netops collect"},
-		{[]string{"deploy", "run", "--yes"}, "netops deploy apply"},
+		{[]string{"collect", "--host", "192.0.2.1"}, "--host"},
+		{[]string{"collect", "--workers", "5"}, "--workers"},
+		{[]string{"topology", "discover", "--online"}, "--online"},
+		{[]string{"topology", "discover", "--live", "--snapshot", "existing"}, "snapshot"},
+		{[]string{"backup", "run", "--json"}, "run"},
+		{[]string{"exec", "run"}, "run"},
+		{[]string{"deploy", "apply"}, "deploy"},
+		{[]string{"topology", "apply"}, "apply"},
+		{[]string{"cache", "unknown", "--help"}, "unknown"},
+		{[]string{"settings", "unknown", "--help"}, "unknown"},
+		{[]string{"change", "plan", "typo", "--help"}, "typo"},
 	} {
 		stderr.Reset()
 		if code := r.Run(t.Context(), tc.args); code != 2 || !strings.Contains(stderr.String(), tc.hint) || d.opened != 0 {
@@ -57,15 +61,16 @@ func TestStoredTopologyRespectsScopeAndNeverOpensDevice(t *testing.T) {
 	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, first.Mgmt.String()), c); err != nil {
 		t.Fatal(err)
 	}
+	id := importTestSnapshot(t, &r, out, root, first, second)
 	for _, tc := range []struct {
 		action, selected string
 		code             int
 	}{
-		{"discover", "sw1", 0}, {"plan", "sw1", 0}, {"discover", "sw2", 1}, {"plan", "sw2", 1},
+		{"discover", "sw1", 0}, {"discover", "sw2", 1},
 	} {
 		out.Reset()
 		stderr.Reset()
-		args := []string{"topology", tc.action, "--snapshot", root, "--select", tc.selected, "--json", "--quiet"}
+		args := []string{"topology", tc.action, "--snapshot", id, "--select", tc.selected, "--json", "--quiet"}
 		if code := r.Run(t.Context(), args); code != tc.code || d.opened != 0 || stderr.Len() != 0 {
 			t.Fatalf("%v: exit %d, opened %d, stderr %q", args, code, d.opened, stderr)
 		}
@@ -93,7 +98,7 @@ func TestCollectionStatusDistinguishesFailuresAndEmptySelection(t *testing.T) {
 	if code := r.Run(t.Context(), []string{"collect", "--quiet"}); code != 0 {
 		t.Fatal(code, stderr)
 	}
-	if code := r.Run(t.Context(), []string{"collection", "status", "--select", "sw2", "--quiet"}); code != 1 {
+	if code := r.Run(t.Context(), []string{"cache", "status", "--select", "sw2", "--quiet"}); code != 1 {
 		t.Fatalf("no evidence: exit %d, output %s", code, out)
 	}
 	store, err := snapshot.Open(filepath.Join(r.latest(), "runtime"))
@@ -105,7 +110,7 @@ func TestCollectionStatusDistinguishesFailuresAndEmptySelection(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"collection", "status", "--quiet"}); code != 1 || !strings.Contains(out.String(), "超时") {
+	if code := r.Run(t.Context(), []string{"cache", "status", "--quiet"}); code != 1 || !strings.Contains(out.String(), "超时") {
 		t.Fatalf("legacy failure: exit %d, output %s", code, out)
 	}
 	if d.opened != 1 || stderr.Len() != 0 {
@@ -179,7 +184,8 @@ func TestStandaloneSnapshotCanSupplyDeviceIdentity(t *testing.T) {
 	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, dev.Mgmt.String()), c); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"topology", "discover", "--snapshot", root, "--platform", dev.Platform, "--select", dev.Mgmt.String(), "--json", "--quiet"}
+	id := importTestSnapshot(t, &r, out, root, dev)
+	args := []string{"topology", "discover", "--snapshot", id, "--platform", dev.Platform, "--select", dev.Mgmt.String(), "--json", "--quiet"}
 	if code := r.Run(t.Context(), args); code != 0 || stderr.Len() != 0 || d.opened != 0 {
 		t.Fatalf("exit %d, stderr %s", code, stderr)
 	}
@@ -208,7 +214,7 @@ func TestFailedTopologyAcquisitionDoesNotReportStoredNeighbors(t *testing.T) {
 	if err := snapshot.WriteDir(t.Context(), filepath.Join(r.latest(), "runtime", first.Mgmt.String()), c); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"topology", "discover", "--collect", "--select", "sw1", "--max-age", "1m", "--json", "--quiet"}
+	args := []string{"topology", "discover", "--live", "--select", "sw1", "--json", "--quiet"}
 	if code := r.Run(t.Context(), args); code != 1 || stderr.Len() != 0 || len(d.opened) != 1 || d.opened[0].ID != first.ID {
 		t.Fatalf("exit %d, opened %+v, stderr %s", code, d.opened, stderr)
 	}
@@ -314,7 +320,7 @@ func TestCollectionStatusVerifiesBackupBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"collection", "status", "--select", "site=lab", "--quiet", "--json"}); code != 1 || d.opened != 1 {
+	if code := r.Run(t.Context(), []string{"cache", "status", "--select", "site=lab", "--quiet", "--json"}); code != 1 || d.opened != 1 {
 		t.Fatalf("exit %d, opened %d, %s", code, d.opened, stderr)
 	}
 	var doc struct{ Result collectionObservations }
@@ -336,7 +342,7 @@ func TestExplicitInventoryAcquisitionRejectsStaleFallback(t *testing.T) {
 	d := &fakeDialer{}
 	r, out, stderr := testRuntime(t, d)
 	r.Source = staleInventory{inventory.Static{Records: []device.Device{testDevice("1")}}}
-	if code := r.Run(t.Context(), []string{"inventory", "list", "--collect", "--json", "--quiet"}); code != 1 || d.opened != 0 || stderr.Len() != 0 {
+	if code := r.Run(t.Context(), []string{"inventory", "list", "--live", "--json", "--quiet"}); code != 1 || d.opened != 0 || stderr.Len() != 0 {
 		t.Fatalf("exit %d, opened %d, stderr %s", code, d.opened, stderr)
 	}
 	var doc struct{ Result runResult }
@@ -365,7 +371,7 @@ func TestCollectionAndStatusUseTheSamePositiveAndNegativeScope(t *testing.T) {
 		t.Fatalf("unexpected backups: %s %v", out, err)
 	}
 	out.Reset()
-	if code := r.Run(t.Context(), append([]string{"collection", "status", "--json", "--quiet"}, scope...)); code != 0 || d.opened != 1 {
+	if code := r.Run(t.Context(), append([]string{"cache", "status", "--json", "--quiet"}, scope...)); code != 0 || d.opened != 1 {
 		t.Fatalf("status: exit %d %s", code, stderr)
 	}
 	var status struct{ Result collectionObservations }
@@ -393,7 +399,8 @@ func TestSnapshotHostnameExclusionOverridesInventoryAlias(t *testing.T) {
 	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, dev.Mgmt.String()), c); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"topology", "discover", "--snapshot", root, "--select", "vendor=cisco model=C9*", "--exclude", "hostname=different-host", "--quiet", "--json"}
+	id := importTestSnapshot(t, &r, out, root, dev)
+	args := []string{"topology", "discover", "--snapshot", id, "--select", "vendor=cisco model=C9*", "--exclude", "hostname=different-host", "--quiet", "--json"}
 	if code := r.Run(t.Context(), args); code != 1 || d.opened != 0 {
 		t.Fatalf("exit %d %s", code, diag)
 	}

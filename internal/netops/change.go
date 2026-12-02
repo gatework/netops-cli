@@ -1,0 +1,388 @@
+package netops
+
+import (
+	"cmp"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/term"
+)
+
+// reviewedPlan is the complete private input to an apply. Source scripts are
+// captured at issue time. Only their checksums and command counts enter reports.
+type reviewedPlan struct {
+	planScope
+	Schema  int                 `json:"schema"`
+	Scripts map[string][]string `json:"scripts,omitempty"`
+}
+
+type planScope struct {
+	Kind        string                `json:"kind"`
+	Environment string                `json:"environment"`
+	Inventory   string                `json:"inventory,omitempty"`
+	SSH         sshSettings           `json:"ssh"`
+	Targets     []target              `json:"targets"`
+	Topology    []topologyObservation `json:"topology,omitempty"`
+	Snapshot    string                `json:"snapshot,omitempty"`
+	Parallel    int                   `json:"parallel"`
+	Timeout     time.Duration         `json:"timeout"`
+	StopAfter   int                   `json:"stop_after_failures"`
+	Policy      string                `json:"success_policy"`
+	Save        bool                  `json:"save"`
+	Backup      bool                  `json:"backup"`
+}
+
+type scriptReview struct {
+	Count  int             `json:"commands"`
+	Digest evidence.Digest `json:"sha256"`
+}
+
+type review struct {
+	planScope
+	Digest  evidence.Digest         `json:"digest"`
+	Scripts map[string]scriptReview `json:"scripts,omitempty"`
+}
+
+func (p reviewedPlan) review(id evidence.Digest) review {
+	v := review{planScope: p.planScope, Digest: id}
+	for platform, cmds := range p.Scripts {
+		if len(cmds) == 0 {
+			continue
+		}
+		if v.Scripts == nil {
+			v.Scripts = map[string]scriptReview{}
+		}
+		v.Scripts[platform] = scriptReview{Count: len(cmds), Digest: scriptDigest(cmds)}
+	}
+	return v
+}
+
+func scriptDigest(cmds []string) evidence.Digest {
+	b, _ := json.Marshal(cmds)
+	return evidence.DigestOf(b)
+}
+
+func (p reviewedPlan) devices() []device.Device {
+	var ds []device.Device
+	for _, row := range p.Targets {
+		if row.Status == "ready" {
+			ds = append(ds, row.Device)
+		}
+	}
+	return ds
+}
+
+func matchesDevice(a, b device.Device) bool {
+	return a.ID == b.ID && a.Mgmt == b.Mgmt && a.Name == b.Name && a.Platform == b.Platform && a.Role == b.Role && a.Site == b.Site && a.Vendor == b.Vendor && a.Model == b.Model && a.Version == b.Version && maps.Equal(a.Labels, b.Labels)
+}
+
+func (r Runtime) changeRoot(s settings) string {
+	return filepath.Join(r.env().ToolDir(s.Environment), "changes")
+}
+
+func loadPlan(ctx context.Context, root, ref string) (reviewedPlan, error) {
+	var p reviewedPlan
+	if !evidence.Digest(ref).Valid() {
+		return p, fmt.Errorf("%w: 请指定完整计划摘要", ncli.ErrUsage)
+	}
+	st, err := store.OpenExisting(root)
+	if err != nil {
+		return p, err
+	}
+	b, err := st.Read(ctx, "plans/"+ref+".json", 64<<20)
+	if err != nil {
+		return p, err
+	}
+	if evidence.DigestOf(b) != evidence.Digest(ref) {
+		return p, errors.New("计划内容与审阅摘要不一致")
+	}
+	if err = json.Unmarshal(b, &p); err != nil {
+		return p, err
+	}
+	if p.Schema != 1 || (p.Kind != "topology" && p.Kind != "deploy") || len(p.devices()) == 0 {
+		return p, errors.New("计划内容无效")
+	}
+	return p, nil
+}
+
+func (r Runtime) changeCommand(base *options) *cobra.Command {
+	group := &cobra.Command{Use: "change", Short: "审阅、执行及复核设备变更"}
+	plan := &cobra.Command{Use: "plan", Short: "固定变更范围、设备操作和保存策略"}
+	for _, kind := range []string{"deploy", "topology"} {
+		o := *base
+		cmd := &cobra.Command{Use: kind, Short: groupDescription(kind), Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+			var err error
+			o.selection, err = ncli.DeviceSelector(c)
+			if err != nil {
+				return err
+			}
+			return r.issuePlan(c, kind, o.withGlobals(base))
+		}}
+		bindAction(cmd, &o, kind, "plan")
+		if kind == "topology" {
+			cmd.Flags().BoolVar(&o.save, "save", false, "核实接口描述后保存配置")
+		}
+		plan.AddCommand(cmd)
+	}
+	show := &cobra.Command{Use: "show PLAN_ID|ATTEMPT_ID", Short: "离线查看已审计划或指定执行回执", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		s, _, err := r.load(c.Context(), *base)
+		if err != nil {
+			return err
+		}
+		root := r.changeRoot(s)
+		if evidence.Digest(args[0]).Valid() {
+			p, err := loadPlan(c.Context(), root, args[0])
+			if err != nil {
+				return err
+			}
+			return printReview(c, p.review(evidence.Digest(args[0])))
+		}
+		j, a, err := readAttempt(c.Context(), root, args[0])
+		if err != nil {
+			return err
+		}
+		if err = a.lastVerification(c.Context(), root, j); err != nil {
+			return err
+		}
+		return printAttempt(c, a)
+	}}
+	var confirm string
+	apply := &cobra.Command{Use: "apply PLAN_ID", Short: "按已审摘要执行并保存独立回执", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		if !evidence.Digest(args[0]).Valid() {
+			return fmt.Errorf("%w: 请指定完整计划摘要", ncli.ErrUsage)
+		}
+		if err := ncli.ConfirmDigest(evidence.Digest(args[0]), confirm); err != nil {
+			return err
+		}
+		return r.runChange(c, *base, args[0], false)
+	}}
+	apply.Flags().StringVar(&confirm, "confirm", "", "已审阅的完整计划摘要")
+	verify := &cobra.Command{Use: "verify ATTEMPT_ID", Short: "从原执行回执核对设备状态", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error { return r.runChange(c, *base, args[0], true) }}
+	group.AddCommand(plan, show, apply, verify)
+	return group
+}
+
+func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
+	ctx := c.Context()
+	r.quiet = o.quiet
+	r.Out = c.OutOrStdout()
+	o.canonical = "netops.change.plan." + kind
+	s, credentials, scripts, err := r.prepareCommand(ctx, kind, "plan", &o)
+	if err != nil {
+		return err
+	}
+	r.profile = s.profile
+	ds, rows, err := r.selectTargets(ctx, kind, s, credentials, o)
+	if err != nil {
+		return err
+	}
+	result := runResult{Operation: "change.plan." + kind, Success: true, Targets: rows}
+	ds, err = admitCommands(kind, ds, scripts, &result)
+	if err != nil {
+		return err
+	}
+	if len(ds) == 0 {
+		return fmt.Errorf("%w: 所选范围暂无设备", ncli.ErrNoData)
+	}
+	p := reviewedPlan{Schema: 1, planScope: planScope{Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH, Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy, Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot}}
+	if kind == "deploy" {
+		p.Scripts = scripts
+	} else {
+		env, err := o.prepareAccess(kind, "plan", ds, s, credentials)
+		if err != nil {
+			return err
+		}
+		d, err := r.operationDialer(ctx, kind, o, s, env)
+		if err != nil {
+			return err
+		}
+		err = r.topology(ctx, "plan", ds, d, s, o, &result)
+		if err != nil || !result.Success {
+			return errors.Join(err, r.render(result, o), &exitError{term.ExitError})
+		}
+		p.Topology = result.Topology
+		ready, undecided := reviewTopologyTargets(&result)
+
+		if undecided {
+			result.Success = false
+			return errors.Join(r.render(result, o), &exitError{term.ExitUndecided})
+		}
+		if ready == 0 {
+			result.Reason = "already_satisfied"
+			return r.render(result, o)
+		}
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	if len(b) > 64<<20 {
+		return fmt.Errorf("%w: 计划大于 64 MiB", ncli.ErrUsage)
+	}
+	id := evidence.DigestOf(b)
+	st, err := store.Open(r.changeRoot(s))
+	if err != nil {
+		return err
+	}
+	if _, err = st.Write(ctx, "plans/"+string(id)+".json", b); err != nil {
+		return err
+	}
+	return printReview(c, p.review(id))
+}
+
+func reviewTopologyTargets(result *runResult) (int, bool) {
+	ready := 0
+	undecided := false
+	for _, ob := range result.Topology {
+		status := "no_change"
+		switch {
+		case ob.Audit == nil || len(ob.Audit.Unverified()) > 0:
+			status, undecided = "unverified", true
+		case ob.Plan != nil:
+			status = "ready"
+			ready++
+		default:
+			if _, needed := ob.Audit.Change(); needed {
+				status, undecided = "unsupported", true
+			}
+		}
+		updateTarget(result, ob.Device.ID, status, "")
+	}
+	return ready, undecided
+}
+
+func printReview(c *cobra.Command, v review) error {
+	if enabled, _ := c.Flags().GetBool("json"); enabled {
+		return ncli.WriteCommandResult(c, v, nil)
+	}
+	w := c.OutOrStdout()
+	if err := term.Printf(w, "计划 %s  %s  环境 %s  并发 %d  保存 %t  备份 %t  停止阈值 %d  策略 %s\n", v.Digest, v.Kind, cmp.Or(v.Environment, "default"), v.Parallel, v.Save, v.Backup, v.StopAfter, v.Policy); err != nil {
+		return err
+	}
+	for _, row := range v.Targets {
+		script := v.Scripts[row.Device.Platform]
+		if script.Count == 0 {
+			script = v.Scripts[""]
+		}
+		label := ""
+		if script.Count > 0 {
+			label = fmt.Sprintf("  脚本 %d 条 %s", script.Count, script.Digest)
+		}
+		if err := term.Printf(w, "%s  %s  %s  %s%s\n", term.SingleLine(row.Device.ID), row.Device.Mgmt, row.Device.Platform, row.Status, label); err != nil {
+			return err
+		}
+	}
+	for _, ob := range v.Topology {
+		if ob.Plan != nil {
+			for _, cmd := range ob.Plan.Script.Commands {
+				if err := term.Printf(w, "%s  %s\n", term.SingleLine(ob.Device.ID), term.SingleLine(cmd.Display())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+type verificationReceipt struct {
+	Attempt string    `json:"attempt"`
+	Plan    string    `json:"plan"`
+	Checked time.Time `json:"checked"`
+	State   string    `json:"state"`
+	Targets []target  `json:"targets"`
+}
+
+type attemptSummary struct {
+	runResult
+	Verification *verificationReceipt `json:"verification,omitempty"`
+
+	ID    string `json:"attempt"`
+	Plan  string `json:"plan"`
+	State string `json:"state"`
+}
+
+func readAttempt(ctx context.Context, root, id string) (*journal.Attempt, attemptSummary, error) {
+	var a attemptSummary
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 16 || hex.EncodeToString(raw) != id {
+		return nil, a, fmt.Errorf("%w: 需要 32 位执行 ID", ncli.ErrUsage)
+	}
+	j, err := journal.OpenAttempt(ctx, root, id)
+	if err != nil {
+		return nil, a, err
+	}
+	if !evidence.Digest(j.Plan).Valid() {
+		return nil, a, errors.New("执行关联的计划摘要无效")
+	}
+	st, err := store.OpenExisting(filepath.Join(root, "attempts", id))
+	if err != nil {
+		return nil, a, err
+	}
+	err = st.ReadJSON(ctx, "result.json", 64<<20, &a)
+	if errors.Is(err, store.ErrNotFound) {
+		return j, attemptSummary{ID: id, Plan: j.Plan, State: "incomplete"}, nil
+	}
+	if err != nil {
+		return nil, a, err
+	}
+	if a.Plan != j.Plan || a.ID != j.ID {
+		return nil, a, errors.New("执行回执与计划绑定不一致")
+	}
+	if _, err = loadPlan(ctx, root, j.Plan); err != nil {
+		return nil, a, err
+	}
+	return j, a, nil
+}
+
+func (a *attemptSummary) lastVerification(ctx context.Context, root string, j *journal.Attempt) error {
+	st, err := store.OpenExisting(filepath.Join(root, "attempts", j.ID))
+	if err != nil {
+		return err
+	}
+	files, err := st.List("verifications")
+	if err != nil || len(files) == 0 {
+		return err
+	}
+	var rec verificationReceipt
+	if err = st.ReadJSON(ctx, "verifications/"+files[len(files)-1], 64<<20, &rec); err != nil {
+		return err
+	}
+	if rec.Attempt != j.ID || rec.Plan != j.Plan {
+		return errors.New("复核回执与执行绑定不一致")
+	}
+	a.Verification = &rec
+	return nil
+}
+
+func printAttempt(c *cobra.Command, a attemptSummary) error {
+	if enabled, _ := c.Flags().GetBool("json"); enabled {
+		return ncli.WriteCommandResult(c, a, nil)
+	}
+	if err := term.Printf(c.OutOrStdout(), "执行 %s  计划 %s  状态 %s\n", a.ID, a.Plan, a.State); err != nil {
+		return err
+	}
+	if a.Verification != nil {
+		if err := term.Printf(c.OutOrStdout(), "最近复核 %s  %s\n", term.Time(a.Verification.Checked), a.Verification.State); err != nil {
+			return err
+		}
+	}
+	for _, t := range a.Targets {
+		if err := term.Printf(c.OutOrStdout(), "%s  %s  %s\n", term.SingleLine(t.Device.ID), t.Status, t.Reason); err != nil {
+			return err
+		}
+	}
+	return nil
+}

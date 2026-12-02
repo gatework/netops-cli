@@ -36,13 +36,14 @@ func (a artifact) configuration(run runResult) bool {
 }
 
 func readArtifact(ctx context.Context, root, host string) ([]byte, artifact, device.Device, error) {
-	st, err := store.Open(root)
+	st, err := store.OpenExisting(root)
 	if err != nil {
 		return nil, artifact{}, device.Device{}, err
 	}
 	var doc struct {
 		Schema    string    `json:"schema"`
 		Generated any       `json:"generated"`
+		Freshness any       `json:"freshness"`
 		Result    runResult `json:"result"`
 	}
 	if err = st.ReadJSON(ctx, "report.json", 0, &doc); err != nil {

@@ -69,7 +69,7 @@ func (r Runtime) devices(ctx context.Context, s settings, credentials credential
 	counts := map[string]int{}
 	limit := sampleLimit(o)
 	for _, d := range inv.All() {
-		d, matched, err := selectedDevice(ctx, o.selection, d, o.selectionSnapshot)
+		d, matched, err := selectedDevice(ctx, o.selection, d, o.selectionSnapshot, o.fixed)
 		if err != nil {
 			return nil, nil, err
 		}

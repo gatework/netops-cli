@@ -9,20 +9,25 @@ Cobra 负责命令树，业务调用组合 netops 的现有用例。
 ```sh
 bin/netops --help
 bin/netops settings show --json
-bin/netops config defaults
-bin/netops config init
-bin/netops config check
-bin/netops inventory list --json
+bin/netops settings defaults
+bin/netops settings init
+bin/netops settings validate
+bin/netops inventory list --offline --json
 bin/netops collect --select site=hq --parallel 16
 bin/netops collect --select 192.0.2.10 --command 'show version'
 bin/netops backup plan --all --json
 bin/netops collect --all
 bin/netops collect --command 'show version' --platform cisco_ios
-bin/netops deploy plan --script-for h3c=ntp.txt
-bin/netops deploy apply --script-for h3c=ntp.txt --save --backup --yes
-bin/netops topology discover
-bin/netops topology plan
-bin/netops topology apply --yes
+bin/netops cache import ./captures --environment lab
+bin/netops cache status --environment lab
+bin/netops snapshot list --environment lab
+bin/netops snapshot show "$SNAPSHOT" --environment lab
+bin/netops topology discover --environment lab --offline
+bin/netops change plan deploy --environment lab --script-for h3c=ntp.txt --save --backup
+bin/netops change plan topology --environment lab --snapshot "$SNAPSHOT"
+bin/netops change show "$PLAN" --environment lab
+bin/netops change apply "$PLAN" --confirm "$PLAN" --environment lab
+bin/netops change verify "$ATTEMPT" --environment lab
 bin/netops backup export 192.0.2.1 --batch /path/to/batch --output saved.txt
 bin/netops backup diff 192.0.2.1 --from /path/to/older --to /path/to/newer
 ```
@@ -32,7 +37,7 @@ bin/netops backup diff 192.0.2.1 --from /path/to/older --to /path/to/newer
 ```sh
 bin/netops collect --select 'site=hq role=access vendor=H3C model=S51*' --exclude 'hostname=LAB-*'
 bin/netops topology discover --select 'ip=192.0.2.10-192.0.2.30' --select 'ip=198.51.100.0/28' --exclude 192.0.2.17
-bin/netops collection status --exclude 'site=hq role=lab'
+bin/netops cache status --exclude 'site=hq role=lab'
 ```
 
 `hostname=`、`vendor=`、`model=` 支持大小写无关的精确值和通配符。裸名称支持子串或通配符。管理地址可用 IP、CIDR 或首尾地址范围。离线筛选使用批次清单或采集回执中的设备身份。缺少型号、厂商等信息时，可用 `--inventory` 为拓扑快照提供真实设备身份。清单专用参数 `--hosts`、`--exclude-hosts`、`--name/--exclude-name`、`--model/--exclude-model`、`--vendor/--exclude-vendor`、`--platform` 可进一步缩小范围。
@@ -41,34 +46,49 @@ bin/netops collection status --exclude 'site=hq role=lab'
 默认每平台 5 台。`--parallel` 上限为 netops 的 500。
 
 `collect --command` 和 `collect --commands-file` 采集运行态回显，全部目标平台的命令必须
-通过驱动只读判断才会打开会话。`deploy plan/apply` 必须提供 `--script` 或
+通过驱动只读判断才会打开会话。`change plan deploy` 必须提供 `--script` 或
 `--script-for 平台=文件`。空行与 `#` 注释忽略，其余按设备 CLI 原样发送，
 没有本地 shell 解释。平台脚本优先于通用脚本。保存与备份按顺序进行，单设备阶段
 失败后停止。`--stop-after-failures` 达到阈值后阻止新设备启动，已启动设备继续。
 未启动的设备在逐台结果和批次汇总中均记为 `skipped`。脚本记录已接受数量与保存回执。
 脚本下发始终关闭持久会话录像。凭据与敏感命令不进入诊断或报告。
 
-清单和拓扑查询默认读取已保存的数据。`inventory list --collect` 刷新清单来源。
+`inventory list --offline` 读取环境清单或本地清单缓存。`inventory list --live` 刷新 Netdisco 来源。
 `collect --command … --max-age` 只复用同一设备 ID、管理地址、平台和视图的运行态证据。
-`backup export` 与 `backup diff` 核对配置备份的用途、字节数和摘要。比较两个批次还会核对设备身份与视图。
-`topology plan --collect` 读取所选设备的邻居及配置，`topology plan --snapshot DIR` 使用指定快照。
-拓扑 apply 在下发前重新采集并核对邻居与描述指纹，
-使用 netops change/ops.Deploy 和 journal；计划过期、接口不明确或 HA 不可写时拒绝。
-变更需要终端输入 RUN 或显式 `--yes`；这个确认不授权应答未知设备问题。
+`backup export` 与 `backup diff` 核对备份用途、原文字节数和摘要，跨批次比较时还核对设备身份与视图。
+
+拓扑支持 `--live`、`--offline` 和 `--snapshot ID`。固定 ID 来自 `cache import DIR`。
+设置可指定默认 `snapshot`。显式 `--live` 启动本次采集，`cache status` 仍核对可刷新证据和最近备份。
+`cache status` 列出所选清单成员，即使从未采到也有记录。备份缺失、字节损坏或运行态不完整会反映在结果和退出码中。
+
+生成计划时固定目标身份、连接设置、并发和持久化选择。脚本原文保存在私有计划文件中。
+`change show PLAN` 显示每台目标使用的脚本命令数和摘要。脚本摘要采用解析后的命令字符串数组的紧凑 JSON 的 SHA-256。
+`change apply PLAN --confirm PLAN` 要求完整的 64 位小写十六进制计划摘要，每次执行有独立的 32 位执行 ID。
+执行期间记录命令发送意图、已接受数量和保存结果。`--backup` 还保存实际配置字节及持久化回执。
+拓扑写入前重读邻居与接口描述，写入后核对目标描述和未涉及端口。
+`change show ATTEMPT` 可离线查看原执行，`change verify ATTEMPT` 只读回原设备。
+脚本复核比对执行结束时的运行配置摘要，可证明该配置是否保持一致。任意 CLI 脚本的业务效果仍需对应领域检查。
 
 ## 配置和凭据
 
-发现顺序为 `--config`、`NETOPS_CONFIG`、启动目录 `netops.yml`、
-`~/.gatework/netops.yml`。只加载一个文件。公开设置优先级：参数、进程环境、YAML、
-默认值。YAML 路径相对配置文件，参数路径相对启动目录。初始化不覆盖现有文件。
-默认采集入口为 `~/.local/share/gatework/netops/latest`。`collect` 默认采集运行配置备份，将版本保存在 `configs/`，`backup/` 指向带 SHA-256 回执的配置批次。指定 `--command` 或 `--commands-file` 后采集只读命令回显，写到 `runtime/`。`GATEWORK_COLLECTIONS_DIR` 可将这两者一起移动到 `<公共根>/netops/latest`。默认位置兼容旧的 `netops/archive` 与 `netops/snapshots`。批次审计仍写入 `~/.local/share/gatework/netops/runs`，可用 `--collection-dir` 或 `NETOPS_DIRECTORY` 指定其他位置。
+发现顺序为 `--settings`、`NETOPS_CONFIG`、启动目录 `netops.yml`、
+`~/.gatework/netops.yml`。只加载一个文件。公开设置按参数、进程环境、工具 YAML、环境配置、默认值的优先级解析。YAML 路径相对配置文件，参数路径相对启动目录。初始化不覆盖现有文件。
+设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework`，可分别用
+`GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 覆盖。工具设置可只包含 `environment: operator-network`。
+它引用 `environments/operator-network.yml` 中的清单、SSH 设置和凭据文件。`--environment` 优先于
+`GATEWORK_ENVIRONMENT` 和工具设置的环境名。清单路径相对声明它的 YAML 解析。
 
-凭据文件查找顺序为 `--env-file`、与配置同名的 `.env`（如
+环境的 `cache/` 存可刷新证据，`snapshots/` 存固定证据集，`tools/netops/` 存本工具的采集批次和变更记录。
+`collect` 默认备份运行配置，`latest/backup` 链接到带持久回执的批次，`runs/` 保存逐台报告。
+指定 `--command` 后采集只读运行回显。`--collection-dir` 可指定本次采集和批次的位置。
+
+
+凭据文件查找顺序为 `--env-file`、环境配置的 `env_file`、与设置同名的 `.env`（如
 `~/.gatework/netops.env`）、配置目录中的 `.env`。进程环境覆盖凭据文件。
 凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
 Netdisco 使用来源身份定位缓存。设备采集支持在凭据文件中设置 `EXPECT_RECORD_*` 控制会话录像。
 
-`--settings FILE` 与 `--config FILE` 均选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`config check` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
+`--settings FILE` 选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`settings validate` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
 并显示本次选中的目标。
 
 ```text
@@ -138,7 +158,7 @@ export/diff 只读明确批次并校验摘要；不自动选择“最新批次�
 
 成功策略：selected 允许明确筛选与抽样跳过；strict 要求清单条目全部成功；verified
 仅适用于 TFTP，要求独立服务端证明和本地持久化。空执行批次不是成功。
-退出码采用 netops term：0 成功，1 失败/部分完成，2 参数/配置问题，3 显式 `backup diff --fail-on changed` 命中，130 中断。
+退出码采用 netops term：0 成功，1 失败/部分完成，2 参数/配置问题，3 显式 `backup diff --fail-on changed` 命中，4 变更待核实，130 中断。
 
 ## TFTP 归档与迁移
 
@@ -146,7 +166,7 @@ export/diff 只读明确批次并校验摘要；不自动选择“最新批次�
 归档端并执行设备上传。`tftp.server` 是设备使用的上传主机。
 `tftp.verification_root` 可填写本地绝对路径或 `ssh://user@host/absolute/path`。
 SSH 目标使用配套的 v3 worker，路径由 `tftp.worker` 设置。
-`bin/tftp-archive --version` 显示协议版本。升级前先结束旧批次，为 v3
+`bin/tftp-archive --help` 显示专用接收目录和恢复用法，`--version` 同时显示软件版本与归档协议版本。升级前先结束旧批次，为 v3
 指定独占接收目录，并按服务器架构安装配套二进制。
 
 核验模式记录设备回执、服务端摘要、本地持久化和收尾结果。服务端已归档
@@ -154,9 +174,9 @@ SSH 目标使用配套的 v3 worker，路径由 `tftp.worker` 设置。
 已结束后，可在归档端用 `tftp-archive --root <目录> --recover <文件名>`
 解除隔离。远程 SCP/FTP 导出基于设备回执。
 
-旧 netman 用户可用 `config defaults` 查看新配置结构，将原有设备与归档
+旧 netman 用户可用 `settings defaults` 查看新配置结构，将原有设备与归档
 设置映射到 `ssh`、`netdisco` 和 `tftp`，按上文重命名凭据环境变量后
-运行 `config check`。自动化应迁移到 `netops/v1` 报告结构。
+运行 `settings validate`。自动化可按命令对应的 `netops.<命令路径>.v1` schema 读取报告。
 
 拓扑描述的读写能力由 NetOps SDK 的设备平台配置决定。H3C、Cisco 和 Hillstone 有描述
 变更支持，Huawei、Junos 可读取，PAN-OS 仅发现邻居。无相应能力的目标
