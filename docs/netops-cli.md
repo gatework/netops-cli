@@ -23,6 +23,7 @@ bin/netops cache status --environment lab
 bin/netops snapshot list --environment lab
 bin/netops snapshot show "$SNAPSHOT" --environment lab
 bin/netops topology discover --environment lab --offline
+bin/netops topology discover --environment lab --collect --max-age 10m
 bin/netops change plan deploy --environment lab --script-for h3c=ntp.txt --save --backup
 bin/netops change plan topology --environment lab --snapshot "$SNAPSHOT"
 bin/netops change show "$PLAN" --environment lab

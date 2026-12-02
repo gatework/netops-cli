@@ -46,6 +46,7 @@ type options struct {
 	snapshot          string
 	maxAge            time.Duration
 	acquire           bool
+	collect           bool
 	failOn            string
 	canonical         string
 
@@ -203,12 +204,10 @@ func (r Runtime) operationGroup(group string, base *options) *cobra.Command {
 			if group == "backup" && action == "save" {
 				selected.save = true
 			}
-			if selected.acquire && selected.snapshot != "" {
-				return fmt.Errorf("%w: --snapshot 与 --live 不能一起使用", ncli.ErrUsage)
-			}
-			if err := ncli.ValidateCollection(selected.acquire, selected.maxAge); err != nil {
+			if err := ncli.ValidateCollection(selected.collect, selected.maxAge); err != nil {
 				return err
 			}
+			selected.acquire = selected.acquire || selected.collect
 			if group == "backup" && (action == "tftp" || o.method == "tftp") && !c.Flags().Changed("success-policy") {
 				selected.policy = "verified"
 			}
@@ -243,8 +242,11 @@ func bindAction(c *cobra.Command, o *options, group, action string) {
 		c.MarkFlagsMutuallyExclusive("live", "offline")
 	}
 	if group == "topology" {
+		ncli.CollectionFlags(f, &o.collect, &o.maxAge)
 		f.StringVar(&o.snapshot, "snapshot", "", "固定运行态快照 ID")
-		c.MarkFlagsMutuallyExclusive("snapshot", "live")
+		c.MarkFlagsMutuallyExclusive("snapshot", "live", "collect")
+		c.MarkFlagsMutuallyExclusive("offline", "collect")
+		c.MarkFlagsMutuallyExclusive("live", "max-age")
 	}
 }
 

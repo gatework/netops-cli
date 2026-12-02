@@ -30,6 +30,9 @@ func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
 		{[]string{"collect", "--host", "192.0.2.1"}, "--host"},
 		{[]string{"collect", "--workers", "5"}, "--workers"},
 		{[]string{"topology", "discover", "--online"}, "--online"},
+		{[]string{"topology", "discover", "--collect", "--offline"}, "offline"},
+		{[]string{"topology", "discover", "--live", "--max-age", "10m"}, "max-age"},
+		{[]string{"topology", "discover", "--max-age", "10m"}, "max-age"},
 		{[]string{"topology", "discover", "--live", "--snapshot", "existing"}, "snapshot"},
 		{[]string{"backup", "run", "--json"}, "run"},
 		{[]string{"exec", "run"}, "run"},
@@ -42,6 +45,23 @@ func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
 		stderr.Reset()
 		if code := r.Run(t.Context(), tc.args); code != 2 || !strings.Contains(stderr.String(), tc.hint) || d.opened != 0 {
 			t.Fatalf("%v: exit %d, opened %d, stderr %q", tc.args, code, d.opened, stderr)
+		}
+	}
+}
+
+func TestDiscoveryCollectionMaxAgeReusesObservedNeighbors(t *testing.T) {
+	t.Parallel()
+	d := &fakeDialer{s: &fakeSession{reply: func(string) string {
+		return "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n"
+	}}}
+	r, out, diag := testRuntime(t, d)
+	configureTestEnvironment(t, &r, testDevice("1"))
+	for i, flags := range [][]string{{"--collect", "--max-age", "10m"}, {"--collect", "--max-age", "10m"}, {"--live"}} {
+		args := append([]string{"topology", "discover", "--select", "id=1", "--json", "--quiet"}, flags...)
+		out.Reset()
+		diag.Reset()
+		if status := r.Run(t.Context(), args); status != 0 || d.opened != []int{1, 1, 2}[i] || !strings.Contains(out.String(), "peer") {
+			t.Fatalf("%v: exit %d, dials %d, stderr %s, result %s", args, status, d.opened, diag, out)
 		}
 	}
 }
