@@ -158,6 +158,6 @@ SSH 目标使用配套的 v3 worker，路径由 `tftp.worker` 设置。
 设置映射到 `ssh`、`netdisco` 和 `tftp`，按上文重命名凭据环境变量后
 运行 `config check`。自动化应迁移到 `netops/v1` 报告结构。
 
-拓扑描述读写能力取决于 netops v0.5.1。H3C、Cisco 和 Hillstone 有描述
+拓扑描述的读写能力由 NetOps SDK 的设备平台配置决定。H3C、Cisco 和 Hillstone 有描述
 变更支持，Huawei、Junos 可读取，PAN-OS 仅发现邻居。无相应能力的目标
 显示 `unsupported`。实际平台能力以命令预览和逐台报告为准。

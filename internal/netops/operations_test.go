@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -70,12 +71,17 @@ type fakeSession struct {
 	calls     []string
 	text      string
 	failWrite bool
+	reply     func(string) string
 }
 
 func (s *fakeSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
 	var c capture.Capture
 	for _, cmd := range commands {
-		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: cmd + "\r\nanswer\r\nsw#", RecordedAt: time.Now()})
+		answer := cmd + "\r\nanswer\r\nsw#"
+		if s.reply != nil {
+			answer = s.reply(cmd)
+		}
+		c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: answer, RecordedAt: time.Now()})
 	}
 	return c, nil
 }
@@ -159,6 +165,44 @@ func TestPlanAndInvalidScriptNeverDial(t *testing.T) {
 	}
 	if d.opened != 0 {
 		t.Fatal("invalid script dialed")
+	}
+}
+
+func TestTopologyApplyVerifiesConfirmedDescription(t *testing.T) {
+	t.Parallel()
+	const edit = "description To_peer_Gi1/0/2"
+	s := &fakeSession{}
+	s.reply = func(command string) string {
+		switch command {
+		case "show cdp neighbors detail":
+			return "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n"
+		case "show running-config":
+			config := "interface GigabitEthernet1/0/1\n"
+			if slices.Contains(s.calls, edit) {
+				config += " " + edit + "\n"
+			}
+			return config + "!\n"
+		default:
+			return ""
+		}
+	}
+	d := &fakeDialer{s: s}
+	r, out, diag := testRuntime(t, d)
+	args := []string{"topology", "apply", "--select", "sw1", "--quiet", "--json"}
+	if code := r.Run(t.Context(), args); code == 0 || d.opened != 0 {
+		t.Fatalf("unconfirmed apply: exit %d, opened %d sessions", code, d.opened)
+	}
+	out.Reset()
+	diag.Reset()
+	if code := r.Run(t.Context(), append(args, "--yes")); code != 0 {
+		t.Fatalf("confirmed apply: exit %d, stderr %q, stdout %s", code, diag, out)
+	}
+	var doc struct{ Result runResult }
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(s.calls, edit) || !doc.Result.Success || len(doc.Result.Targets) != 1 || doc.Result.Targets[0].Status != "succeeded" {
+		t.Fatalf("writes %v, targets %+v", s.calls, doc.Result.Targets)
 	}
 }
 func TestExecRejectsWriteBeforeDial(t *testing.T) {

@@ -235,9 +235,20 @@ func (r Runtime) applyTopology(ctx context.Context, ds []device.Device, d ops.Di
 	if len(ps) == 0 {
 		return nil
 	}
-	deployed, e := ops.Deploy(ctx, ops.DeployRequest[describe.Model]{Plans: ps, Dialer: d, Read: func(ctx context.Context, session ops.Session, p *change.Plan[describe.Model]) (describe.Model, error) {
-		return readTopology(ctx, session, p.Target().Platform)
-	}, Journal: func(p *change.Plan[describe.Model]) apply.Journal { return j.Execution(p.Meta().ID, p.Target().ID) }, Strategy: rollout.Strategy{WaveSize: s.Parallel}, Events: batchEvents[ops.Outcome](r), Save: o.save})
+	deployed, e := ops.Deploy(ctx, ops.DeployRequest[describe.Model]{
+		Mode:   apply.ModeExecute,
+		Plans:  ps,
+		Dialer: d,
+		Read: func(ctx context.Context, session ops.Session, p *change.Plan[describe.Model]) (describe.Model, error) {
+			return readTopology(ctx, session, p.Target().Platform)
+		},
+		Journal: func(p *change.Plan[describe.Model]) apply.Journal {
+			return j.Execution(p.Meta().ID, p.Target().ID)
+		},
+		Strategy: rollout.Strategy{WaveSize: s.Parallel},
+		Events:   batchEvents[ops.Outcome](r),
+		Save:     o.save,
+	})
 	settleTopology(result, deployed)
 	return e
 }
