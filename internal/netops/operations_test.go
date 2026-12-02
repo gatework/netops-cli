@@ -160,7 +160,7 @@ func TestPlanAndInvalidScriptNeverDial(t *testing.T) {
 	if d.opened != 0 {
 		t.Fatal("plan dialed")
 	}
-	if code := r.Run(t.Context(), []string{"change", "plan", "deploy", "--script", "/missing"}); code != 2 {
+	if code := r.Run(t.Context(), []string{"change", "--plan", "--kind", "deploy", "--script", "/missing"}); code != 2 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 0 {
@@ -191,13 +191,13 @@ func TestTopologyApplyVerifiesConfirmedDescription(t *testing.T) {
 	id := issueTestPlan(t, r, out, "topology", "--live", "--select", "sw1")
 	previous := d.opened
 	for _, confirm := range []string{"", id[:12]} {
-		if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", confirm}); code != 2 || d.opened != previous {
+		if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", confirm}); code != 2 || d.opened != previous {
 			t.Fatalf("unexpected confirmation: exit %d, dials %d", code, d.opened)
 		}
 	}
 	out.Reset()
 	diag.Reset()
-	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 0 {
+	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}); code != 0 {
 		t.Fatalf("confirmed apply: %d: %s %s", code, diag, out)
 	}
 	var doc struct{ Result attemptSummary }
@@ -210,7 +210,7 @@ func TestTopologyApplyVerifiesConfirmedDescription(t *testing.T) {
 	attempt := doc.Result.ID
 	before := slices.Clone(s.calls)
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "verify", attempt, "--quiet", "--json"}); code != 0 || !slices.Equal(before, s.calls) {
+	if code := r.Run(t.Context(), []string{"change", "--verify", attempt, "--quiet", "--json"}); code != 0 || !slices.Equal(before, s.calls) {
 		t.Fatalf("verify wrote commands, or failed: %v %s", code, out)
 	}
 	id = issueTestPlan(t, r, out, "topology", "--offline")
@@ -221,7 +221,7 @@ func TestTopologyApplyVerifiesConfirmedDescription(t *testing.T) {
 		return "interface GigabitEthernet1/0/1\n description To_peer_Gi1/0/2\n!\n"
 	}
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 || !slices.Equal(before, s.calls) {
+	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 || !slices.Equal(before, s.calls) {
 		t.Fatalf("applied despite a changed neighbor: %v %s", code, out)
 	}
 
@@ -246,7 +246,7 @@ func TestScriptThresholdDoesNotStartRemainingDevices(t *testing.T) {
 	}
 	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--parallel", "1", "--stop-after-failures", "1")
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 {
+	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 1 {
@@ -289,7 +289,7 @@ func TestArtifactTamperingIsRejected(t *testing.T) {
 }
 
 func TestEmptyAndUnmatchedInputsNeverDial(t *testing.T) {
-	for _, args := range [][]string{{"exec", "plan"}, {"change", "apply", "--yes"}, {"change", "plan", "deploy"}} {
+	for _, args := range [][]string{{"exec", "plan"}, {"change", "--apply", "--yes"}, {"change", "--plan", "--kind", "deploy"}} {
 		d := &fakeDialer{s: &fakeSession{}}
 		r, _, _ := testRuntime(t, d)
 		if code := r.Run(t.Context(), args); code != 2 {
@@ -372,7 +372,7 @@ func TestInvalidExclusionsStopBeforeDeploy(t *testing.T) {
 	for _, field := range []string{"name", "model"} {
 		out.Reset()
 		diag.Reset()
-		args := []string{"change", "plan", "deploy", "--script", script, "--" + field + "-match", "glob", "--exclude-" + field, "["}
+		args := []string{"change", "--plan", "--kind", "deploy", "--script", script, "--" + field + "-match", "glob", "--exclude-" + field, "["}
 		if code := r.Run(t.Context(), args); code != 2 || d.opened != 0 || out.Len() != 0 || !strings.Contains(diag.String(), "--"+field+"-match") {
 			t.Fatalf("%v: exit %d, dials %d, stderr %s", args, code, d.opened, diag)
 		}

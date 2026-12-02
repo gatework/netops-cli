@@ -47,7 +47,7 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 		}
 		ref = j.Plan
 		if summary.State == "incomplete" || summary.State == "started" {
-			return errors.Join(printAttempt(c, summary), &exitError{term.ExitUndecided})
+			return errors.Join(printAttempt(c, "verify", summary), &exitError{term.ExitUndecided})
 		}
 	}
 	p, err := loadPlan(ctx, root, ref)
@@ -150,7 +150,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 		a.State, a.Success, code = "incomplete", false, term.ExitUndecided
 	}
 	_, persistErr := st.WriteJSON(pc, "result.json", a)
-	if e := printAttempt(c, a); e != nil {
+	if e := printAttempt(c, "apply", a); e != nil {
 		return e
 	}
 	if err := errors.Join(persistErr, reportErr); err != nil {
@@ -228,7 +228,7 @@ func (r Runtime) verifyChange(c *cobra.Command, p reviewedPlan, j *journal.Attem
 		return saveErr
 	}
 	result.Verification = &rec
-	if e := printAttempt(c, result); e != nil {
+	if e := printAttempt(c, "verify", result); e != nil {
 		return e
 	}
 	if err != nil {
