@@ -2,6 +2,8 @@
 """Exercise the five operator binaries against loopback SSH and isolated stores."""
 
 import argparse
+from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -52,22 +55,24 @@ class ForwardSSH(socketserver.BaseRequestHandler):
                     destinations[sock].sendall(body)
 
 
-def target_hosts(tool, document, stored):
+def configure(settings, devices, port, keys):
+    inventory = settings / "devices.yml"
+    inventory.write_text(json.dumps({"devices": devices}))
+    profile = {"inventory": str(inventory), "ssh": {"port": port, "known_hosts": str(keys)}}
+    (settings / "netops.yml").write_text(json.dumps({"environment": "default", "environments": {"default": profile}}))
+
+
+def target_hosts(tool, document, devices, stored):
     result = document["result"]
+    if stored:
+        addresses = {d["id"]: d["mgmt"] for d in devices}
+        return [addresses[row["device"]] for row in result["devices"]]
     if tool == "baseline":
-        rows = result["records"] if stored else result["receipts"]
-        return [r["host"] for r in rows]
+        return [r["host"] for r in result["receipts"]]
     if tool == "fabric":
         return [r["mgmt"] for r in result["devices"]]
-    if tool == "wireless" and stored:
-        return [r["host"] for r in result["controllers"]]
-    if tool == "swtele":
-        rows = result if stored else document["freshness"]
-    elif tool == "netops":
-        rows = result["runtime"] if stored else result["receipts"]
-    else:
-        rows = result["receipts"]
-    return [r["device"]["mgmt"] for r in rows]
+    receipts = result["collect"]["receipts"] if tool == "swtele" else result["receipts"]
+    return [r["device"]["mgmt"] for r in receipts]
 
 
 def check_selection(run, work, peer):
@@ -79,7 +84,6 @@ def check_selection(run, work, peer):
     inventory = [{"name": n, "mgmt": ip, "platform": "cisco_nxos", "vendor": "cisco",
                   "site": "lab", "role": "leaf", "model": "fixture-v6" if ip == "::1" else "fixture-v4",
                   "labels": {"rack": "right" if ip == "::1" else "left"}} for n, ip in hosts]
-    (settings / "devices.yml").write_text(json.dumps({"devices": inventory}))
     (settings / "intent.yml").write_text(json.dumps({"schema": 1, "regions": [{
         "name": "lab", "fabric": {"asn": 65001},
         "switches": [{k: d[k] for k in ("name", "mgmt", "role", "model", "labels")} for d in inventory]}]}))
@@ -98,22 +102,17 @@ def check_selection(run, work, peer):
             hostkey = keys.read_text().split(" ", 1)[1]
             with keys.open("a") as f:
                 f.write(f"[::1]:{port} {hostkey}")
-            config = {"ssh": {"port": port, "known_hosts": str(keys)}, "inventory": "devices.yml"}
-            live_flags = []
+            live_flags = ["--command", "show running-config"] if tool == "netops" else []
+            devices = [dict(d, id=d["name"]) for d in inventory]
             if tool == "wireless":
-                config.pop("inventory")
-                config["controllers"] = [{"host": d["mgmt"], **{k: d[k] for k in ("name", "site", "role", "model", "labels")}}
-                                         for d in inventory]
-            elif tool == "fabric":
-                config = {"intent": "intent.yml"}
-                live_flags = ["--port", str(port), "--known-hosts", str(keys)]
-            elif tool == "netops":
-                live_flags = ["--command", "show running-config"]
-            (settings / (tool + ".yml")).write_text(json.dumps(config))
+                devices = [dict(d, platform="h3c_wireless", vendor="h3c") for d in devices]
+            configure(settings, devices, port, keys)
+            if tool == "fabric":
+                (settings / "fabric.yml").write_text(json.dumps({"intent": "intent.yml"}))
 
             def expect(args, expected, stored):
-                doc = run(tool, args, home=home)
-                actual = sorted(target_hosts(tool, doc, stored))
+                doc = run(tool, args, codes=(1,) if tool == "swtele" and not stored else (0,), home=home)
+                actual = sorted(target_hosts(tool, doc, devices, stored))
                 assert actual == sorted(expected), (tool, args, actual, expected)
 
             with IPv6Forwarder(("::1", port), ForwardSSH) as forward:
@@ -128,11 +127,10 @@ def check_selection(run, work, peer):
                         (["--exclude", "127.0.0.2-127.0.0.1"], (2,)),
                         (["--exclude", "127.0.0.1-127.0.0.256"], (2,)),
                     ]
-                    archive = home / ".local/share/gatework" / tool
-                    if tool == "netops":
-                        archive = home / ".local/share/gatework/environments/default/tools/netops"
+                    database = home / ".local/share/gatework/default.sqlite"
+                    initial = evidence_counts(database)
                     for scope, codes in empty_scopes:
-                        attempt = run(tool, ["collect", *live_flags, *scope, "--json", "--quiet"],
+                        attempt = run(tool, ["collect", *live_flags, *scope, "--json"],
                                       codes=codes, machine=False, home=home)
                         assert not (directory / "connections").exists() and forward.accepted == 0, (tool, scope)
                         if attempt.stdout.strip():
@@ -141,14 +139,15 @@ def check_selection(run, work, peer):
                             assert not any(report.get(key) for key in ("receipts", "backups", "devices", "selected")), (tool, scope)
                             assert not report.get("summary", {}).get("requested") and not doc.get("freshness"), (tool, scope)
                             assert not any(row["status"] == "ready" for row in report.get("targets", [])), (tool, scope)
-                        assert not any(archive.rglob("*.output")) and not any(archive.rglob("*.txt")), (tool, scope)
+                        assert evidence_counts(database) == initial, (tool, scope)
                     expect(["collect", *mixed, *live_flags], both, False)
-                    assert (directory / "connections").read_text().splitlines() == ["1", "1"], tool
-                    assert forward.accepted == 1, (tool, "expected one IPv6 dial", forward.accepted)
+                    sessions = 2 if tool == "swtele" else 1
+                    assert (directory / "connections").read_text().splitlines() == ["1"] * (2 * sessions), (tool, forward.accepted)
+                    assert forward.accepted == sessions, (tool, "unexpected IPv6 session count", forward.accepted)
 
                     # Both management addresses have saved evidence. Address and
                     # name terms within one exclusion clause must both match.
-                    status = ["cache", "status"] if tool == "netops" else ["collection", "status"]
+                    status = ["cache", "status"]
                     expect([*status, *mixed, "--exclude", "hostname=LAB-V4,::1/128"], both, True)
                     expect([*status, *mixed, "--exclude", "hostname=LAB-V4"], ["::1"], True)
                     vendor = "h3c" if tool == "wireless" else "cisco"
@@ -156,13 +155,13 @@ def check_selection(run, work, peer):
                            ["127.0.0.1"], True)
                     negative = ["--exclude", "::1/128", "--exclude", "127.0.0.2-127.0.0.3"]
                     expect([*status, *negative], ["127.0.0.1"], True)
-                    assert (directory / "connections").read_text().splitlines() == ["1", "1"], tool
+                    assert (directory / "connections").read_text().splitlines() == ["1"] * (2 * sessions), (tool, forward.accepted)
 
                     # Exclusions alone start from the inventory and must filter
                     # before dialing, including the other working SSH address.
                     expect(["collect", *negative, *live_flags], ["127.0.0.1"], False)
-                    assert (directory / "connections").read_text().splitlines() == ["1"] * 3, tool
-                    assert forward.accepted == 1, (tool, "dialed excluded IPv6 target")
+                    assert (directory / "connections").read_text().splitlines() == ["1"] * (3 * sessions), (tool, (directory / "connections").read_text())
+                    assert forward.accepted == sessions, (tool, "dialed excluded IPv6 target")
                 finally:
                     forward.shutdown()
                     bridge.join()
@@ -172,15 +171,52 @@ def check_selection(run, work, peer):
         print(tool, "include/exclude selection, stored scope and SSH dial counts passed", flush=True)
 
 
+def open_evidence(path):
+    # The CLI has exited and closed its writers before each read. immutable
+    # mode also prevents a reader from creating journal files in the fixture.
+    return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))
+
+
+def evidence_counts(path):
+    if not path.exists():
+        return (0, 0)
+    with open_evidence(path) as conn:
+        return conn.execute("SELECT (SELECT COUNT(*) FROM v1_members), (SELECT COUNT(*) FROM private_outputs)").fetchone()
+
+
+def check_exports(run, work):
+    source = work / ".local/share/gatework/default.sqlite"
+    public = work / "public.sqlite"
+    run("netops", ["export", "-o", str(public)])
+    with open_evidence(source) as src, open_evidence(public) as exported:
+        assert src.execute("SELECT environment,private FROM metadata").fetchone() == ("default", 1)
+        assert exported.execute("SELECT environment,private FROM metadata").fetchone() == ("default", 0)
+        modules = "SELECT DISTINCT module FROM v1_collections ORDER BY module"
+        assert src.execute(modules).fetchall() == exported.execute(modules).fetchall() == [(t,) for t in sorted(TOOLS)]
+        coverage = "SELECT collection_id,device_key,dimension,status FROM v1_coverage ORDER BY 1,2,3"
+        actual = exported.execute(coverage).fetchall()
+        assert actual and actual == src.execute(coverage).fetchall()
+        body_count, = src.execute("SELECT COUNT(*) FROM bodies").fetchone()
+        assert 0 < body_count < src.execute("SELECT COUNT(*) FROM private_outputs").fetchone()[0]
+        assert exported.execute("SELECT COUNT(*) FROM bodies").fetchone() == (0,)
+        assert exported.execute("SELECT COUNT(*) FROM private_outputs").fetchone() == (0,)
+        observation, digest = src.execute("""SELECT observation_id,digest FROM private_outputs
+            WHERE command='running-config' ORDER BY observation_id LIMIT 1""").fetchone()
+    raw = work / "running-config.txt"
+    run("netops", ["export", "--evidence", observation, "-o", str(raw)])
+    assert hashlib.sha256(raw.read_bytes()).hexdigest() == digest
+    other = work / "other.txt"
+    run("netops", ["export", "--environment", "other", "--evidence", observation, "-o", str(other)], (1,), False)
+    assert not other.exists() and not (source.parent / "other.sqlite").exists()
+    print("public SQLite coverage, private raw evidence and environment isolation passed", flush=True)
+
+
 def check(binary_dir, work):
     env = {"HOME": str(work), "PATH": os.environ["PATH"], "TERM": "dumb", "EXPECT_RECORD": "off",
            "NC_DEVICE_USERNAME": "fixture", "NC_DEVICE_PASSWORD": "fixture",
            "NETOPS_DEVICE_USERNAME": "fixture", "NETOPS_DEVICE_PASSWORD": "fixture"}
     settings = work / ".gatework"
     settings.mkdir()
-    inventory = settings / "devices.yml"
-    inventory.write_text("devices:\n  - {name: SIM-LEAF, mgmt: 127.0.0.1, platform: cisco_nxos}\n"
-                         "  - {name: OTHER-LEAF, mgmt: 127.0.0.2, platform: cisco_nxos}\n")
     peer = work / "collection-peer"
     subprocess.run(["go", "build", "-o", peer, "./testdata/collection-peer"],
                    cwd=WORKSPACE / "netops-cli", check=True)
@@ -188,11 +224,11 @@ def check(binary_dir, work):
     def run(tool, args, codes=(0,), machine=True, home=None):
         cli = [executable(tool, binary_dir), *args]
         if machine:
-            cli += ["--json", "--quiet"]
+            cli += ["--json"]
         p = subprocess.run(cli, cwd=home or work, env=(dict(env, HOME=str(home)) if home else env),
                            text=True, capture_output=True, timeout=45)
         if p.returncode not in codes:
-            raise AssertionError((tool, args, p.returncode, p.stderr[-600:]))
+            raise AssertionError((tool, args, p.returncode, p.stderr[-600:], p.stdout[:950]))
         if machine and p.returncode not in (2, 130):
             doc = json.loads(p.stdout)
             assert doc["schema"].startswith(tool + ".") and doc["generated"] and "result" in doc
@@ -206,29 +242,37 @@ def check(binary_dir, work):
         server = subprocess.Popen([peer, directory, fixtures], stdout=subprocess.PIPE, text=True)
         try:
             port = int(server.stdout.readline())
-            ssh = f'ssh: {{port: {port}, known_hosts: "{directory / "known_hosts"}"}}\n'
-            config = ("controllers: [{host: 127.0.0.1, name: AC-1}, {host: 127.0.0.2, name: AC-2}]\n" if tool == "wireless"
-                      else "inventory: devices.yml\n")
-            (settings / (tool + ".yml")).write_text(config + ssh if tool != "fabric" else "{}\n")
+            devices = [{"id": name, "name": name, "mgmt": ip,
+                        "platform": "h3c_wireless" if tool == "wireless" else "cisco_nxos"}
+                       for name, ip in (("SIM-LEAF", "127.0.0.1"), ("OTHER-LEAF", "127.0.0.2"))]
+            configure(settings, devices, port, directory / "known_hosts")
             selection = ["--select", "127.0.0.1"]
-            flags = (["--port", str(port), "--known-hosts", str(directory / "known_hosts")]
-                     if tool == "fabric" else [])
             before = directory / "connections"
             assert run(tool, ["collect", "--online"], (2,), False).returncode == 2
             assert not before.exists()
-            run(tool, ["collect", *selection, *flags])
+            acquired = run(tool, ["collect", *selection], codes=(1,) if tool == "swtele" else (0,))
+            if tool == "swtele":
+                receipt, = acquired["result"]["collect"]["receipts"]
+                assert receipt["failure"] == "incomplete" and receipt["stored"]
+                assert "partial" in {row["status"] for row in receipt["dimensions"]}
             assert before.read_text().splitlines() == ["1"]
             query = {"netops": ["cache", "status"], "baseline": ["check", "--topic", "snmp"],
-                     "fabric": ["health"], "wireless": ["health"], "swtele": ["health"]}[tool]
-            run(tool, [*query, *selection])
-            run(tool, ["cache" if tool == "netops" else "collection", "status", *selection])
+                     "fabric": ["status"], "wireless": ["health"], "swtele": ["health"]}[tool]
+            query_codes = (1,) if tool == "swtele" else (0,)
+            observed = run(tool, [*query, *selection], query_codes)
+            if tool == "swtele":
+                assert observed["freshness"]["assessment"]["missing_dimensions"]
+            run(tool, ["cache", "status", *selection])
             assert before.read_text().splitlines() == ["1"]
             server.terminate()
             server.wait(timeout=3)
-            reuse = ["collect"] if tool == "netops" else [*query, "--collect"]
-            run(tool, [*reuse, "--max-age", "10m", *selection, *flags])
+            if tool in ("fabric", "swtele"):
+                run(tool, [*query, "--offline", *selection], query_codes)
+            else:
+                reuse = ["collect"] if tool == "netops" else [*query, "--collect"]
+                run(tool, [*reuse, "--max-age", "10m", *selection])
             assert before.read_text().splitlines() == ["1"]
-            print(tool, "loopback collection, stored query and migration passed", flush=True)
+            print(tool, "loopback collection and stored query passed", flush=True)
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -236,43 +280,51 @@ def check(binary_dir, work):
 
     source = work / ".local/share/gatework/environments/default/tools/netops/latest"
     assert (source / "backup/SIM-LEAF-127.0.0.1.txt").is_file()
+    selection = ["--select", "127.0.0.1"]
+    imported = run("fabric", ["cache", "import", str(source), *selection])["result"]
+    snapshot = imported["snapshot"]
+    assert imported["kind"] == "configuration" and len(snapshot) == 64
+    assert snapshot in run("baseline", ["snapshot", "list"])["result"]
+    shown = run("baseline", ["snapshot", "show", snapshot])["result"]
+    member, = shown["members"]
+    assert member["status"] == "available" and member["integrity"] == "verified"
     workbook = work / "snmp.xlsx"
-    report = run("baseline", ["check", "--source", str(source), "--topic", "snmp", "--export", str(workbook)])
+    report = run("baseline", ["check", "--snapshot", snapshot, "--topic", "snmp", "--export", str(workbook)])
     assert report["result"]["source"]["available"] == 1
+    original, = report["result"]["evidence"]["records"]
+    assert member["device"]["mgmt"] == original["host"] and member["observed_at"] == original["observed_at"]
     with zipfile.ZipFile(workbook) as xlsx:
         tables = [n for n in xlsx.namelist() if n.startswith("xl/tables/") and n.endswith(".xml")]
         sheets = [n for n in xlsx.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
         populated = [n for n in sheets if b'<row r="2"' in xlsx.read(n)]
         assert len(sheets) == 4 and len(tables) == len(populated) and tables
         assert all(b"autoFilter" in xlsx.read(n) for n in tables)
-    imported = run("fabric", ["snapshot", "import", str(source)])["result"]
-    assert imported["failed"] == 0 and len(imported["devices"]) == 1
-    device = imported["devices"][0]
-    original = report["result"]["evidence"]["records"][0]
-    assert device["mgmt"] == original["host"] and device["stored"]
-    assert device["dimensions"][0]["observed_at"] == original["observed_at"]
     damaged = work / "damaged-backup"
     shutil.copytree((source / "backup").resolve(), damaged)
-    config = damaged / original["file"]
+    config = next(damaged.glob("*.txt"))
     raw = config.read_bytes()
     config.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
-    for args in (["collection", "status"], ["check", "--topic", "snmp"]):
-        result = run("baseline", [*args, "--source", str(damaged)], (1,))["result"]
-        obs = result.get("evidence", result)
-        assert obs["counts"]["invalid"] == 1 and obs["records"][0]["reason"] == "integrity_mismatch"
-    manifest = run("fabric", ["snapshot", "import", str(damaged)], (1,))["result"]
-    assert manifest["failed"] == 1 and not manifest["devices"][0]["stored"]
-    print("netops → baseline / fabric backup, integrity and Excel filters passed", flush=True)
+    manifest = run("fabric", ["cache", "import", str(damaged), *selection], (1,))["result"]
+    invalid, = manifest["members"]
+    assert invalid["status"] == "invalid" and invalid["reason"] == "integrity_mismatch"
+    assert manifest["snapshot"] != snapshot
+    for command in (["cache", "status", "--collection"], ["check", "--topic", "snmp"]):
+        result = run("baseline", [*command, "--snapshot", manifest["snapshot"]], (1,))["result"]
+        evidence = result.get("evidence", result)
+        assert evidence["counts"]["invalid"] == 1 and evidence["records"][0]["reason"] == "integrity_mismatch"
+    result = run("baseline", ["snapshot", "show", snapshot])["result"]
+    assert result["members"] == shown["members"]
+    print("netops → fabric cache import → baseline snapshot, integrity and Excel filters passed", flush=True)
 
+    check_exports(run, work)
     check_selection(run, work, peer)
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         listener.settimeout(8)
-        (settings / "netops.yml").write_text(
-            f"inventory: devices.yml\nssh: {{port: {listener.getsockname()[1]}}}\n")
-        process = subprocess.Popen([executable("netops", binary_dir), "collect"], cwd=work, env=env,
+        configure(settings, devices, listener.getsockname()[1], directory / "known_hosts")
+        process = subprocess.Popen([executable("netops", binary_dir), "collect", "--select", "127.0.0.1"], cwd=work, env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             with listener.accept()[0]:

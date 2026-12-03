@@ -145,7 +145,7 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 	}
 	probes := ops.ProbeCommands(topologyCommands)
 	chosen := map[netip.Addr]capture.Capture{}
-	if !o.acquire && !o.auto {
+	if !o.acquire {
 		return r.storedTopologyEvidence(ctx, ds, s, o, dims, result)
 	}
 	snaps, err := r.runtimeStore(ds)
@@ -153,9 +153,6 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 		return nil, err
 	}
 	policy := cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}
-	if o.auto {
-		policy.Mode, policy.DefaultTTL = cache.ModeAuto, s.profile.RuntimeTTL
-	}
 	if o.maxAge > 0 {
 		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
 	}

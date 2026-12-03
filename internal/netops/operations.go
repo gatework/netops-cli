@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/netops/store/environment"
+
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
@@ -104,6 +106,7 @@ func dialect(d device.Device) config.Dialect {
 	}
 }
 func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, st *store.Store, result *runResult) error {
+	started := r.Now()
 	dir, err := r.collectionPath("configs", "archive")
 	if err != nil {
 		return err
@@ -160,9 +163,7 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 		}
 		result.Backups = append(result.Backups, row)
 	}
-	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if e := backup.Finish(persist, st, result.Backups); e != nil {
+	if e := r.publishBackups(ctx, st, s, started, result); e != nil {
 		return errors.Join(err, e)
 	}
 	if valid > 0 && ctx.Err() == nil {
@@ -219,6 +220,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
 	}
 	req := ops.RefreshRequest{Devices: ds, Dimensions: []evidence.Dimension{"commands"}, Probes: ops.CommandSet{"commands": commands}, Dialer: d, Snapshots: snap, RequireIdentity: true, Workers: s.Parallel, Timeout: s.Timeout, Policy: policy, Now: r.Now}
+	c := environment.NewCollection("netops", r.Now())
 	data, err := r.collectRuntime(ctx, req, "采集设备回显")
 	result.Batch, result.Receipts, result.Freshness = data.Rounds, data.Receipts, data.Freshness
 	result.Success = err == nil && len(data.Receipts) == len(ds)
@@ -250,13 +252,18 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 			break
 		}
 		dev := byHost[c.Host]
-		a, saveErr := writeRuntimeArtifact(ctx, st, dev, c)
-		result.Artifacts = append(result.Artifacts, a)
+		a, saveErr := writeRuntimeArtifact(ctx, st, dev, c, o.directory != "")
+		if a.Path != "" {
+			result.Artifacts = append(result.Artifacts, a)
+		}
 		if saveErr != nil && ctx.Err() == nil {
 			err = errors.Join(err, saveErr)
 			result.Success = false
 			updateTarget(result, dev.ID, "failed", "storage_failed")
 		}
+	}
+	if e := r.publishReceipts(ctx, s, c, data, result); e != nil {
+		return errors.Join(err, e)
 	}
 	if len(data.Captures) > 0 && err == nil && ctx.Err() == nil {
 		err = store.PublishBatchLink(ctx, r.latest(), "commands", st.Root())
@@ -276,7 +283,13 @@ func (r Runtime) runtimeStore(ds []device.Device) (ops.Snapshots, error) {
 	return snapshot.Open(dir)
 }
 
-func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Device, c capture.Capture) (artifact, error) {
+func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Device, c capture.Capture, exportText bool) (artifact, error) {
+	if err := snapshot.WriteDir(ctx, filepath.Join(st.Root(), dev.Mgmt.String()), c); err != nil {
+		return artifact{}, err
+	}
+	if !exportText {
+		return artifact{}, nil
+	}
 	var body []byte
 	for _, output := range c.Outputs {
 		body = append(body, output.Raw...)
@@ -284,9 +297,6 @@ func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Devic
 	}
 	name := filename(dev, ".txt")
 	rec, err := st.Write(ctx, name, body)
-	if err == nil {
-		err = snapshot.WriteDir(ctx, filepath.Join(st.Root(), dev.Mgmt.String()), c)
-	}
 	a := artifact{Device: dev.ID, Path: name, Bytes: len(body), SHA256: string(evidence.DigestOf(body)), Durable: rec.Durable, Kind: "text", Purpose: commandArtifact, ObservedAt: c.RecordedAt()}
 	return a, err
 }
@@ -304,4 +314,40 @@ func (r Runtime) collectRuntime(ctx context.Context, req ops.RefreshRequest, pha
 	data, err := ops.Refresh(ctx, req)
 	progress.Close()
 	return data, errors.Join(err, progress.Err())
+}
+
+func (r Runtime) publishBackups(ctx context.Context, st *store.Store, s settings, started time.Time, result *runResult) error {
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if e := backup.Finish(persist, st, result.Backups); e != nil {
+		return e
+	}
+	layout := r.env()
+	if root := layout.DataRoot(); root != "" {
+		var saveErr error
+		result.CollectionID, saveErr = environment.PublishBackup(persist, root, layout.EnvironmentName(s.profile), "netops", st.Root(), started, r.Now())
+		if saveErr != nil {
+			return saveErr
+		}
+	}
+	return nil
+}
+
+func (r Runtime) publishReceipts(ctx context.Context, s settings, c environment.Collection, data ops.Refreshed, result *runResult) error {
+	layout := r.env()
+	if root := layout.DataRoot(); root != "" && len(data.Receipts) > 0 {
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		var saveErr error
+		c.Devices, saveErr = environment.ReceiptMembers(data.Receipts, data.Captures)
+		c.Finished = r.Now()
+		if saveErr == nil {
+			saveErr = environment.Publish(persist, root, layout.EnvironmentName(s.profile), c)
+		}
+		if saveErr != nil {
+			return saveErr
+		}
+		result.CollectionID = c.ID
+	}
+	return nil
 }

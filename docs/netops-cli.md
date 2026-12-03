@@ -4,6 +4,49 @@
 清单、缓存、并发、存储、配置解析、备份与受控变更复用 netops。
 Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
+## 定位、巡检与变更审阅
+
+`netops locate` 按 IP 或 MAC 查询同一环境中的设备观测与 BAM 登记。`netops check` 按设备、规则和采集 ID 返回检查结果。两者默认读取本地数据库，缺证据时在 `issues` 说明原因。`--collection` 固定一次采集，适合复核当时的结论。BAM 登记带有独立的查询 ID、服务来源和配置 ID。定位与巡检每页默认返回 100 条，可用 `--limit` 调整到 1 至 1000 条。JSON 的 `pagination.total` 是符合条件的总行数，下一页使用 `pagination.next_offset` 作为 `--offset`。固定采集 ID 可保持翻页时的数据范围一致。
+
+```sh
+netops locate 192.0.2.20 --environment lab --json
+netops check --select site=hq --exclude role=lab --environment lab --json
+netops describe wireless.health.collect --json
+netops change --show "$PLAN" --environment lab
+netops change --verify "$ATTEMPT" --environment lab
+```
+
+`netops describe --json` 列出已链接模块的操作 ID、CLI 路由、输入和输出 schema，以及操作会产生的效果。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
+
+## 环境配置、导出和历史迁移
+
+在 `~/.gatework/netops.yml` 声明各工具共用的环境。清单和凭据路径相对于这份文件解析。旧布局的环境配置也可以继续读取。
+
+```yaml
+environment: lab
+environments:
+  lab:
+    inventory: lab-devices.yml
+    env_file: lab.env
+    runtime_ttl: 2h
+```
+
+环境数据库的默认位置为 `~/.local/share/gatework/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
+
+```sh
+netops migrate --dry-run --environment default
+netops migrate --environment default
+netops export --environment default -o observations.sqlite
+netops export --environment default --evidence "$OBSERVATION" -o observation.txt
+netops export --environment default --private -o private-backup.sqlite
+```
+
+迁移在数据根目录下建立临时库，核对 SQLite 完整性、外键和源文件后发布。历史 `.output` 与同名 `.txt` 内容不同时会报告冲突。迁移中断后再次运行原命令以继续。`netops migrate --restore-names` 可核对并还原迁移登记的旧文件名，已发布的数据库仍可查询。重复迁移会发现源文件变动并报告具体文件。
+
+共享库用设备 ID、管理地址、平台和逻辑视图识别设备。Fabric 与 Wireless 的环境离线读优先回放库中对应设备的采集。Baseline 和 Firemon 的离线配置读取会比较环境库与旧配置归档的观测时间，选取较新的已验证配置。显式指定的快照或批次按其原有身份回放。
+
+独立工具仍会为固定批次和采集复用保存必要文件。NetOps、Baseline 和 Firemon 的配置批次供备份核验、差异比较和后续巡检使用。Fabric 可用采集目录执行 `--snapshot` 与 `--previous` 分析。Wireless 的定向探测与自动刷新使用按设备加锁的命令缓存。Swtele 在发布台账时保留逐设备回显和受控配置读取过程，供 `--max-age` 核验。NetOps 的运行命令采集默认只在批次中保留逐条快照，显式传入 `--collection-dir` 时额外导出每台设备的合并文本。
+
 ## 启动
 
 ```sh

@@ -25,6 +25,9 @@ import (
 
 // Runtime supplies process boundaries. Tests inject sources and the device port.
 type Runtime struct {
+	// Extend installs cross-domain operations in the suite executable.
+	Extend func(*cobra.Command)
+
 	profile        *bootstrap.Environment
 	collectionRoot string
 	quiet          bool
@@ -39,7 +42,7 @@ type Runtime struct {
 }
 type options struct {
 	environment       string
-	offline, auto     bool
+	offline           bool
 	fixed             *snapshot.Set
 	selection         device.Selector
 	selectionSnapshot string
@@ -61,7 +64,7 @@ type options struct {
 }
 
 // Run executes a fresh command tree, returning a netops exit code.
-func (r Runtime) Run(ctx context.Context, args []string) int {
+func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 	if r.Home == "" {
 		r.Home, _ = os.UserHomeDir()
 	}
@@ -80,7 +83,13 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 	if r.Now == nil {
 		r.Now = time.Now
 	}
+	output := term.NewCommandOutput(r.Out)
+	defer output.Finish(&exitCode)
+	r.Out = output
 	root := r.commands() //nolint:contextcheck // Cobra supplies the invocation context to RunE through ncli.Execute.
+	if r.Extend != nil {
+		r.Extend(root)
+	}
 	ncli.Configure(root)
 	root.SetArgs(args)
 	root.SetIn(r.In)
@@ -90,8 +99,11 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 	if ctx.Err() != nil {
 		return ncli.ExitCode(ctx.Err())
 	}
-	if exit, ok := errors.AsType[*exitError](err); ok {
-		return exit.code
+	if exit, ok := errors.AsType[interface {
+		error
+		ExitStatus() int
+	}](err); ok {
+		return exit.ExitStatus()
 	}
 	if err != nil {
 		_ = term.Printf(r.Err, "netops：%s\n", safeError(err))
@@ -105,6 +117,8 @@ func (r Runtime) Run(ctx context.Context, args []string) int {
 var errUsage = errors.New("参数无效，请查看 --help")
 
 type exitError struct{ code int }
+
+func (e *exitError) ExitStatus() int { return e.code }
 
 func (e *exitError) Error() string { return "命令未完成" }
 func safeError(err error) string {

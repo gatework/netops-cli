@@ -1,13 +1,16 @@
 declared:
+  - ./operator
   - ./cmd/netops
   - ./cmd/tftp-archive
   - ./internal/netops
   - ./internal/archive
+  - ./suite
+  - ./migration
 
 rules:
   - name: operator command only calls the CLI
     packages: [./cmd/netops]
-    only_local: [./internal/netops]
+    only_local: [./internal/netops, ./suite]
 
   - name: worker command only calls the archive protocol
     packages: [./cmd/tftp-archive]

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/gatework/netops/store/environment"
+
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/apply"
@@ -104,6 +106,9 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 	if err != nil {
 		return err
 	}
+	if err := environment.IndexChange(ctx, r.env().DataRoot(), p.Environment, "netops", ref, j.ID, "started"); err != nil {
+		return err
+	}
 	st, err := store.OpenExisting(filepath.Join(root, "attempts", j.ID))
 	if err != nil {
 		return err
@@ -133,16 +138,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 			}
 		}
 	}
-	code := term.ExitOK
-	a.State = "completed"
-	if err != nil || !a.Success {
-		a.Success, a.State, code = false, "failed", term.ExitError
-	}
-	for _, t := range a.Targets {
-		if t.Status == "uncertain" {
-			a.State, code = "uncertain", term.ExitUndecided
-		}
-	}
+	code := executionStatus(&a, err)
 	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
 	_, reportErr := batchStore.WriteJSON(pc, "report.json", term.Document{Schema: "netops.change.apply.v1", Generated: r.Now().UTC(), Result: a.runResult})
@@ -150,6 +146,9 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 		a.State, a.Success, code = "incomplete", false, term.ExitUndecided
 	}
 	_, persistErr := st.WriteJSON(pc, "result.json", a)
+	if persistErr == nil {
+		persistErr = environment.IndexChange(pc, r.env().DataRoot(), p.Environment, "netops", ref, j.ID, a.State)
+	}
 	if e := printAttempt(c, "apply", a); e != nil {
 		return e
 	}
@@ -300,4 +299,18 @@ func topologyReadback(ctx context.Context, p reviewedPlan, dev device.Device, j 
 		}, nil
 	}
 	return nil, errors.New("执行目标缺少拓扑计划")
+}
+
+func executionStatus(a *attemptSummary, err error) int {
+	code := term.ExitOK
+	a.State = "completed"
+	if err != nil || !a.Success {
+		a.Success, a.State, code = false, "failed", term.ExitError
+	}
+	for _, t := range a.Targets {
+		if t.Status == "uncertain" {
+			a.State, code = "uncertain", term.ExitUndecided
+		}
+	}
+	return code
 }

@@ -22,16 +22,17 @@ import (
 )
 
 type settings struct {
-	profile     *bootstrap.Environment
-	Environment string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
-	Snapshot    string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
-	Inventory   string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
-	Netdisco    inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
-	Directory   string                   `yaml:"directory" json:"directory"`
-	Parallel    int                      `yaml:"parallel" json:"parallel"`
-	Timeout     time.Duration            `yaml:"timeout" json:"timeout"`
-	SSH         sshSettings              `yaml:"ssh" json:"ssh"`
-	TFTP        transferSettings         `yaml:"tftp" json:"tftp"`
+	Environments map[string]bootstrap.Environment `yaml:"environments,omitempty" json:"environments,omitempty"`
+	profile      *bootstrap.Environment
+	Environment  string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
+	Snapshot     string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
+	Inventory    string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
+	Netdisco     inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
+	Directory    string                   `yaml:"directory" json:"directory"`
+	Parallel     int                      `yaml:"parallel" json:"parallel"`
+	Timeout      time.Duration            `yaml:"timeout" json:"timeout"`
+	SSH          sshSettings              `yaml:"ssh" json:"ssh"`
+	TFTP         transferSettings         `yaml:"tftp" json:"tftp"`
 }
 type sshSettings struct {
 	Protocol   string `yaml:"protocol" json:"protocol"`

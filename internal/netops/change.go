@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/gatework/netops/store/environment"
+
 	"github.com/spf13/cobra"
 
 	ncli "github.com/gatework/netops/cli"
@@ -204,6 +206,9 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 		return err
 	}
 	if _, err = st.Write(ctx, "plans/"+string(id)+".json", b); err != nil {
+		return err
+	}
+	if err := environment.IndexChange(ctx, r.env().DataRoot(), s.Environment, "netops", string(id), "", ""); err != nil {
 		return err
 	}
 	return printReview(c, "plan."+kind, p.review(id))

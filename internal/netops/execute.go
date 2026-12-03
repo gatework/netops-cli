@@ -35,18 +35,19 @@ import (
 )
 
 type runResult struct {
-	Scripts   []scriptResult        `json:"scripts,omitempty"`
-	Freshness []cache.Freshness     `json:"-"`
-	Topology  []topologyObservation `json:"topology,omitempty"`
-	Receipts  []cache.Receipt       `json:"receipts,omitempty"`
-	Backups   []backup.FileReceipt  `json:"backups,omitempty"`
-	Operation string                `json:"operation"`
-	Reason    string                `json:"reason,omitempty"`
-	Directory string                `json:"directory,omitempty"`
-	Success   bool                  `json:"success"`
-	Targets   []target              `json:"targets"`
-	Batch     any                   `json:"batch,omitempty"`
-	Artifacts []artifact            `json:"artifacts,omitempty"`
+	CollectionID string                `json:"collection_id,omitempty"`
+	Scripts      []scriptResult        `json:"scripts,omitempty"`
+	Freshness    []cache.Freshness     `json:"-"`
+	Topology     []topologyObservation `json:"topology,omitempty"`
+	Receipts     []cache.Receipt       `json:"receipts,omitempty"`
+	Backups      []backup.FileReceipt  `json:"backups,omitempty"`
+	Operation    string                `json:"operation"`
+	Reason       string                `json:"reason,omitempty"`
+	Directory    string                `json:"directory,omitempty"`
+	Success      bool                  `json:"success"`
+	Targets      []target              `json:"targets"`
+	Batch        any                   `json:"batch,omitempty"`
+	Artifacts    []artifact            `json:"artifacts,omitempty"`
 }
 type artifact struct {
 	ObservedAt time.Time `json:"observed_at,omitzero"`
@@ -155,7 +156,7 @@ func (o options) prepareAccess(group, action string, devices []device.Device, s 
 }
 
 func (o options) storedTopology(group string) bool {
-	return group == "topology" && !o.acquire && !o.auto
+	return group == "topology" && !o.acquire
 }
 
 func (r Runtime) selectTargets(ctx context.Context, group string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
@@ -466,7 +467,6 @@ func (r Runtime) resolveTopologySource(ctx context.Context, s settings, o *optio
 	if !o.acquire {
 		o.snapshot = cmp.Or(o.snapshot, s.Snapshot)
 	}
-	o.auto = s.profile != nil && o.snapshot == "" && !o.offline && !o.acquire
 	if o.snapshot == "" {
 		return nil
 	}
