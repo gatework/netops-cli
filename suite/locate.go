@@ -6,14 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
 
 	"github.com/gatework/bam-cli/registration"
-	ncli "github.com/gatework/netops/cli"
 	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/swtele"
 )
 
 type locationQuery struct {
@@ -21,7 +21,8 @@ type locationQuery struct {
 	cutoff             time.Time
 	doc                *taskResult
 	macs               []string
-	stale, located     bool
+	located            bool
+	staleModules       map[string]bool
 }
 
 func locate(ctx context.Context, in input) (input, error) {
@@ -29,13 +30,10 @@ func locate(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := locationQuery{target: property(in, "target"), collection: property(in, "collection"), doc: doc}
-	if ip, err := netip.ParseAddr(q.target); err == nil {
-		q.target = ip.Unmap().String()
-	} else if mac, err := net.ParseMAC(q.target); err == nil && len(mac) == 6 {
-		q.target = mac.String()
-	} else {
-		return nil, fmt.Errorf("%w: 定位目标须为完整 IP 或 MAC", ncli.ErrUsage)
+	q := locationQuery{target: property(in, "target"), collection: property(in, "collection"), doc: doc, staleModules: map[string]bool{}}
+	q.target, err = endpointAddress(q.target)
+	if err != nil {
+		return nil, err
 	}
 	layout, name, path, err := database(ctx, property(in, "environment"))
 	if err != nil {
@@ -54,17 +52,22 @@ func locate(ctx context.Context, in input) (input, error) {
 	}
 	err = store.Read(ctx, path, func(db *sql.DB) error { return q.read(ctx, db) })
 	if errors.Is(err, fs.ErrNotExist) {
-		q.doc.gap("environment_missing", name)
+		q.doc.gap("environment_missing")
 		return q.doc.document(), nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	if !q.located {
-		q.doc.gap("no_published_location", name)
+		q.doc.gap("no_published_location")
 	}
-	if q.stale {
-		q.doc.gap("stale_evidence", name)
+	if len(q.staleModules) != 0 {
+		q.doc.gap("stale_evidence")
+		for _, module := range slices.Sorted(maps.Keys(q.staleModules)) {
+			if module == "wireless" || module == "fabric" || module == "swtele" {
+				q.doc.suggest(module+".collect", name, in)
+			}
+		}
 	}
 	return q.doc.document(), nil
 }
@@ -104,7 +107,9 @@ func (q *locationQuery) read(ctx context.Context, db *sql.DB) error {
 
 func (q *locationQuery) add(row input, ref string, at time.Time) bool {
 	stale := !q.cutoff.IsZero() && at.Before(q.cutoff)
-	q.stale = q.stale || stale
+	if stale {
+		q.staleModules[property(row, "module")] = true
+	}
 	row["stale"] = stale
 	q.doc.addRow(row, ref, property(row, "observation_id"))
 	return !stale
@@ -130,7 +135,7 @@ func (q *locationQuery) registrations(ctx context.Context, db *sql.DB) error {
 }
 
 func (q *locationQuery) rememberMAC(text string) {
-	if mac, err := net.ParseMAC(text); err == nil && len(mac) == 6 {
+	if mac, err := swtele.ParseMAC(text); err == nil && !mac.IsZero() {
 		q.macs = append(q.macs, mac.String())
 	}
 }

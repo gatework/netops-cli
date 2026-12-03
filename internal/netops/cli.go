@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,17 +29,18 @@ type Runtime struct {
 	// Extend installs cross-domain operations in the suite executable.
 	Extend func(*cobra.Command)
 
-	profile        *bootstrap.Environment
-	collectionRoot string
-	quiet          bool
-	outputErr      *error
-	Home           string
-	Environ        map[string]string
-	In             io.Reader
-	Out, Err       io.Writer
-	Source         inventory.Source
-	Dialer         ops.Dialer
-	Now            func() time.Time
+	profile             *bootstrap.Environment
+	operatorEnvironment *string
+	collectionRoot      string
+	quiet               bool
+	outputErr           *error
+	Home                string
+	Environ             map[string]string
+	In                  io.Reader
+	Out, Err            io.Writer
+	Source              inventory.Source
+	Dialer              ops.Dialer
+	Now                 func() time.Time
 }
 type options struct {
 	environment       string
@@ -426,15 +428,23 @@ func (r Runtime) settingsCommand(base *options) *cobra.Command {
 
 func (r Runtime) printSettings(c *cobra.Command, s settings, doc bootstrap.SettingsFile) error {
 	locations := settingcli.DescribeResolved(r.env(), doc, s.profile, s.Inventory)
+	if r.operatorEnvironment != nil {
+		// The suite settings document contains profiles for every deployment.
+		// Expose only the effective settings and locations of this endpoint.
+		s.Environments = nil
+		s.Environment = r.Environ["GATEWORK_ENVIRONMENT"]
+		if locations.Environment == "" {
+			locations.Environment, locations.EnvironmentSource = s.Environment, "endpoint"
+			locations.ToolDir = r.env().ToolDir(s.Environment)
+			locations.Database = filepath.Join(locations.DataRoot, s.Environment+".sqlite")
+		}
+	}
 	if s.profile == nil && s.Inventory != "" && r.Environ["NETOPS_INVENTORY"] != "" {
 		locations.InventorySource = "NETOPS_INVENTORY"
 	}
 	asJSON, _ := c.Flags().GetBool("json")
 	if asJSON {
-		return ncli.WriteCommandResult(c, struct {
-			settingcli.Locations
-			Settings settings `json:"settings"`
-		}{locations, s}, nil)
+		return ncli.WriteCommandResult(c, settingsResult{locations, s}, nil)
 	}
 	body, err := yaml.Marshal(s)
 	if err != nil {

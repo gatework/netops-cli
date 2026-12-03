@@ -18,6 +18,20 @@ netops change --verify "$ATTEMPT" --environment lab
 
 `netops describe --json` 列出已链接模块的操作 ID、CLI 路由、输入和输出 schema，以及操作会产生的效果。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
 
+### 固定证据查询网络路径
+
+`netops path` 接受两个 IPv4、IPv6 或 MAC 地址。默认在所选环境中按模块取包含匹配设备的最近采集。用可重复的 `--collection 模块=采集ID` 可重放报告中的同一组证据。显式指定后只查询列出的模块。设备范围使用 `--select` 和 `--exclude`，两端的路由实例分别使用 `--src-vrf`、`--dst-vrf`。
+
+```sh
+netops path 192.0.2.20 198.51.100.8 --select site=hq --environment lab
+netops path 192.0.2.20 198.51.100.8 --environment lab --json \
+  --collection "wireless=$AC_RUN" --collection "swtele=$SWITCH_RUN" --collection "fabric=$FABRIC_RUN"
+```
+
+报告在 `collections` 保存采集 ID，在各模块结果中保留无线控制器、AP 候选、有线转发分支和 Fabric 逐跳判定。`segments` 给出每段的来源、采集、成员和时间依据。`basis` 的 `observed` 表示实际采到的记录，`inferred` 表示根据配置、拓扑或 RIB 推断，`missing` 表示缺证。`junctions` 说明哪些端点能够跨模块关联。AP、交换机端口、VLAN、路由实例或观测时间缺少佐证时，报告保留已知分段和缺项。跨来源观测的最大时间差为 30 分钟。`evidence` 中的观测 ID 可用于 `netops export --evidence`。公开 SQLite 导出可供查询关联记录，完整重放设备回显使用私有备份。
+
+`netops check` 的退出码按整个查询范围确定。已确认偏离时返回 3，缺测设备仍列在 `issues`。只有缺测时返回 1。翻页不改变结论，补采操作在 `next_actions` 中保留环境和设备选择范围。stdio 使用操作 ID 和 `arguments`，固定环境 HTTP 服务使用同一条建议的 `http.endpoint`、`http.tool` 和 `http.arguments`。跨模块 `change --show` 和 `--verify` 根据所选环境中记录的所有者执行；需要专业 CLI 下发时，JSON 的 `result.cli` 给出完整参数数组，退出码为 4。
+
 ## 环境配置、导出和历史迁移
 
 在 `~/.gatework/netops.yml` 声明各工具共用的环境。清单和凭据路径相对于这份文件解析。旧布局的环境配置也可以继续读取。

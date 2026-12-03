@@ -100,6 +100,20 @@ func (r Runtime) load(ctx context.Context, o options) (settings, string, error) 
 	}
 	return r.loadDocument(ctx, o, document)
 }
+func (r Runtime) readProfile(ctx context.Context, explicit, configured string) (*bootstrap.Environment, error) {
+	env := r.env()
+	standalone := r.operatorEnvironment != nil && *r.operatorEnvironment == ""
+	if standalone && env.ConfigDir() == "" {
+		return nil, ctx.Err()
+	}
+	profile, err := env.ReadEnvironment(ctx, explicit, configured)
+	if standalone && errors.Is(err, fs.ErrNotExist) {
+		// The standalone endpoint still pins the default namespace when the
+		// shared settings document selects a different environment later.
+		err = nil
+	}
+	return profile, err
+}
 func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap.SettingsFile) (settings, string, error) {
 	e := r.env()
 	s := defaults(e)
@@ -110,7 +124,7 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	if err := yaml.Unmarshal(document.Body, &configured); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
-	profile, err := e.ReadEnvironment(ctx, o.environment, configured.Environment)
+	profile, err := r.readProfile(ctx, o.environment, configured.Environment)
 	if err != nil {
 		return s, path, err
 	}
@@ -124,6 +138,9 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	}
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
 		return s, path, bootstrap.ErrConfig
+	}
+	if r.operatorEnvironment != nil {
+		s.Environment = r.Environ["GATEWORK_ENVIRONMENT"]
 	}
 	for key, dst := range map[string]*string{"NETOPS_DIRECTORY": &s.Directory, "NETOPS_INVENTORY": &s.Inventory, "NETOPS_PROTOCOL": &s.SSH.Protocol, "NETOPS_HOST_KEY_POLICY": &s.SSH.Policy, "NETOPS_KNOWN_HOSTS": &s.SSH.KnownHosts, "NETOPS_JUMP_HOST": &s.SSH.Jump, "ND_URL": &s.Netdisco.URL, "ND_CACHE_MODE": &s.Netdisco.CacheMode, "NETOPS_TFTP_SERVER": &s.TFTP.Server, "NETOPS_TFTP_ROOT": &s.TFTP.Root} {
 		if v, ok := r.Environ[key]; ok {

@@ -22,7 +22,7 @@ import (
 // Register adds cross-domain tasks to the operator CLI.
 func Register(root *cobra.Command) {
 	registerQueries(root)
-	root.AddCommand(describeCommand(), exportCommand(), migrationCommand())
+	root.AddCommand(pathCommand(), describeCommand(), exportCommand(), migrationCommand())
 	routeChange(root)
 }
 
@@ -217,7 +217,7 @@ func routeChange(root *cobra.Command) {
 				continue
 			}
 			explicit, _ := c.Flags().GetString("environment")
-			op, found, err := ownerOperation(c.Context(), explicit, ref, action, Operations())
+			op, name, found, err := ownerOperation(c.Context(), explicit, ref, action, Operations())
 			if err != nil {
 				return err
 			}
@@ -225,19 +225,18 @@ func routeChange(root *cobra.Command) {
 				break
 			}
 			if action == "apply" {
-				args := append(append([]string{}, op.Route...), ref, "--confirm", ref)
-				if explicit != "" {
-					args = append(args, "--environment", explicit)
-				}
+				op.Route = []string{strings.Split(op.ID, ".")[0], "change", "--apply", ref, "--confirm", ref, "--environment", name}
+				op.Usage = strings.Join(op.Route, " ")
 				if machine(c) {
-					doc := operator.Handoff(op)
-					doc["next_actions"] = []input{{"kind": "operator_cli", "route": args}}
-					return json.NewEncoder(c.OutOrStdout()).Encode(doc)
+					if err := json.NewEncoder(c.OutOrStdout()).Encode(operator.Handoff(op)); err != nil {
+						return err
+					}
+				} else if _, err := fmt.Fprintln(c.OutOrStdout(), op.Usage); err != nil {
+					return err
 				}
-				_, err := fmt.Fprintln(c.OutOrStdout(), strings.Join(args, " "))
-				return err
+				return reportedExitError(term.ExitUndecided)
 			}
-			doc, err := op.Invoke(c.Context(), input{"reference": ref, "environment": explicit})
+			doc, err := op.Invoke(c.Context(), input{"reference": ref, "environment": name})
 			if err != nil {
 				return err
 			}
@@ -257,23 +256,23 @@ func changeOwner(ctx context.Context, path, ref string) (string, error) {
 
 // ownerOperation resolves an existing durable reference; legacy netops references
 // remain readable through the original standalone handler.
-func ownerOperation(ctx context.Context, explicit, ref, action string, ops []operator.Operation) (operator.Operation, bool, error) {
-	_, _, path, err := database(ctx, explicit)
+func ownerOperation(ctx context.Context, explicit, ref, action string, ops []operator.Operation) (operator.Operation, string, bool, error) {
+	_, name, path, err := database(ctx, explicit)
 	if err != nil {
-		return operator.Operation{}, false, err
+		return operator.Operation{}, "", false, err
 	}
 	module, err := changeOwner(ctx, path, ref)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
-		return operator.Operation{}, false, nil
+		return operator.Operation{}, name, false, nil
 	}
 	if err != nil {
-		return operator.Operation{}, false, err
+		return operator.Operation{}, "", false, err
 	}
 	if module == "netops" {
-		return operator.Operation{}, false, nil
+		return operator.Operation{}, name, false, nil
 	}
 	op, err := lookup(ops, module+".change."+action)
-	return op, err == nil, err
+	return op, name, err == nil, err
 }
 
 func showMigration(c *cobra.Command, r migration.Report) error {
@@ -307,7 +306,7 @@ func (e reportedExitError) ExitStatus() int { return int(e) }
 
 func reportedStatus(doc input) error {
 	switch doc["status"] {
-	case "partial", "incomplete", "failed":
+	case "partial", "incomplete", "error", "failed":
 		return reportedExitError(term.ExitError)
 	case "findings":
 		return reportedExitError(term.ExitFindings)

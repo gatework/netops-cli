@@ -8,6 +8,7 @@
 
 ```sh
 netops locate 192.0.2.20 --json
+netops path 192.0.2.20 198.51.100.8 --select site=hq --json
 netops check --select site=hq --json
 netops describe wireless.health.collect --json
 netops export -o observations.sqlite

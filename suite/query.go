@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"slices"
@@ -20,10 +21,8 @@ import (
 
 // database resolves the same environment used by the professional CLIs.
 func database(ctx context.Context, explicit string) (bootstrap.Env, string, string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return bootstrap.Env{}, "", "", err
-	}
+	// Service accounts may provide explicit config and data roots without HOME.
+	home, _ := os.UserHomeDir()
 	env := bootstrap.Env{App: "netops", Home: home, Environ: bootstrap.Environ(os.Environ())}
 	name, _, _, err := env.SuiteProfile(ctx, explicit, "")
 	if err != nil {
@@ -34,7 +33,7 @@ func database(ctx context.Context, explicit string) (bootstrap.Env, string, stri
 }
 
 const currentMembers = `WITH ranked AS (
- SELECT m.*, c.module,c.finished_at,row_number() over (
+ SELECT m.*, c.module,c.started_at,c.finished_at,row_number() over (
   PARTITION BY c.module,m.device_key ORDER BY julianday(c.finished_at) DESC,c.finished_at DESC,c.collection_id DESC
  ) AS rank FROM v1_members m JOIN v1_collections c USING(collection_id)
  WHERE (?1='' OR c.collection_id=?1)
@@ -61,23 +60,57 @@ func check(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
-	incomplete := false
+	missing := map[string][]string{}
 	err = store.Read(ctx, path, func(db *sql.DB) error {
-		var e error
-		incomplete, e = readChecks(ctx, db, property(in, "collection"), sel, doc)
-		return e
+		return readChecks(ctx, db, property(in, "collection"), sel, doc, missing)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
-		doc.gap("environment_missing", env)
+		doc.gap("environment_missing")
+		if property(in, "collection") == "" {
+			doc.suggest("baseline.check.collect", env, in)
+			doc.suggest("wireless.health.collect", env, in)
+		}
 		return doc.document(), nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if incomplete || doc.total == 0 {
-		doc.gap("assessment_unavailable", env)
+	if len(missing) > 0 || doc.total == 0 {
+		doc.gap("assessment_unavailable")
+	}
+	if doc.total == 0 && property(in, "collection") == "" {
+		doc.suggest("baseline.check.collect", env, in)
+		doc.suggest("wireless.health.collect", env, in)
+	}
+	for _, module := range slices.Sorted(maps.Keys(missing)) {
+		action := assessmentAction(module)
+		if action != "" {
+			scope := input{"select": include, "exclude": exclude}
+			if len(include) == 0 {
+				slices.Sort(missing[module])
+				for targets := range slices.Chunk(slices.Compact(missing[module]), 256) {
+					scope["select"] = targets
+					doc.suggest(action, env, scope)
+				}
+				continue
+			}
+			doc.suggest(action, env, scope)
+		}
 	}
 	return doc.document(), nil
+}
+
+func assessmentAction(module string) string {
+	switch module {
+	case "baseline":
+		return "baseline.check.collect"
+	case "wireless":
+		return "wireless.health.collect"
+	case "fabric", "swtele", "netops":
+		return module + ".collect"
+	default:
+		return ""
+	}
 }
 
 func safeField(v any) string {
@@ -108,34 +141,51 @@ func conditions(value any) ([]string, error) {
 	}
 }
 
-func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult) (bool, error) {
-	incomplete := false
-	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.collection_id,r.module,r.failure,d.device_id,d.name,d.management_address,d.platform,d.site,d.role,d.vendor,d.model,d.labels,
- f.rule,f.status,f.severity,f.observation_id FROM ranked r JOIN v1_devices d USING(device_key) LEFT JOIN v1_findings f USING(collection_id,device_key)
- WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection)
+func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing map[string][]string) error {
+	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.collection_id,r.module,r.failure,d.device_id,d.name,d.management_address,d.platform,d.site,d.role,d.vendor,d.model,d.labels,p.device_json,
+ CASE WHEN ?2 AND p.device_json IS NULL THEN EXISTS (
+   SELECT 1 FROM v1_members later JOIN v1_collections c USING(collection_id)
+   WHERE later.device_key=r.device_key AND later.collection_id<>r.collection_id
+     AND julianday(coalesce(nullif(c.finished_at,''),c.started_at))>=julianday(coalesce(nullif(r.finished_at,''),r.started_at))
+ ) ELSE 0 END,
+ f.rule,f.status,f.severity,f.observation_id FROM ranked r JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) LEFT JOIN v1_findings f USING(collection_id,device_key)
+ WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection, !sel.Empty())
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var collection, module, failure, mgmt, labels string
 		var d device.Device
+		var original []byte
+		var scopeUnknown bool
 		var rule, status, severity, obs sql.NullString
-		if err := rows.Scan(&collection, &module, &failure, &d.ID, &d.Name, &mgmt, &d.Platform, &d.Site, &d.Role, &d.Vendor, &d.Model, &labels, &rule, &status, &severity, &obs); err != nil {
-			return false, err
+		if err := rows.Scan(&collection, &module, &failure, &d.ID, &d.Name, &mgmt, &d.Platform, &d.Site, &d.Role, &d.Vendor, &d.Model, &labels, &original, &scopeUnknown, &rule, &status, &severity, &obs); err != nil {
+			return err
+		}
+		if scopeUnknown {
+			doc.gap("assessment_scope_unverified")
+			continue
 		}
 		d.Mgmt, err = netip.ParseAddr(mgmt)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if err = json.Unmarshal([]byte(labels), &d.Labels); err != nil {
-			return false, err
+			return err
+		}
+		if original != nil {
+			var pinned device.Device
+			if err := json.Unmarshal(original, &pinned); err != nil {
+				return fmt.Errorf("check: decode collected device: %w", err)
+			}
+			d = pinned
 		}
 		if !sel.Match(d) {
 			continue
 		}
 		if !rule.Valid || failure != "" || slices.Contains([]string{"unassessed", "incomplete", "error", "partial", "unsupported", "failed", "not_requested", "skipped", "unknown", "unverified"}, status.String) {
-			incomplete = true
+			missing[module] = append(missing[module], mgmt)
 		}
 		if status.String == "fail" || status.String == "findings" {
 			doc.status = "findings"
@@ -146,5 +196,5 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 		}
 		doc.addRow(input{"collection_id": collection, "module": module, "device_id": d.ID, "status": state, "rule": rule.String, "severity": severity.String, "observation_id": obs.String, "failure": failure}, collection, obs.String)
 	}
-	return incomplete, errors.Join(rows.Err())
+	return errors.Join(rows.Err())
 }

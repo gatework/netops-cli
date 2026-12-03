@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	baseline "github.com/gatework/baseline/operator"
 	fabric "github.com/gatework/fabric/operator"
 	firemon "github.com/gatework/firemon/operator"
+	domain "github.com/gatework/netops-cli/internal/netops"
 	network "github.com/gatework/netops-cli/operator"
 	"github.com/gatework/netops/operator"
 	swtele "github.com/gatework/swtele/operator"
@@ -23,40 +26,53 @@ import (
 func Operations() []operator.Operation {
 	ops := slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wireless.Operations())
 	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
-	ops = append(ops, catalogOperation(), cliHandoff("export", "导出公开结构、私有备份或证据文件"), cliHandoff("migrate", "检查或迁移旧数据"))
-	for i := range ops {
-		if ops[i].ID == "netops.change.show" || ops[i].ID == "netops.change.verify" {
-			source := ops[i]
-			action := strings.TrimPrefix(source.ID, "netops.change.")
-			ops[i].Invoke = func(ctx context.Context, in input) (input, error) {
-				op, found, err := ownerOperation(ctx, property(in, "environment"), property(in, "reference"), action, ops)
-				if err != nil {
-					return nil, err
-				}
-				if !found {
-					return source.Invoke(ctx, in)
-				}
-				return op.Invoke(ctx, in)
-			}
-		}
-	}
+	ops = append(ops, pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"), network.CLIHandoff("migrate", "检查或迁移旧数据"))
+	routeChangeOperations(ops)
 	slices.SortFunc(ops, func(a, b operator.Operation) int { return cmp.Compare(a.ID, b.ID) })
 	return ops
 }
 
-type input = map[string]any
-
-func cliHandoff(action, description string) operator.Operation {
-	op := operator.Operation{ID: "netops." + action, Route: []string{"netops", action}, Description: description, Effect: "operator_cli",
-		InputSchema: input{"type": "object", "properties": input{}, "additionalProperties": false}, OutputSchema: operator.ResultSchema()}
-	op.Invoke = func(context.Context, input) (input, error) { return operator.Handoff(op), nil }
-	return op
+// routedChange preserves the owning provider's result and authorization effect.
+func routedChange(source operator.Operation, ops []operator.Operation) operator.Operation {
+	action := strings.TrimPrefix(source.ID, "netops.change.")
+	variants := []input{source.OutputSchema}
+	for _, candidate := range ops {
+		if candidate.ID != source.ID && candidate.Effect == source.Effect && strings.HasSuffix(candidate.ID, ".change."+action) {
+			variants = append(variants, candidate.OutputSchema)
+		}
+	}
+	routed := source
+	routed.OutputSchema = domain.ResultVariants(variants...)
+	routed.Invoke = func(ctx context.Context, in input) (input, error) {
+		op, name, found, err := ownerOperation(ctx, property(in, "environment"), property(in, "reference"), action, ops)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return source.Invoke(ctx, in)
+		}
+		if op.Effect != source.Effect {
+			return nil, fmt.Errorf("%s requires a different grant", op.ID)
+		}
+		return op.Invoke(ctx, input{"reference": in["reference"], "environment": name})
+	}
+	return routed
 }
 
-func catalogOperation() operator.Operation {
-	op := operator.Operation{ID: "netops.describe", Route: []string{"netops", "describe"}, Description: "查看链接模块的操作与输入输出契约", Effect: "read", InputSchema: input{"type": "object", "properties": input{"operation": input{"type": "string"}}, "additionalProperties": false}, OutputSchema: operator.ResultSchema()}
+func routeChangeOperations(ops []operator.Operation) {
+	for i := range ops {
+		if ops[i].ID == "netops.change.show" || ops[i].ID == "netops.change.verify" {
+			ops[i] = routedChange(ops[i], ops)
+		}
+	}
+}
+
+type input = map[string]any
+
+func catalogOperation(visible func() []operator.Operation) operator.Operation {
+	op := operator.Operation{ID: "netops.describe", Route: []string{"netops", "describe"}, Description: "查看链接模块的操作与输入输出契约", Effect: "read", InputSchema: input{"type": "object", "properties": input{"operation": input{"type": "string"}}, "additionalProperties": false}, OutputSchema: descriptorSchema()}
 	op.Invoke = func(_ context.Context, args input) (input, error) {
-		ops := Operations()
+		ops := visible()
 		doc := newOutcome("describe").document()
 		if id := property(args, "operation"); id != "" {
 			item, err := lookup(ops, id)
@@ -101,8 +117,7 @@ func queryOperation(action, description string, run func(context.Context, input)
 }
 
 func queryResultSchema(action string) input {
-	output := operator.ResultSchema()
-	// ResultSchema provides the common envelope and a fresh properties map.
+	output := taskSchema(operator.ResultSchema())
 	fields, _ := output["properties"].(map[string]any)
 	row := input{}
 	required := []string{"module"}
@@ -114,7 +129,11 @@ func queryResultSchema(action string) input {
 		row["vlan"] = input{"type": "integer"}
 		row["stale"] = input{"type": "boolean"}
 		row["incomplete"] = input{"type": "boolean"}
-		row["addresses"] = input{"type": []string{"array", "null"}, "items": input{"type": "object"}}
+		address := input{}
+		for _, name := range []string{"address", "mac", "name", "state"} {
+			address[name] = input{"type": "string"}
+		}
+		row["addresses"] = input{"type": []string{"array", "null"}, "items": input{"type": "object", "properties": address, "required": []string{"address", "state"}}}
 	} else {
 		required = append(required, "collection_id", "device_id", "status")
 	}
@@ -122,13 +141,25 @@ func queryResultSchema(action string) input {
 		row[key] = input{"type": "string"}
 	}
 	fields["result"] = input{"type": "array", "items": input{"type": "object", "required": required, "properties": row}}
-	fields["evidence"] = input{"type": "array", "items": input{"type": "string"}}
 	page := input{}
 	for _, k := range []string{"offset", "limit", "total", "next_offset"} {
 		page[k] = input{"type": "integer", "minimum": 0}
 	}
 	fields["pagination"] = input{"type": "object", "properties": page, "required": []string{"offset", "limit", "total"}}
 	return output
+}
+
+// taskSchema describes the evidence gaps and the runnable follow-ups for suite queries.
+func taskSchema(envelope input) input {
+	props, _ := envelope["properties"].(input)
+	text := input{"type": "string"}
+	props["evidence"] = input{"type": "array", "items": text}
+	props["issues"] = input{"type": "array", "items": input{"type": "object", "required": []string{"code"}, "properties": input{"code": text, "collection_id": text}}}
+	list := input{"type": "array", "items": text}
+	scope := input{"type": "object", "properties": input{"environment": text, "select": list, "exclude": list}}
+	http := input{"type": "object", "required": []string{"endpoint", "tool", "arguments"}, "properties": input{"endpoint": text, "tool": text, "arguments": scope}}
+	props["next_actions"] = input{"type": "array", "items": input{"type": "object", "required": []string{"operation", "arguments", "http"}, "properties": input{"operation": text, "arguments": scope, "http": http}}}
+	return envelope
 }
 
 func property(in input, name string) string { v, _ := in[name].(string); return v }
@@ -163,18 +194,30 @@ func (d *taskResult) addEvidence(id string) {
 	}
 }
 
-func (d *taskResult) gap(reason, env string) {
-	d.status = "partial"
-	d.issues = append(d.issues, input{"code": reason})
-	if len(d.next) > 0 {
-		return
+// gap records missing coverage independently of a confirmed threshold violation.
+func (d *taskResult) gap(reason string) {
+	if d.status == "ok" {
+		d.status = "partial"
 	}
-	ops := []string{"swtele.collect", "wireless.collect"}
-	if d.schema == "netops.check.v1" {
-		ops = []string{"baseline.check.collect", "wireless.health.collect"}
+	if !slices.ContainsFunc(d.issues, func(issue input) bool { return issue["code"] == reason }) {
+		d.issues = append(d.issues, input{"code": reason})
 	}
-	for _, op := range ops {
-		d.next = append(d.next, input{"operation": op, "arguments": input{"environment": env}})
+}
+
+func (d *taskResult) suggest(operation, env string, scope input) {
+	args := input{"environment": env}
+	for _, key := range []string{"select", "exclude"} {
+		values, _ := conditions(scope[key])
+		if len(values) != 0 {
+			args[key] = values
+		}
+	}
+	endpointArgs := maps.Clone(args)
+	delete(endpointArgs, "environment")
+	module, _, _ := strings.Cut(operation, ".")
+	action := input{"operation": operation, "arguments": args, "http": input{"endpoint": "/mcp/" + module, "tool": strings.ReplaceAll(operation, ".", "_"), "arguments": endpointArgs}}
+	if !slices.ContainsFunc(d.next, func(a input) bool { return reflect.DeepEqual(a, action) }) {
+		d.next = append(d.next, action)
 	}
 }
 
@@ -185,4 +228,19 @@ func lookup(ops []operator.Operation, id string) (operator.Operation, error) {
 		}
 	}
 	return operator.Operation{}, fmt.Errorf("未知操作 %s", strings.TrimSpace(id))
+}
+
+func descriptorSchema() input {
+	props := input{}
+	for _, k := range []string{"usage", "id", "description", "effect"} {
+		props[k] = input{"type": "string"}
+	}
+	props["aliases"] = input{"type": "array", "items": input{"type": "string"}}
+	// Session-only tasks such as watch.status have no CLI route.
+	props["route"] = input{"type": []string{"array", "null"}, "items": input{"type": "string"}}
+	for _, k := range []string{"input_schema", "output_schema"} {
+		props[k] = input{"type": "object"}
+	}
+	desc := input{"type": "object", "required": []string{"id", "description", "effect", "input_schema", "output_schema"}, "properties": props}
+	return operator.WithResultSchema(input{"anyOf": []any{desc, input{"type": "array", "items": desc}}})
 }
