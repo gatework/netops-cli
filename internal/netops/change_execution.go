@@ -48,9 +48,6 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 			return err
 		}
 		ref = j.Plan
-		if summary.State == "incomplete" || summary.State == "started" {
-			return errors.Join(printAttempt(c, "verify", summary), &exitError{term.ExitUndecided})
-		}
 	}
 	p, err := loadPlan(ctx, root, ref)
 	if err != nil {
@@ -58,6 +55,15 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	}
 	if p.Environment != s.Environment || p.SSH != s.SSH {
 		return fmt.Errorf("%w: 环境或设备连接设置与审阅计划不同", bootstrap.ErrConfig)
+	}
+	if verify {
+		p, summary, err = p.scopedVerification(ctx, summary)
+		if err != nil {
+			return err
+		}
+		if summary.State == "incomplete" || summary.State == "started" {
+			return errors.Join(printAttempt(c, "verify", summary), &exitError{term.ExitUndecided})
+		}
 	}
 	if s.Inventory == "" {
 		s.Inventory = p.Inventory

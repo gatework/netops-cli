@@ -16,6 +16,7 @@ import (
 	"github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/operator"
 	store "github.com/gatework/netops/store/environment"
 )
 
@@ -40,17 +41,9 @@ const currentMembers = `WITH ranked AS (
 ) `
 
 func check(ctx context.Context, in input) (input, error) {
-	include, err := conditions(in["select"])
+	selected, err := parseDeviceScope(in)
 	if err != nil {
 		return nil, err
-	}
-	exclude, err := conditions(in["exclude"])
-	if err != nil {
-		return nil, err
-	}
-	sel, err := device.ParseSelection(include, exclude)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 	}
 	_, env, path, err := database(ctx, property(in, "environment"))
 	if err != nil {
@@ -62,7 +55,7 @@ func check(ctx context.Context, in input) (input, error) {
 	}
 	missing := map[string][]string{}
 	err = store.Read(ctx, path, func(db *sql.DB) error {
-		return readChecks(ctx, db, property(in, "collection"), sel, doc, missing)
+		return readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		doc.gap("environment_missing")
@@ -85,8 +78,8 @@ func check(ctx context.Context, in input) (input, error) {
 	for _, module := range slices.Sorted(maps.Keys(missing)) {
 		action := assessmentAction(module)
 		if action != "" {
-			scope := input{"select": include, "exclude": exclude}
-			if len(include) == 0 {
+			scope := input{"select": selected.include, "exclude": selected.exclude, "collection": in["collection"]}
+			if len(selected.include) == 0 {
 				slices.Sort(missing[module])
 				for targets := range slices.Chunk(slices.Compact(missing[module]), 256) {
 					scope["select"] = targets
@@ -120,6 +113,33 @@ func safeField(v any) string {
 	return strings.ToValidUTF8(fmt.Sprint(v), "�")
 }
 
+type deviceScope struct {
+	include, exclude []string
+	selector         device.Selector
+}
+
+func parseDeviceScope(in input) (deviceScope, error) {
+	var scope deviceScope
+	var err error
+	scope.include, err = conditions(in["select"])
+	if err != nil {
+		return scope, ncli.WithIssue(err, "select", "invalid_value")
+	}
+	scope.exclude, err = conditions(in["exclude"])
+	if err != nil {
+		return scope, ncli.WithIssue(err, "exclude", "invalid_value")
+	}
+	scope.selector, err = device.ParseSelection(scope.include, scope.exclude)
+	if err != nil {
+		field := "exclude"
+		if _, err := device.ParseSelection(scope.include, nil); err != nil {
+			field = "select"
+		}
+		return scope, ncli.WithIssue(fmt.Errorf("%w: --%s 设备选择条件无效", ncli.ErrUsage, field), field, "invalid_value")
+	}
+	return scope, nil
+}
+
 func conditions(value any) ([]string, error) {
 	switch list := value.(type) {
 	case []string:
@@ -149,7 +169,7 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
      AND julianday(coalesce(nullif(c.finished_at,''),c.started_at))>=julianday(coalesce(nullif(r.finished_at,''),r.started_at))
  ) ELSE 0 END,
  f.rule,f.status,f.severity,f.observation_id FROM ranked r JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) LEFT JOIN v1_findings f USING(collection_id,device_key)
- WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection, !sel.Empty())
+ WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection, !sel.Empty() || operator.DeviceAuthorization(ctx) != nil)
 	if err != nil {
 		return err
 	}
@@ -164,28 +184,23 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 			return err
 		}
 		if scopeUnknown {
-			doc.gap("assessment_scope_unverified")
+			if operator.DeviceAuthorization(ctx) == nil {
+				doc.gap("assessment_scope_unverified")
+			}
 			continue
 		}
-		d.Mgmt, err = netip.ParseAddr(mgmt)
+		d, err = assessmentDevice(d, mgmt, labels, original)
 		if err != nil {
 			return err
 		}
-		if err = json.Unmarshal([]byte(labels), &d.Labels); err != nil {
-			return err
-		}
-		if original != nil {
-			var pinned device.Device
-			if err := json.Unmarshal(original, &pinned); err != nil {
-				return fmt.Errorf("check: decode collected device: %w", err)
-			}
-			d = pinned
+		if !authorizedObservation(ctx, module, original) {
+			continue
 		}
 		if !sel.Match(d) {
 			continue
 		}
 		if !rule.Valid || failure != "" || slices.Contains([]string{"unassessed", "incomplete", "error", "partial", "unsupported", "failed", "not_requested", "skipped", "unknown", "unverified"}, status.String) {
-			missing[module] = append(missing[module], mgmt)
+			missing[module] = append(missing[module], d.Mgmt.String())
 		}
 		if status.String == "fail" || status.String == "findings" {
 			doc.status = "findings"
@@ -197,4 +212,21 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 		doc.addRow(input{"collection_id": collection, "module": module, "device_id": d.ID, "status": state, "rule": rule.String, "severity": severity.String, "observation_id": obs.String, "failure": failure}, collection, obs.String)
 	}
 	return errors.Join(rows.Err())
+}
+
+func assessmentDevice(d device.Device, mgmt, labels string, original []byte) (device.Device, error) {
+	if len(original) > 0 {
+		var pinned device.Device
+		if err := json.Unmarshal(original, &pinned); err != nil {
+			return pinned, fmt.Errorf("check: decode collected device: %w", err)
+		}
+		return pinned, nil
+	}
+	addr, err := netip.ParseAddr(mgmt)
+	if err != nil {
+		return d, err
+	}
+	d.Mgmt = addr
+	err = json.Unmarshal([]byte(labels), &d.Labels)
+	return d, err
 }

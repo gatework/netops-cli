@@ -1,0 +1,21 @@
+package suite
+
+import native "github.com/gatework/netops/operator"
+
+// managedAccess records the reviewed side effects and supported resource bounds.
+func managedAccess(ops []native.Operation) []native.Operation {
+	return native.DeclareAccess(ops, []native.AccessGroup{
+		{Effect: "collect", Permission: "collect", Scope: "environment", Names: "collect topology.discover.collect topology.discover.live"},
+		{Effect: "collect", Permission: "online_read", Scope: "device_filter", Names: "inventory.list.live"},
+		{Effect: "collect+plan", Permission: "collect+plan", Scope: "environment", Names: "change.plan.collect change.plan.live"},
+		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "backup.diff backup.export backup.remote backup.save backup.tftp cache.import change.apply change.plan.deploy collect.commands exec.plan export migrate settings.import settings.init settings.validate.file"},
+		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "backup.plan change.plan"},
+		{Effect: "read", Permission: "read", Scope: "device_filter", Names: "check locate inventory.list"},
+		{Effect: "read", Permission: "read", Scope: "catalog", Names: "describe"},
+		{Effect: "read", Permission: "read", Scope: "path_sources", Names: "path"},
+		{Effect: "read", Permission: "read", Scope: "environment", Names: "cache.status snapshot.list topology.discover"},
+		{Effect: "read", Permission: "sensitive_read", Scope: "cross_module", Names: "change.show"},
+		{Effect: "read", Permission: "sensitive_read", Scope: "environment", Names: "settings.defaults settings.show settings.validate snapshot.show"},
+		{Effect: "verify", Permission: "verify", Scope: "receipt", Names: "change.verify"},
+	})
+}

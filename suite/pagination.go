@@ -42,7 +42,7 @@ func pageNumber(in input, field string, fallback, first, last int) (int, error) 
 			return int(v), nil
 		}
 	}
-	return 0, fmt.Errorf("%w: %s 须为 %d 至 %d 的整数", ncli.ErrUsage, field, first, last)
+	return 0, ncli.WithIssue(fmt.Errorf("%w: %s 须为 %d 至 %d 的整数", ncli.ErrUsage, field, first, last), field, "invalid_value")
 }
 
 func (d *taskResult) addRow(row input, refs ...string) {

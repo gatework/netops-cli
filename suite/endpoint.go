@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -25,7 +26,9 @@ func ForEnvironment(environment, _ string) []operator.Operation {
 		}
 		ops = append(ops, boundOperation(op, environment))
 	}
-	return ops
+	return operator.BindManagedChange(managedAccess(ops), "netops", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
+		return netops.RunOperation(netops.WithOperatorEnvironment(ctx, environment), argv, out, diagnostics)
+	})
 }
 
 func boundOperation(op operator.Operation, environment string) operator.Operation {

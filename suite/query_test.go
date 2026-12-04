@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/netops-cli/suite"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/operator"
 	store "github.com/gatework/netops/store/environment"
 )
 
@@ -30,11 +31,12 @@ func TestPinnedCollectionAndIPAM(t *testing.T) {
 	if _, err := registration.Save(t.Context(), path, "lab", registration.Lookup{Subject: ip, Server: "bam", ConfigurationID: 7, ObservedAt: now, Addresses: []registration.Address{{Address: ip, MAC: "00:11:22:33:44:55"}}}); err != nil {
 		t.Fatal(err)
 	}
+	ctx := t.Context()
 	invoke := func(id string, params map[string]any) map[string]any {
 		t.Helper()
 		for _, op := range suite.Operations() {
 			if op.ID == id {
-				result, err := op.Invoke(t.Context(), params)
+				result, err := op.Invoke(ctx, params)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -64,6 +66,14 @@ func TestPinnedCollectionAndIPAM(t *testing.T) {
 	count(invoke("netops.locate", map[string]any{"target": ip}), 2, "ok")
 	count(invoke("netops.locate", map[string]any{"target": ip, "collection": "first"}), 0, "partial")
 	count(invoke("netops.check", map[string]any{"select": []string{"site=hq"}}), 1, "findings")
+	ctx = (operator.Operation{}).WithDeviceAuthorization(t.Context(), func(m string, d device.Device) bool { return m == "wireless" && d.Site == "hq" })
+	count(invoke("netops.locate", map[string]any{"target": ip}), 0, "partial")
+	count(invoke("netops.locate", map[string]any{"target": "00:11:22:33:44:55", "collection": "first"}), 1, "ok")
+	count(invoke("netops.check", nil), 1, "findings")
+	ctx = (operator.Operation{}).WithDeviceAuthorization(t.Context(), func(_ string, d device.Device) bool { return d.Site == "branch" })
+	count(invoke("netops.check", nil), 0, "partial")
+	count(invoke("netops.locate", map[string]any{"target": "00:11:22:33:44:55", "collection": "first"}), 0, "partial")
+	ctx = t.Context()
 	obs.ID = "second"
 	obs.Finished = now.Add(time.Second)
 	obs.Locations = nil
@@ -74,4 +84,20 @@ func TestPinnedCollectionAndIPAM(t *testing.T) {
 	count(invoke("netops.locate", map[string]any{"target": "00:11:22:33:44:55"}), 0, "partial")
 	count(invoke("netops.locate", map[string]any{"target": "00:11:22:33:44:55", "collection": "first"}), 1, "ok")
 	count(invoke("netops.check", map[string]any{"exclude": []string{"site=hq"}}), 0, "partial")
+	obs.ID = "stale"
+	obs.Finished = now.Add(2 * time.Second)
+	obs.Locations = []store.Location{{DeviceKey: key, Subject: "192.0.2.25", Location: "ap1", Kind: "wireless_client", ObservedAt: now.Add(-48 * time.Hour)}}
+	if err := store.Publish(t.Context(), root, "lab", obs); err != nil {
+		t.Fatal(err)
+	}
+	doc := invoke("netops.locate", map[string]any{"target": "192.0.2.25"})
+	actions := doc["next_actions"].([]map[string]any)
+	if len(actions) != 1 || actions[0]["operation"] != "wireless.collect" {
+		t.Fatalf("missing scoped refresh: %+v", actions)
+	}
+	scope := actions[0]["arguments"].(map[string]any)
+	if ips, ok := scope["select"].([]string); !ok || len(ips) != 1 || ips[0] != dev.Mgmt.String() {
+		t.Fatalf("refresh scope: %+v", scope)
+	}
+
 }

@@ -97,7 +97,12 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 	root.SetIn(r.In)
 	root.SetOut(r.Out)
 	root.SetErr(r.Err)
-	_, err := ncli.Execute(ctx, root)
+	cmd, err := ncli.Execute(ctx, root)
+	classified := err
+	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
+		classified = errors.Join(ncli.ErrUsage, err)
+	}
+	ncli.ConfigureFailure(output, cmd, args, classified)
 	if ctx.Err() != nil {
 		return ncli.ExitCode(ctx.Err())
 	}
@@ -108,12 +113,10 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 		return exit.ExitStatus()
 	}
 	if err != nil {
-		_ = term.Printf(r.Err, "netops：%s\n", safeError(err))
+		message := output.Diagnostic(ncli.ExitCode(classified), safeError(err))
+		_ = term.Printf(r.Err, "netops：%s\n", message)
 	}
-	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
-		err = errors.Join(ncli.ErrUsage, err)
-	}
-	return ncli.ExitCode(err)
+	return ncli.ExitCode(classified)
 }
 
 var errUsage = errors.New("参数无效，请查看 --help")

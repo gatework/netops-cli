@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -68,28 +70,79 @@ func registerQueries(root *cobra.Command) {
 }
 
 func describeCommand() *cobra.Command {
-	return &cobra.Command{Use: "describe [操作ID]", Short: "查看本版本链接的操作、输入、结果与权限", Args: cobra.MaximumNArgs(1), GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
-		ops := Operations()
+	var module, task string
+	var limit, offset int
+	var full bool
+	cmd := &cobra.Command{Use: "describe [操作ID]", Short: "按模块和业务任务查看操作，指定 ID 显示完整契约", Args: cobra.MaximumNArgs(1), GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
+		fields := input{}
 		if len(args) > 0 {
-			op, err := lookup(ops, args[0])
-			if err != nil {
-				return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
-			}
-			if machine(c) {
-				return ncli.WriteResult(c.OutOrStdout(), "netops.describe.v1", op, nil)
-			}
-			return term.Printf(c.OutOrStdout(), "%s\n%s\n命令  %s\n操作权限  %s\n", op.ID, op.Description, strings.Join(op.Route, " "), op.Effect)
+			fields["operation"] = args[0]
 		}
-		if machine(c) {
-			return ncli.WriteResult(c.OutOrStdout(), "netops.describe.v1", ops, nil)
+		if module != "" {
+			fields["module"] = module
 		}
-		for _, op := range ops {
-			if _, err := fmt.Fprintf(c.OutOrStdout(), "%-36s %-14s %s\n", op.ID, op.Effect, op.Description); err != nil {
+		if task != "" {
+			fields["task"] = task
+		}
+		if c.Flags().Changed("limit") {
+			fields["limit"] = limit
+		}
+		if c.Flags().Changed("offset") {
+			fields["offset"] = offset
+		}
+		if full {
+			fields["full"] = true
+		}
+		doc, err := describe(Operations(), fields)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
+		}
+		return renderCatalog(c, doc)
+	}}
+	cmd.Flags().StringVar(&module, "module", "", "按模块筛选，如 fabric")
+	cmd.Flags().StringVar(&task, "task", "", "按业务任务筛选，如 change")
+	cmd.Flags().IntVar(&limit, "limit", catalogPageSize, "每页操作数（最多 100）")
+	cmd.Flags().IntVar(&offset, "offset", 0, "从第几项开始（自零计）")
+	cmd.Flags().BoolVar(&full, "full", false, "兼容旧版，列出所有操作的完整契约")
+	ncli.SetResultSchema(cmd, "netops.describe.v2")
+	return cmd
+}
+
+func renderCatalog(c *cobra.Command, doc input) error {
+	w := c.OutOrStdout()
+	if machine(c) {
+		return json.NewEncoder(w).Encode(doc)
+	}
+	switch data := doc["result"].(type) {
+	case operator.Operation:
+		if err := term.Printf(w, "%s  %s\n命令  %s\n效果  %s\n", data.ID, data.Description, strings.Join(data.Route, " "), data.Effect); err != nil {
+			return err
+		}
+		props, _ := data.InputSchema["properties"].(input)
+		for _, name := range slices.Sorted(maps.Keys(props)) {
+			rule, _ := json.Marshal(props[name])
+			if err := term.Printf(w, "  %s  %s\n", name, rule); err != nil {
 				return err
 			}
 		}
-		return nil
-	}}
+	case []catalogRow:
+		for _, row := range data {
+			if err := term.Printf(w, "%-36s %-14s %s\n", row.ID, row.Effect, row.Description); err != nil {
+				return err
+			}
+		}
+		p, _ := doc["pagination"].(input)
+		if next, ok := p["next_offset"]; ok {
+			return term.Printf(w, "共 %v 项，下一页使用 --offset %v。\n", p["total"], next)
+		}
+	case []operator.Operation:
+		for _, op := range data {
+			if err := term.Printf(w, "%-36s %-14s %s\n", op.ID, op.Effect, op.Description); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func exportCommand() *cobra.Command {
@@ -97,29 +150,26 @@ func exportCommand() *cobra.Command {
 	var full bool
 	exp := &cobra.Command{Use: "export", Short: "导出结构化 SQLite、私有备份或指定证据的 .txt 原文", Args: cobra.NoArgs, GroupID: "evidence", RunE: func(c *cobra.Command, _ []string) error {
 		if dest == "" {
-			return fmt.Errorf("%w: 缺少 -o 目标文件", ncli.ErrUsage)
+			return ncli.WithIssue(fmt.Errorf("%w: 缺少 --output 目标文件", ncli.ErrUsage), "output", "required")
+		}
+		if id != "" && !strings.HasSuffix(strings.ToLower(dest), ".txt") {
+			return ncli.WithIssue(fmt.Errorf("%w: 观测原文的目标文件须以 .txt 结尾", ncli.ErrUsage), "output", "invalid_value")
 		}
 		name, _ := c.Flags().GetString("environment")
 		_, _, path, err := database(c.Context(), name)
 		if err != nil {
 			return err
 		}
-		if id != "" {
-			if !strings.HasSuffix(dest, ".txt") {
-				return fmt.Errorf("%w: 设备回显使用 .txt", ncli.ErrUsage)
-			}
-			err = store.ExportText(c.Context(), path, id, dest)
-		} else {
-			err = store.Export(c.Context(), path, dest, full)
-		}
+		receipt, err := store.WriteExport(c.Context(), path, dest, id, full)
 		if err != nil {
 			return fmt.Errorf("导出失败: %w", err)
 		}
 		if machine(c) {
-			return ncli.WriteResult(c.OutOrStdout(), "netops.export.v1", input{"file": dest}, nil)
+			return ncli.WriteCommandResult(c, receipt, nil)
 		}
 		return term.Printf(c.OutOrStdout(), "已导出到 %s\n", term.SingleLine(dest))
 	}}
+	ncli.SetResultSchema(exp, "netops.export.v2")
 	exp.Flags().StringVarP(&dest, "output", "o", "", "新文件路径")
 	exp.Flags().StringVar(&id, "evidence", "", "要导出的观测 ID")
 	exp.Flags().BoolVar(&full, "private", false, "包括原始资料的私有完整备份")
@@ -197,7 +247,8 @@ func render(c *cobra.Command, doc input) error {
 	}
 	actions, _ := doc["next_actions"].([]input)
 	for _, next := range actions {
-		if _, err := fmt.Fprintln(w, "可用操作", term.SingleLine(safeField(next["operation"]))); err != nil {
+		argv, _ := next["cli"].([]string)
+		if _, err := fmt.Fprintln(w, "可用命令", term.ShellCommand(argv)); err != nil {
 			return err
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/backup"
@@ -103,12 +104,23 @@ func (r Runtime) deploy(ctx context.Context, p reviewedPlan, d ops.Dialer, j *jo
 }
 
 func (r Runtime) deployDevice(ctx context.Context, dev device.Device, p reviewedPlan, d ops.Dialer, j *journal.Attempt, locks *lease.Manager, st *store.Store, v *scriptResult) (err error) {
-	set, err := locks.Acquire(ctx, []string{lease.Key(dev)}, lease.Holder{Tool: "netops", Purpose: j.ID}, p.Timeout+apply.DefaultPersistTimeout)
+	set, err := locks.Acquire(ctx, []string{lease.Key(dev)}, lease.Holder{Tool: "netops", Actor: operator.ManagedActor(ctx), Purpose: j.ID}, p.Timeout+apply.DefaultPersistTimeout)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, locks.Release(ctx, set)) }()
 	op, closeErr := d.Open(ctx, dev, func(ctx context.Context, s ops.Session) error {
+		if expected, ok := p.Baselines[dev.ID]; ok {
+			body, err := scriptConfig(ctx, s)
+			if err != nil {
+				return err
+			}
+			if expected != evidence.DigestString(body) {
+				return errors.New("netops: device configuration differs from reviewed baseline")
+			}
+		} else if operator.ManagedActor(ctx) != "" {
+			return errors.New("netops: missing managed configuration baseline")
+		}
 		return v.send(ctx, s, p, st, r)
 	})
 	return errors.Join(op, closeErr)

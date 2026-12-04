@@ -16,7 +16,7 @@ netops change --show "$PLAN" --environment lab
 netops change --verify "$ATTEMPT" --environment lab
 ```
 
-`netops describe --json` 列出已链接模块的操作 ID、CLI 路由、输入和输出 schema，以及操作会产生的效果。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
+`netops describe --json` 默认返回 25 项操作摘要。可用 `--module wireless` 或 `--task change` 缩小范围，再用 `--offset`、`--limit` 翻页。用 `netops describe netops.path --json` 读取一个操作的完整输入、输出和权限声明。分页和筛选返回 `netops.describe.v2`。具名详情及 `--full` 返回原有的完整 `netops.describe.v1`，供依赖旧结构的脚本使用。单项详情、完整目录、分页筛选分别调用。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
 
 ### 固定证据查询网络路径
 
@@ -54,6 +54,10 @@ netops export --environment default -o observations.sqlite
 netops export --environment default --evidence "$OBSERVATION" -o observation.txt
 netops export --environment default --private -o private-backup.sqlite
 ```
+
+加 `--json` 可读取 `netops.export.v2` 回执。原有 `result.file` 仍指向导出文件。`kind` 区分 `public_sqlite`、`private_backup` 和 `observation_text`。`environment` 来自数据库，`source` 是数据库环境名或原始观测 ID。`bytes` 和 `sha256` 可用于逐字节核对交付文件。
+
+`netops.path.v2` 的 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
 
 迁移在数据根目录下建立临时库，核对 SQLite 完整性、外键和源文件后发布。历史 `.output` 与同名 `.txt` 内容不同时会报告冲突。迁移中断后再次运行原命令以继续。`netops migrate --restore-names` 可核对并还原迁移登记的旧文件名，已发布的数据库仍可查询。重复迁移会发现源文件变动并报告具体文件。
 

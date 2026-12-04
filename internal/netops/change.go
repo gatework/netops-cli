@@ -18,8 +18,10 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
 )
 
@@ -32,19 +34,20 @@ type reviewedPlan struct {
 }
 
 type planScope struct {
-	Kind        string                `json:"kind"`
-	Environment string                `json:"environment"`
-	Inventory   string                `json:"inventory,omitempty"`
-	SSH         sshSettings           `json:"ssh"`
-	Targets     []target              `json:"targets"`
-	Topology    []topologyObservation `json:"topology,omitempty"`
-	Snapshot    string                `json:"snapshot,omitempty"`
-	Parallel    int                   `json:"parallel"`
-	Timeout     time.Duration         `json:"timeout"`
-	StopAfter   int                   `json:"stop_after_failures"`
-	Policy      string                `json:"success_policy"`
-	Save        bool                  `json:"save"`
-	Backup      bool                  `json:"backup"`
+	Kind        string                     `json:"kind"`
+	Environment string                     `json:"environment"`
+	Inventory   string                     `json:"inventory,omitempty"`
+	SSH         sshSettings                `json:"ssh"`
+	Targets     []target                   `json:"targets"`
+	Topology    []topologyObservation      `json:"topology,omitempty"`
+	Snapshot    string                     `json:"snapshot,omitempty"`
+	Baselines   map[string]evidence.Digest `json:"configuration_baselines,omitempty"`
+	Parallel    int                        `json:"parallel"`
+	Timeout     time.Duration              `json:"timeout"`
+	StopAfter   int                        `json:"stop_after_failures"`
+	Policy      string                     `json:"success_policy"`
+	Save        bool                       `json:"save"`
+	Backup      bool                       `json:"backup"`
 }
 
 type scriptReview struct {
@@ -131,6 +134,9 @@ func (r Runtime) showChange(c *cobra.Command, o options, ref string) error {
 		if err != nil {
 			return err
 		}
+		if operator.ReviewingChange(c.Context()) {
+			return p.managedReview(c.Context(), s.Environment, ref)
+		}
 		return printReview(c, "show", p.review(evidence.Digest(ref)))
 	}
 	j, a, err := readAttempt(c.Context(), root, ref)
@@ -168,6 +174,12 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	p := reviewedPlan{Schema: 1, planScope: planScope{Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH, Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy, Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot}}
 	if kind == "deploy" {
 		p.Scripts = scripts
+		if p.Snapshot != "" {
+			p.Baselines, err = configurationBaselines(ctx, s, p)
+			if err != nil {
+				return err
+			}
+		}
 	} else {
 		env, err := o.prepareAccess(kind, "plan", ds, s, credentials)
 		if err != nil {
@@ -363,4 +375,61 @@ func printAttempt(c *cobra.Command, action string, a attemptSummary) error {
 		}
 	}
 	return nil
+}
+
+// configurationBaselines freezes the imported configuration hash for each device
+// about to receive a script. Snapshot contents and member identity are verified.
+func configurationBaselines(ctx context.Context, s settings, p reviewedPlan) (map[string]evidence.Digest, error) {
+	if s.profile == nil {
+		return nil, errors.New("netops: configuration snapshot requires a named environment")
+	}
+	set, err := snapshot.OpenSet(ctx, s.profile.CacheDir, p.Snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if set.Manifest.Environment != s.Environment || set.Manifest.Kind != "configuration" {
+		return nil, errors.New("netops: expected a configuration snapshot in the selected environment")
+	}
+	baselines := make(map[string]evidence.Digest)
+	for _, dev := range p.devices() {
+		_, m, err := set.ReadConfig(ctx, dev.Mgmt)
+		if err != nil {
+			return nil, err
+		}
+		if !matchesDevice(m.Device, dev) || !m.Digest.Valid() {
+			return nil, errors.New("netops: configuration snapshot target mismatch")
+		}
+		baselines[dev.ID] = m.Digest
+	}
+	return baselines, nil
+}
+
+func (p reviewedPlan) managedReview(ctx context.Context, environment, ref string) error {
+	if p.Environment != environment {
+		return errors.New("netops: managed plan environment mismatch")
+	}
+	if p.Kind == "deploy" {
+		for _, dev := range p.devices() {
+			if !p.Baselines[dev.ID].Valid() {
+				return errors.New("netops: managed script requires a reviewed configuration snapshot for every target")
+			}
+		}
+	}
+	p.Targets = p.participants()
+	ds := make([]device.Device, 0, len(p.Targets))
+	for _, row := range p.Targets {
+		ds = append(ds, row.Device)
+	}
+	return operator.ReviewChange(ctx, ref, ds, "deploy", p)
+}
+
+// participants excludes the inventory rows reported solely to explain a selection.
+func (p reviewedPlan) participants() []target {
+	var rows []target
+	for _, row := range p.Targets {
+		if row.Status != "filtered" && row.Status != "sample_limit" {
+			rows = append(rows, row)
+		}
+	}
+	return rows
 }

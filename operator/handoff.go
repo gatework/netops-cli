@@ -75,6 +75,7 @@ func handoffContract(op operator.Operation, properties fields, required []string
 	op.InputSchema = fields{"type": "object", "properties": properties, "additionalProperties": false}
 	switch op.ID {
 	case "netops.change.plan.deploy":
+		properties["snapshot"] = fields{"type": "string", "pattern": "^[a-f0-9]{64}$", "x-gatework-cli-flag": "snapshot", "description": "托管下发的配置基线快照"}
 		op.InputSchema["anyOf"] = []any{fields{"required": []string{"script"}}, fields{"required": []string{"script-for"}}}
 	case "netops.export":
 		op.InputSchema["not"] = fields{"required": []string{"private", "evidence"}}
