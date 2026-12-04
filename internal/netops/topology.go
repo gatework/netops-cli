@@ -19,6 +19,7 @@ import (
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/rollout"
 	"github.com/gatework/netops/store/journal"
@@ -209,7 +210,7 @@ func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan
 		Strategy: rollout.Strategy{WaveSize: p.Parallel},
 		Events:   batchEvents[ops.Outcome](r),
 		Save:     p.Save,
-		Leases:   locks, Holder: lease.Holder{Tool: "netops", Purpose: j.ID},
+		Leases:   locks, Holder: lease.Holder{Tool: "netops", Actor: operator.ManagedActor(ctx), Purpose: j.ID},
 	})
 	settleTopology(result, deployed)
 	return e

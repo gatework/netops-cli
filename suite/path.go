@@ -17,6 +17,7 @@ import (
 	fabric "github.com/gatework/fabric/operator"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/operator"
 	store "github.com/gatework/netops/store/environment"
 	switchdata "github.com/gatework/swtele"
@@ -94,6 +95,7 @@ func pathCommand() *cobra.Command {
 		}
 		return reportedStatus(doc)
 	}}
+	ncli.SetResultSchema(cmd, "netops.path.v2")
 	cmd.Flags().StringVar(&srcVRF, "src-vrf", "", "源路由实例")
 	cmd.Flags().StringVar(&dstVRF, "dst-vrf", "", "目的路由实例")
 	cmd.Flags().StringArrayVar(&include, "select", nil, "纳入设备，可重复")
@@ -102,40 +104,33 @@ func pathCommand() *cobra.Command {
 	return cmd
 }
 
-func endpointAddress(value string) (string, error) {
+func endpointAddress(field, value string) (string, error) {
 	if ip, err := netip.ParseAddr(value); err == nil && ip.Zone() == "" {
 		return ip.Unmap().String(), nil
 	}
 	if mac, err := switchdata.ParseMAC(value); err == nil && !mac.IsZero() {
 		return mac.String(), nil
 	}
-	return "", fmt.Errorf("%w: 端点须为 IPv4、IPv6 或 MAC 地址", ncli.ErrUsage)
+	return "", ncli.WithIssue(fmt.Errorf("%w: 端点须为 IPv4、IPv6 或 MAC 地址", ncli.ErrUsage), field, "invalid_value")
 }
 
 func parsePath(in input) (pathRequest, error) {
 	var q pathRequest
 	var err error
-	q.Source, err = endpointAddress(property(in, "source"))
+	q.Source, err = endpointAddress("source", property(in, "source"))
 	if err != nil {
 		return q, err
 	}
-	q.Destination, err = endpointAddress(property(in, "destination"))
+	q.Destination, err = endpointAddress("destination", property(in, "destination"))
 	if err != nil {
 		return q, err
 	}
 	q.SourceVRF, q.DestinationVRF = property(in, "src-vrf"), property(in, "dst-vrf")
-	inc, err := conditions(in["select"])
+	scope, err := parseDeviceScope(in)
 	if err != nil {
 		return q, err
 	}
-	exc, err := conditions(in["exclude"])
-	if err != nil {
-		return q, err
-	}
-	q.Selector, err = device.ParseSelection(inc, exc)
-	if err != nil {
-		return q, fmt.Errorf("%w: %w", ncli.ErrUsage, err)
-	}
+	q.Selector = scope.selector
 	pins, err := conditions(in["collection"])
 	if err != nil {
 		return q, err
@@ -144,7 +139,7 @@ func parsePath(in input) (pathRequest, error) {
 	for _, pin := range pins {
 		mod, id, ok := strings.Cut(pin, "=")
 		if !ok || id == "" || strings.ContainsAny(id, "= \t\r\n") || q.Pins[mod] != "" || !slices.Contains([]string{"wireless", "swtele", "fabric"}, mod) {
-			return q, fmt.Errorf("%w: collection 形如 模块=采集ID，每个模块只指定一次", ncli.ErrUsage)
+			return q, ncli.WithIssue(fmt.Errorf("%w: collection 形如 模块=采集ID，每个模块只指定一次", ncli.ErrUsage), "collection", "invalid_value")
 		}
 		q.Pins[mod] = id
 	}
@@ -239,6 +234,7 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	}
 	r := pathReport{Environment: name, Source: q.Source, Destination: q.Destination, Collections: []pathCollection{}, Junctions: []pathJunction{}}
 	doc := newOutcome("path")
+	doc.schema = "netops.path.v2"
 	refs, err := selectPathCollections(ctx, path, q)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -260,8 +256,7 @@ func networkPath(ctx context.Context, in input) (input, error) {
 		ref, ok := refs[module]
 		if !ok {
 			if id := q.Pins[module]; id != "" {
-				doc.gap(module + ".collection_unavailable")
-				doc.issues[len(doc.issues)-1]["collection_id"] = id
+				doc.gapAt(module+".collection_unavailable", id, "")
 			} else if len(refs) == 0 {
 				doc.gap(module + ".collection_unavailable")
 				doc.suggest(module+".collect", name, in)
@@ -291,7 +286,8 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 	r.Collections = append(r.Collections, ref)
 	doc.addEvidence(ref.ID)
 	var status string
-	var issues, evidence []string
+	var gaps []evidence.CollectionGap
+	var observations []string
 	switch ref.Module {
 	case "fabric":
 		t, err := fabric.TraceCollection(ctx, path, ref.ID, q.Source, q.Destination, q.SourceVRF, q.DestinationVRF, q.Selector)
@@ -299,27 +295,27 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 			return err
 		}
 		r.Fabric = &t
-		status, issues, evidence = t.Status, t.Issues, t.Evidence
+		status, gaps, observations = t.Status, t.Issues, t.Evidence
 	case "swtele":
 		t, err := swtele.TraceCollection(ctx, path, ref.ID, q.Source, q.Destination, q.SourceVRF, q.DestinationVRF, q.Selector)
 		if err != nil {
 			return err
 		}
 		r.SWTele = &t
-		status, issues, evidence = t.Status, t.Issues, t.Evidence
+		status, gaps, observations = t.Status, t.Issues, t.Evidence
 	case "wireless":
 		return r.associations(ctx, path, q, ref, doc, in)
 	}
 	if status == "findings" {
 		doc.status = status
 	}
-	if status != "ok" && status != "findings" && len(issues) == 0 {
-		issues = []string{"path_unverified"}
+	if status != "ok" && status != "findings" && len(gaps) == 0 {
+		gaps = []evidence.CollectionGap{{Code: "path_unverified"}}
 	}
-	for _, issue := range issues {
-		doc.gap(ref.Module + "." + issue)
+	for _, gap := range gaps {
+		doc.gapAt(ref.Module+"."+gap.Code, ref.ID, gap.DeviceKey)
 		doc.suggest(ref.Module+".collect", r.Environment, in)
 	}
-	doc.evidence = append(doc.evidence, evidence...)
+	doc.evidence = append(doc.evidence, observations...)
 	return nil
 }

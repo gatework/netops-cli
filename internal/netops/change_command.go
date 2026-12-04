@@ -87,9 +87,9 @@ func (a *changeAction) validate(c *cobra.Command, args []string) error {
 		allowed bool
 		flags   string
 	}{
-		{a.plan, "kind all parallel sample inventory hosts exclude-hosts name exclude-name name-match model exclude-model model-match vendor exclude-vendor platform select exclude save"},
+		{a.plan, "kind snapshot all parallel sample inventory hosts exclude-hosts name exclude-name name-match model exclude-model model-match vendor exclude-vendor platform select exclude save"},
 		{a.kind == "deploy", "script script-for backup stop-after-failures success-policy"},
-		{a.kind == "topology", "description-format full-port-names lowercase-ports snapshot offline live collect max-age"},
+		{a.kind == "topology", "description-format full-port-names lowercase-ports offline live collect max-age"},
 		{a.apply != "", "confirm"},
 	}
 	for _, g := range groups {

@@ -34,7 +34,7 @@ func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
 		{[]string{"topology", "discover", "--live", "--max-age", "10m"}, "max-age"},
 		{[]string{"topology", "discover", "--max-age", "10m"}, "max-age"},
 		{[]string{"topology", "discover", "--live", "--snapshot", "existing"}, "snapshot"},
-		{[]string{"backup", "run", "--json"}, "run"},
+		{[]string{"backup", "run", "--json"}, "invalid_arguments"},
 		{[]string{"exec", "run"}, "run"},
 		{[]string{"deploy", "apply"}, "deploy"},
 		{[]string{"topology", "apply"}, "apply"},

@@ -66,6 +66,15 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	if scope["environment"] != "lab" || scope["select"].([]string)[0] != "site=hq" || scope["exclude"].([]string)[0] != "role=lab" {
 		t.Fatalf("scope changed: %v", scope)
 	}
+	argv, ok := next[0]["cli"].([]string)
+	if !ok || len(argv) < 2 || argv[0] != "baseline" || !slices.Contains(argv, "--collect") {
+		t.Fatalf("follow-up has no native collection command: %v", argv)
+	}
+	for _, value := range []string{"lab", "site=hq", "role=lab"} {
+		if !slices.ContainsFunc(argv, func(arg string) bool { return arg == value || strings.HasSuffix(arg, "="+value) }) {
+			t.Fatalf("native follow-up dropped %s: %v", value, argv)
+		}
+	}
 	if _, err := reg.Call(t.Context(), "netops.check", map[string]any{"environment": "wrong"}, read); !errors.Is(err, operator.ErrArguments) {
 		t.Fatalf("endpoint override: %v", err)
 	}
@@ -79,7 +88,7 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	if err != nil || item["result"].(operator.Operation).ID != "netops.watch.status" {
 		t.Fatalf("describe session helper: %v", err)
 	}
-	catalog, err := reg.Call(t.Context(), "netops.describe", nil, read)
+	catalog, err := reg.Call(t.Context(), "netops.describe", map[string]any{"full": true}, read)
 	if err != nil {
 		t.Fatal(err)
 	}

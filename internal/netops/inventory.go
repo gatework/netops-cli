@@ -17,6 +17,7 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/secret"
 	"github.com/gatework/netops/store/disk"
 )
@@ -68,7 +69,11 @@ func (r Runtime) devices(ctx context.Context, s settings, credentials credential
 	selected := []device.Device{}
 	counts := map[string]int{}
 	limit := sampleLimit(o)
+	allow := operator.DeviceAuthorization(ctx)
 	for _, d := range inv.All() {
+		if allow != nil && !allow("netops", d) {
+			continue
+		}
 		d, matched, err := selectedDevice(ctx, o.selection, d, o.selectionSnapshot, o.fixed)
 		if err != nil {
 			return nil, nil, err
