@@ -78,10 +78,10 @@ github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBA
 github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
 github.com/envoyproxy/go-control-plane v0.9.4/go.mod h1:6rpuAdCZL397s3pYoYcLgu1mIlRU8Am5FuJP05cCM98=
 github.com/envoyproxy/protoc-gen-validate v0.1.0/go.mod h1:iSmxcyjqTsJpI2R4NaDN7+kN2VEUnK/pcBlmesArF7c=
-github.com/gatework/bam v0.4.2 h1:Y07oTA8q+RYcJcrT7awXZNtLU5dipUEFHpCIPyeTC0A=
-github.com/gatework/bam v0.4.2/go.mod h1:cQi7D7KHVSp355nGMboutpfiIfJfUL0bdXMyJUYilgg=
-github.com/gatework/bam-cli v0.3.1 h1:w2uaRuKKnVrSmaZXRksNzPgPoypTvGjftI/Vsv03Y38=
-github.com/gatework/bam-cli v0.3.1/go.mod h1:8MQ/sk5TUzfAMytEqusC7yt10UFf55zRGhOHMLYZBUI=
+github.com/gatework/bam v0.5.0 h1:awKQu7oQi/PpY8XQaYF/sS3VkdmtH7aO1rHnz3tc7WM=
+github.com/gatework/bam v0.5.0/go.mod h1:cQi7D7KHVSp355nGMboutpfiIfJfUL0bdXMyJUYilgg=
+github.com/gatework/bam-cli v0.4.0 h1:mQjRlHTrFhqyBEbjrTjvQQjfIhwkU7jpckKP+rlzvzM=
+github.com/gatework/bam-cli v0.4.0/go.mod h1:yvzpgq2mSplvqD0Dp/Ae8MS5l99EBMPQcS8Y4KUxuKk=
 github.com/gatework/baseline v0.15.0 h1:5P9A4Pi/gK2sgcGSIsBYIlVA9bqo2FhhKEEAOqu+hSs=
 github.com/gatework/baseline v0.15.0/go.mod h1:gIDuJi2RNmhxqM9o4y2OgkX36N6B+26VnUjmcV+Cjqw=
 github.com/gatework/expect v0.7.0 h1:pNjDzmj1Hbg8ktX4orXgwlytLw8i2kDyruFtckVbKvA=
