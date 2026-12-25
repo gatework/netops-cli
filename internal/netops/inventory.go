@@ -11,14 +11,13 @@ import (
 	"slices"
 	"strings"
 
-	"go4.org/netipx"
-
 	"github.com/gatework/net-connector/vendors"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
 	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/set/ipset"
 	"github.com/gatework/netops/store/disk"
 )
 
@@ -96,26 +95,24 @@ func (r Runtime) devices(ctx context.Context, s settings, credentials credential
 	}
 	return selected, rows, nil
 }
-func addressRanges(values []string) ([]netipx.IPRange, error) {
-	var ranges []netipx.IPRange
+
+func addressRanges(values []string) (ipset.Set, error) {
+	// Reject mixed written families before management address unmapping.
 	for _, value := range values {
 		if from, to, ok := strings.Cut(value, "-"); ok && strings.Contains(from, ":") != strings.Contains(to, ":") {
-			return nil, errUsage
+			return ipset.Set{}, errUsage
 		}
-		span, err := device.ParseAddressRange(value)
-		if err != nil {
-			return nil, err
-		}
-		ranges = append(ranges, span)
 	}
-	return ranges, nil
+	return device.ParseAddressSet(values)
 }
-func addresses(a netip.Addr, ranges []netipx.IPRange, empty bool) bool {
-	if len(ranges) == 0 {
+
+func addresses(a netip.Addr, hosts ipset.Set, empty bool) bool {
+	if hosts.IsEmpty() {
 		return empty
 	}
-	return slices.ContainsFunc(ranges, func(r netipx.IPRange) bool { return r.Contains(a.Unmap()) })
+	return hosts.Contains(a.Unmap())
 }
+
 func validatePatterns(field, mode string, include, exclude []string) error {
 	switch mode {
 	case "contains", "prefix":

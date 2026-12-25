@@ -74,17 +74,16 @@ require (
 
 require (
 	github.com/gatework/bam-cli v0.4.0
-	github.com/gatework/baseline v0.15.0
+	github.com/gatework/baseline v0.16.0
 	github.com/gatework/expect v0.7.0
-	github.com/gatework/fabric v0.21.0
-	github.com/gatework/firemon v0.22.0
+	github.com/gatework/fabric v0.22.0
+	github.com/gatework/firemon v0.25.0
 	github.com/gatework/net-connector v0.21.0
-	github.com/gatework/netops v0.24.0
-	github.com/gatework/swtele v0.18.0
-	github.com/gatework/wireless v0.16.1
+	github.com/gatework/netops v0.26.0
+	github.com/gatework/swtele v0.19.0
+	github.com/gatework/wireless v0.17.0
 	github.com/spf13/cobra v1.10.2
 	go.yaml.in/yaml/v3 v3.0.6
-	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 )
