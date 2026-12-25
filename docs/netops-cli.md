@@ -4,6 +4,10 @@
 清单、缓存、并发、存储、配置解析、备份与受控变更复用 netops。
 Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
+## BAM 主机变更交接
+
+套件从 `bam-cli/operator` 读取操作声明。使用 `netops describe bam.host.add --json` 和 `netops describe bam.host.resume --json` 可查看参数。两项操作均为人工交接，保留域名、网段、视图、执行 ID 及用户显式传入的选项。套件不会自动申请地址、写 DNS 或部署。运维人员在原环境使用 `bam host` 预览，显式选择 `--apply` 写入并核验回执。部署另需 `--deploy`，可能一并发布其他待部署的 DNS 变更。
+
 ## 定位、巡检与变更审阅
 
 `netops locate` 按 IP 或 MAC 查询同一环境中的设备观测与 BAM 登记。`netops check` 按设备、规则和采集 ID 返回检查结果。两者默认读取本地数据库，缺证据时在 `issues` 说明原因。`--collection` 固定一次采集，适合复核当时的结论。BAM 登记带有独立的查询 ID、服务来源和配置 ID。定位与巡检每页默认返回 100 条，可用 `--limit` 调整到 1 至 1000 条。JSON 的 `pagination.total` 是符合条件的总行数，下一页使用 `pagination.next_offset` 作为 `--offset`。固定采集 ID 可保持翻页时的数据范围一致。
