@@ -26,7 +26,7 @@ jobs:
         os: [ubuntu-latest]
         go: ["1.26.x", "1.27.x"]
         include:
-          - os: macos-15-intel
+          - os: macos-15
             go: "1.27.x"
     runs-on: ${{ matrix.os }}
     steps:
@@ -41,4 +41,6 @@ jobs:
         run: make check
       - name: Run native macOS tests
         if: runner.os == 'macOS'
-        run: make test
+        run: |
+          test "$(go env GOHOSTARCH)" = arm64
+          make test
