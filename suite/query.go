@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	policy "github.com/gatework/baseline/operator"
 	"github.com/gatework/netops/bootstrap"
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
@@ -35,7 +36,7 @@ func database(ctx context.Context, explicit string) (bootstrap.Env, string, stri
 
 const currentMembers = `WITH ranked AS (
  SELECT m.*, c.module,c.started_at,c.finished_at,row_number() over (
-  PARTITION BY c.module,m.device_key ORDER BY julianday(c.finished_at) DESC,c.finished_at DESC,c.collection_id DESC
+  PARTITION BY c.module,m.device_key ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,c.collection_id DESC
  ) AS rank FROM v1_members m JOIN v1_collections c USING(collection_id)
  WHERE (?1='' OR c.collection_id=?1)
 ) `
@@ -54,6 +55,7 @@ func check(ctx context.Context, in input) (input, error) {
 		return nil, err
 	}
 	missing := map[string][]string{}
+	ctx = store.WithPrivateEnvironment(ctx, env)
 	err = store.Read(ctx, path, func(db *sql.DB) error {
 		return readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
 	})
@@ -166,7 +168,7 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
  CASE WHEN ?2 AND p.device_json IS NULL THEN EXISTS (
    SELECT 1 FROM v1_members later JOIN v1_collections c USING(collection_id)
    WHERE later.device_key=r.device_key AND later.collection_id<>r.collection_id
-     AND julianday(coalesce(nullif(c.finished_at,''),c.started_at))>=julianday(coalesce(nullif(r.finished_at,''),r.started_at))
+     AND coalesce(nullif(c.finished_at,''),c.started_at)>=coalesce(nullif(r.finished_at,''),r.started_at)
  ) ELSE 0 END,
  f.rule,f.status,f.severity,f.observation_id FROM ranked r JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) LEFT JOIN v1_findings f USING(collection_id,device_key)
  WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection, !sel.Empty() || operator.DeviceAuthorization(ctx) != nil)
@@ -208,6 +210,12 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 		state := status.String
 		if state == "" {
 			state = "unassessed"
+		}
+		if module == "baseline" && rule.Valid {
+			rule.String, err = policy.PublicRule(rule.String)
+			if err != nil {
+				return err
+			}
 		}
 		doc.addRow(input{"collection_id": collection, "module": module, "device_id": d.ID, "status": state, "rule": rule.String, "severity": severity.String, "observation_id": obs.String, "failure": failure}, collection, obs.String)
 	}

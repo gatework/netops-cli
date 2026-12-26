@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/store/environment"
 
 	"github.com/gatework/netops/batch"
@@ -41,35 +42,38 @@ type backupDialer struct {
 }
 type backupSession struct {
 	ops.Session
-	cfg  ops.ConfigReader
+	dev  device.Device
 	text string
 }
 
-func (s *backupSession) Config(ctx context.Context) (string, error) {
-	text, err := s.cfg.Config(ctx)
-	if err == nil && text == "" {
-		return "", failure.New(failure.CodeIncomplete, "backup: empty configuration")
+func (s *backupSession) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	text, raw, err := ops.CaptureConfig(ctx, s.Session)
+	raw, err = ops.BindCapture(s.dev, raw, err)
+	if err != nil {
+		return "", raw, err
 	}
-	if err == nil {
-		s.text = text
-	}
-	return text, err
+	s.text = text
+	return text, raw, nil
 }
 func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	var wrapped *backupSession
 	op, closeErr := d.Dialer.Open(ctx, dev, func(ctx context.Context, s ops.Session) error {
 		if d.save {
 			d.progress.stage(dev, backupSave, time.Now())
-			if err := s.Save(ctx); err != nil {
+			saver, ok := s.(ops.Saver)
+			if !ok {
+				return failure.New(failure.CodeUnsupported, "save")
+			}
+			if err := saver.Save(ctx); err != nil {
 				return err
 			}
 		}
-		cfg, ok := s.(ops.ConfigReader)
+		_, ok := s.(ops.ConfigCapturer)
 		if !ok {
 			return failure.New(failure.CodeUnsupported, "backup: config reader")
 		}
 		d.progress.stage(dev, backupCollect, time.Now())
-		wrapped = &backupSession{Session: s, cfg: cfg}
+		wrapped = &backupSession{Session: s, dev: dev}
 		return fn(ctx, wrapped)
 	})
 	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -98,16 +102,16 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 func dialect(d device.Device) config.Dialect {
 	switch d.Platform {
 	case "h3c", "h3c_wireless", "huawei":
-		return config.Comware()
+		return profiles.Comware()
 	case "cisco_ios", "cisco_nxos", "centec", "hillstone":
-		return config.Cisco()
+		return profiles.Cisco()
 	default:
 		return config.Dialect{Name: d.Platform}
 	}
 }
 func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, st *store.Store, result *runResult) error {
 	started := r.Now()
-	dir, err := r.collectionPath("configs", "archive")
+	dir, err := r.collectionPath("configs")
 	if err != nil {
 		return err
 	}
@@ -126,14 +130,15 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	if reused := len(ds) - len(live); reused > 0 {
 		r.emit("有效期内复用配置备份 %d 台\n", reused)
 	}
-	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details || o.save)
-	adapted := &backupDialer{Dialer: d, save: o.save, st: st, progress: display.stages, now: r.Now}
+	adapted := &backupDialer{Dialer: d, save: o.save, st: st, now: r.Now}
 	if s.profile != nil {
 		adapted.shared, err = archive.Open(filepath.Join(s.profile.CacheDir, "configurations"))
 		if err != nil {
 			return err
 		}
 	}
+	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details || o.save)
+	adapted.progress = display.stages
 	rep, err := ops.Backup(ctx, ops.BackupRequest{Devices: live, Dialer: adapted, Archive: ar, Workers: s.Parallel, Timeout: s.Timeout, Events: display.events, Dialect: dialect, Now: r.Now})
 	if display.close != nil {
 		err = errors.Join(err, display.close(rep.Results))
@@ -276,7 +281,7 @@ func (r Runtime) runtimeStore(ds []device.Device) (ops.Snapshots, error) {
 		inv, _ := device.New(ds)
 		return snapshot.NewFleet(r.profile.CacheDir, inv), nil
 	}
-	dir, err := r.collectionPath("runtime", "snapshots")
+	dir, err := r.collectionPath("runtime")
 	if err != nil {
 		return nil, err
 	}

@@ -1,13 +1,13 @@
 package netops
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/store/archive"
 	"github.com/gatework/netops/store/snapshot"
 )
@@ -32,7 +32,7 @@ func TestBackupAndExecCollectionLocation(t *testing.T) {
 			if mode == "override" {
 				shared := t.TempDir()
 				r.Environ["GATEWORK_COLLECTIONS_DIR"] = shared
-				want = filepath.Join(shared, "netops", "latest")
+				want = filepath.Join(shared, "v1", "netops", "latest")
 			}
 			for _, args := range [][]string{{"collect", "--quiet"}, {"collect", "--command", "show version", "--quiet"}} {
 				if code := r.Run(t.Context(), args); code != 0 {
@@ -43,7 +43,7 @@ func TestBackupAndExecCollectionLocation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			v, err := ar.Latest(t.Context(), testDevice("1").ID)
+			v, err := ar.Latest(t.Context(), cache.DeviceKey(testDevice("1"), testDevice("1").Labels["view"]))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,21 +59,13 @@ func TestBackupAndExecCollectionLocation(t *testing.T) {
 			if err != nil || !ok || len(c.Outputs) != 1 || c.Outputs[0].Command != "show version" {
 				t.Fatal("stored snapshot differs", err)
 			}
-			for old, name := range map[string]string{oldConfigs: "configs", oldRuntime: "runtime"} {
-				if mode == "override" {
-					files, err := os.ReadDir(old)
-					if err != nil || len(files) != 0 {
-						t.Fatalf("custom root changed old directory %s", old)
-					}
-				} else {
-					a, err := os.Stat(old)
-					if err != nil {
-						t.Fatal(err)
-					}
-					b, err := os.Stat(filepath.Join(want, name))
-					if err != nil || !os.SameFile(a, b) {
-						t.Fatalf("old store %s and current store differ", name)
-					}
+			for _, old := range []string{oldConfigs, oldRuntime} {
+				files, err := os.ReadDir(old)
+				if mode == "fresh" && os.IsNotExist(err) {
+					continue
+				}
+				if mode == "fresh" || err != nil || len(files) != 0 {
+					t.Fatalf("changed legacy directory %s", old)
 				}
 			}
 			runs, err := os.ReadDir(filepath.Join(base, "runs"))
@@ -134,8 +126,8 @@ func TestIndependentOldAndCurrentStoresArePreserved(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := collectionPath(e, "configs", "archive"); !errors.Is(err, errCollectionConflict) {
-		t.Fatalf("expected conflicting stores, got %v", err)
+	if path, err := (Runtime{Home: e.Home}).collectionPath("configs"); err != nil || path != dirs[1] {
+		t.Fatalf("current store path = %s, error = %v", path, err)
 	}
 	for _, dir := range dirs {
 		data, err := os.ReadFile(filepath.Join(dir, "existing"))

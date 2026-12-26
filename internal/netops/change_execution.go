@@ -4,14 +4,11 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"sync"
-
-	"github.com/gatework/netops/store/environment"
 
 	"github.com/spf13/cobra"
 
@@ -27,12 +24,13 @@ import (
 	"github.com/gatework/netops/lease"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/environment"
 	"github.com/gatework/netops/store/journal"
 	leasefile "github.com/gatework/netops/store/lease"
 	"github.com/gatework/netops/term"
 )
 
-func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool) error {
+func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool) (resultErr error) {
 	ctx := c.Context()
 	s, path, err := r.load(ctx, o)
 	if err != nil {
@@ -47,6 +45,7 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 		if err != nil {
 			return err
 		}
+		defer closeAttempt(j, &resultErr)
 		ref = j.Plan
 	}
 	p, err := loadPlan(ctx, root, ref)
@@ -101,8 +100,29 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	return r.applyChange(c, p, root, ref, d)
 }
 
-func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string, d ops.Dialer) error {
+func closeAttempt(j *journal.Attempt, result *error) {
+	if err := j.Close(); err != nil {
+		*result = errors.Join(*result, err)
+	}
+}
+
+func (p reviewedPlan) validateBaselines() error {
+	if p.Kind != "deploy" {
+		return nil
+	}
+	for _, dev := range p.devices() {
+		if !p.Baselines[dev.ID].Valid() {
+			return fmt.Errorf("%w: 脚本执行需要带有全部目标配置基线的 --snapshot 计划", bootstrap.ErrConfig)
+		}
+	}
+	return nil
+}
+
+func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string, d ops.Dialer) (resultErr error) {
 	ctx := c.Context()
+	if err := p.validateBaselines(); err != nil {
+		return err
+	}
 	locks, err := leasefile.Open(r.env().SharedDir(bootstrap.LeaseArea))
 	if err != nil {
 		return err
@@ -112,6 +132,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 	if err != nil {
 		return err
 	}
+	defer closeAttempt(j, &resultErr)
 	if err := environment.IndexChange(ctx, r.env().DataRoot(), p.Environment, "netops", ref, j.ID, "started"); err != nil {
 		return err
 	}
@@ -145,29 +166,41 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 		}
 	}
 	code := executionStatus(&a, err)
+	if ctx.Err() != nil && r.delivery.WasSent() {
+		a.State, a.Success, code = "uncertain", false, term.ExitUndecided
+	}
+	persistErr := r.persistApply(ctx, p.Environment, st, batchStore, &a)
+	if persistErr != nil {
+		a.State, a.Success = "incomplete", false
+	}
+	printErr := printAttempt(c, "apply", a)
+	if (persistErr != nil || printErr != nil) && r.delivery.WasSent() {
+		code = term.ExitUndecided
+	}
+	if code != term.ExitOK {
+		err = errors.Join(err, &exitError{code})
+	}
+	return errors.Join(err, persistErr, printErr, ctx.Err())
+}
+
+// Finish the receipt under a bounded cleanup context even after cancellation.
+// A failed publication must not leave a successful attempt in local readback.
+func (r Runtime) persistApply(ctx context.Context, name string, st, batchStore *store.Store, a *attemptSummary) error {
 	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
 	defer cancel()
 	_, reportErr := batchStore.WriteJSON(pc, "report.json", term.Document{Schema: "netops.change.apply.v1", Generated: r.Now().UTC(), Result: a.runResult})
 	if reportErr != nil {
-		a.State, a.Success, code = "incomplete", false, term.ExitUndecided
+		a.State, a.Success = "incomplete", false
 	}
-	_, persistErr := st.WriteJSON(pc, "result.json", a)
-	if persistErr == nil {
-		persistErr = environment.IndexChange(pc, r.env().DataRoot(), p.Environment, "netops", ref, j.ID, a.State)
+	if _, err := st.WriteJSON(pc, "result.json", a); err != nil {
+		return errors.Join(reportErr, err)
 	}
-	if e := printAttempt(c, "apply", a); e != nil {
-		return e
+	if err := environment.IndexChange(pc, r.env().DataRoot(), name, "netops", a.Plan, a.ID, a.State); err != nil {
+		a.State, a.Success = "incomplete", false
+		_, markErr := st.WriteJSON(pc, "result.json", a)
+		return errors.Join(reportErr, err, markErr)
 	}
-	if err := errors.Join(persistErr, reportErr); err != nil {
-		return err
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if code != 0 {
-		return &exitError{code}
-	}
-	return err
+	return reportErr
 }
 
 // Verification reads the exact attempt's terminal, per-device records. It never
@@ -253,6 +286,10 @@ func reviewedReadback(ctx context.Context, p reviewedPlan, dev device.Device, j 
 	if err := st.ReadJSON(ctx, scriptPath(dev), 0, &rec); err != nil {
 		return nil, err
 	}
+	record, err := j.Record(ctx, j.Plan, dev.ID)
+	if err != nil || record.Status != apply.StatusVerified || record.Unconfirmed || record.Mode != apply.ModeExecute || !matchesDevice(record.Identity.Device, dev) || record.Identity.PlanDigest != evidence.Digest(j.Plan) || record.Identity.Baseline != p.Baselines[dev.ID] || record.Observed != rec.Observed || record.Acked != rec.Accepted {
+		return nil, errors.New("脚本执行日志不完整")
+	}
 	if rec.Plan != j.Plan || rec.Attempt != j.ID || !matchesDevice(rec.Device, dev) || !rec.Observed.Valid() || rec.Accepted != len(scriptsFor(p.Scripts, dev.Platform)) || rec.Pending != nil || rec.Saved != p.Save || rec.Code != "" {
 		return nil, errors.New("脚本执行回执不完整")
 	}
@@ -263,7 +300,7 @@ func reviewedReadback(ctx context.Context, p reviewedPlan, dev device.Device, j 
 		}
 	}
 	return func(ctx context.Context, s ops.Session) error {
-		body, err := scriptConfig(ctx, s)
+		body, err := scriptConfig(ctx, s, dev)
 		if err != nil {
 			return err
 		}
@@ -286,19 +323,23 @@ func topologyReadback(ctx context.Context, p reviewedPlan, dev device.Device, j 
 		if rec.Identity.PlanDigest != ob.Plan.Digest || !matchesDevice(rec.Identity.Device, dev) || !rec.Status.Success() || rec.Mode != apply.ModeExecute || rec.Unconfirmed {
 			return nil, errors.New("拓扑执行回执不完整")
 		}
-		var intent describe.Change
-		if err := json.Unmarshal(ob.Plan.Change, &intent); err != nil {
+		plan, err := decodeTopologyPlan(ob)
+		if err != nil {
 			return nil, err
+		}
+		intent := plan.Change()
+		if intent == nil || !matchesDevice(plan.Target(), dev) {
+			return nil, change.ErrInvalid
 		}
 		return func(ctx context.Context, s ops.Session) error {
 			m, err := readTopology(ctx, s, dev.Platform)
 			if err != nil {
 				return err
 			}
-			if topologyFingerprint(describe.Model{Neighbors: m.Neighbors}) != topologyFingerprint(describe.Model{Neighbors: ob.Neighbors}) || !intent.Satisfied(m) {
+			if describe.NeighborFingerprint(m.Neighbors) != describe.NeighborFingerprint(ob.Neighbors) || !intent.Satisfied(m) {
 				return change.ErrUnverified
 			}
-			if rec.Status == apply.StatusVerified && topologyFingerprint(m) != rec.Observed {
+			if rec.Status == apply.StatusVerified && describe.Fingerprint(m) != rec.Observed {
 				return failure.New(failure.CodeDrifted, "verify: topology")
 			}
 			return nil

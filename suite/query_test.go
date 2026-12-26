@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/bam-cli/registration"
 	"github.com/gatework/netops-cli/suite"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/operator"
@@ -15,8 +16,9 @@ import (
 )
 
 func TestPinnedCollectionAndIPAM(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("GATEWORK_DATA_HOME", root)
+	home := t.TempDir()
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_ENVIRONMENT", "lab")
 	now := time.Now().UTC()

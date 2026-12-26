@@ -1,0 +1,497 @@
+package suite
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	policy "github.com/gatework/baseline/operator"
+	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/cache"
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/operator"
+	store "github.com/gatework/netops/store/environment"
+	telemetry "github.com/gatework/swtele/operator"
+	"github.com/gatework/wireless"
+	"github.com/gatework/wireless/diagnose"
+	ac "github.com/gatework/wireless/operator"
+)
+
+// DiagnoseRequest selects one endpoint and optional destination. Collection
+// pins are module=ID pairs. With any pins, unlisted domains are never read.
+type DiagnoseRequest struct {
+	Environment, Target, To, SourceVRF, DestinationVRF string
+	Select, Exclude, Collections                       []string
+}
+
+// Diagnosis contains observations, not a claim that a packet traversed a path.
+type Diagnosis struct {
+	Target      string           `json:"target"`
+	To          string           `json:"to,omitempty"`
+	Environment string           `json:"environment"`
+	Status      string           `json:"status"`
+	Collections []store.Run      `json:"collections"`
+	Steps       []DiagnosticStep `json:"steps"`
+	Gaps        []string         `json:"gaps"`
+	Evidence    []string         `json:"evidence"`
+}
+
+// DiagnosticStep carries a reason code and a private-evidence reference,
+// never a raw transcript, account name or authentication secret.
+type DiagnosticStep struct {
+	Module         string    `json:"module"`
+	Branch         string    `json:"branch,omitempty"`
+	NextHop        string    `json:"next_hop,omitempty"`
+	Device         string    `json:"device,omitempty"`
+	Subject        string    `json:"subject,omitempty"`
+	Collection     string    `json:"collection_id"`
+	Kind           string    `json:"kind"`
+	Basis          string    `json:"basis"`
+	Code           string    `json:"code"`
+	DeviceKey      string    `json:"device_key,omitempty"`
+	Interface      string    `json:"interface,omitempty"`
+	AP             string    `json:"ap,omitempty"`
+	MAC            string    `json:"mac,omitempty"`
+	VLAN           int       `json:"vlan,omitempty"`
+	AuthorizedVLAN int       `json:"authorized_vlan,omitempty"`
+	VRF            string    `json:"vrf,omitempty"`
+	ObservedAt     time.Time `json:"observed_at,omitzero"`
+	ObservationID  string    `json:"observation_id,omitempty"`
+}
+
+func diagnosisDomains(to string) []string {
+	if to != "" {
+		return []string{"wireless", "swtele", "fabric", "baseline"}
+	}
+	return []string{"wireless", "swtele", "baseline"}
+}
+
+func (req DiagnoseRequest) parse() (pathRequest, error) {
+	var q pathRequest
+	var err error
+	q.Source, err = endpointAddress("target", req.Target)
+	if err != nil {
+		return q, err
+	}
+	if req.To != "" {
+		q.Destination, err = endpointAddress("to", req.To)
+		if err != nil {
+			return q, err
+		}
+	} else if req.DestinationVRF != "" {
+		return q, fmt.Errorf("%w: --dst-vrf 需要 --to", ncli.ErrUsage)
+	}
+	q.SourceVRF, q.DestinationVRF = req.SourceVRF, req.DestinationVRF
+	scope, err := parseDeviceScope(input{"select": req.Select, "exclude": req.Exclude})
+	if err != nil {
+		return q, err
+	}
+	q.Selector = scope.selector
+	q.Pins, err = collectionPins(req.Collections, diagnosisDomains(req.To))
+	return q, err
+}
+
+// Diagnose resolves each run once. It never opens a device session or writes a cache.
+func Diagnose(ctx context.Context, req DiagnoseRequest) (Diagnosis, error) {
+	return diagnoseEndpoint(ctx, req, len(req.Collections) > 0)
+}
+
+func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool) (Diagnosis, error) {
+	q, err := req.parse()
+	if err != nil {
+		return Diagnosis{}, err
+	}
+	if operator.DeviceAuthorization(ctx) != nil {
+		return Diagnosis{}, errors.New("diagnose: full source access required")
+	}
+	layout, name, path, err := database(ctx, req.Environment)
+	if err != nil {
+		return Diagnosis{}, err
+	}
+	ctx = store.WithPrivateEnvironment(ctx, name)
+	d := Diagnosis{Target: q.Source, To: q.Destination, Environment: name, Status: "ok", Collections: []store.Run{}, Steps: []DiagnosticStep{}, Gaps: []string{}, Evidence: []string{}}
+	domains := diagnosisDomains(q.Destination)
+	refs, err := selectCollections(ctx, path, q, domains)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Diagnosis{}, err
+	}
+	if err != nil {
+		refs = nil
+	}
+	var cutoff time.Time
+	if !historical {
+		ttl := 24 * time.Hour
+		_, _, profile, err := layout.SuiteProfile(ctx, name, "")
+		if err != nil {
+			return Diagnosis{}, err
+		}
+		if profile != nil {
+			ttl = profile.RuntimeTTL
+		}
+		cutoff = time.Now().Add(-ttl)
+	}
+	for _, mod := range domains {
+		if len(q.Pins) > 0 && q.Pins[mod] == "" {
+			continue
+		}
+		ref, ok := refs[mod]
+		if !ok {
+			d.gap(mod + ".collection_unavailable")
+			continue
+		}
+		d.Collections = append(d.Collections, ref)
+		d.addRef(ref.ID)
+		if ref.Finished.IsZero() {
+			d.gap(mod + ".incomplete_collection")
+		} else if ref.Finished.Before(cutoff) {
+			d.gap(mod + ".stale_evidence")
+		}
+	}
+	if err := d.inspect(ctx, path, q, refs); err != nil {
+		return Diagnosis{}, err
+	}
+	for _, step := range d.Steps {
+		d.addRef(step.ObservationID)
+		if !cutoff.IsZero() && !step.ObservedAt.IsZero() && step.ObservedAt.Before(cutoff) {
+			d.gap(step.Module + ".stale_evidence")
+		}
+	}
+	if len(d.Steps) == 0 {
+		d.gap("no_endpoint_evidence")
+	}
+	if err := ctx.Err(); err != nil {
+		return Diagnosis{}, err
+	}
+	return d, nil
+}
+
+func (d *Diagnosis) gap(code string) {
+	if !slices.Contains(d.Gaps, code) {
+		d.Gaps = append(d.Gaps, code)
+	}
+	if d.Status == "ok" {
+		d.Status = "partial"
+	}
+}
+func (d *Diagnosis) addRef(id string) {
+	if id != "" && !slices.Contains(d.Evidence, id) {
+		d.Evidence = append(d.Evidence, id)
+	}
+}
+
+type endpointDevice struct {
+	at   time.Time
+	port string
+}
+
+func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection) error {
+	targets := map[string]endpointDevice{}
+	var station ac.StationDiagnosis
+	if r, ok := refs["wireless"]; ok {
+		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{
+			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.Selector,
+		})
+		if err != nil {
+			return err
+		}
+		station = result
+		d.inspectStation(station, targets)
+	}
+	if ref, ok := refs["swtele"]; ok {
+		l, err := telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, VRF: q.SourceVRF, Selector: q.Selector})
+		if err != nil {
+			return err
+		}
+		d.inspectSwitch(l, station, q.SourceVRF, targets)
+	} else if len(station.Associations.Candidates) > 0 {
+		d.gap("wireless.uplink_unverified")
+	}
+	if r, ok := refs["baseline"]; ok {
+		if err := d.checkBaseline(ctx, path, r, targets, q); err != nil {
+			return err
+		}
+	}
+	if q.Destination != "" {
+		return d.trace(ctx, path, q, refs)
+	}
+	return nil
+}
+
+func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice) {
+	station := result.Associations
+	stationConfirmed := len(result.Reports) > 0
+	for _, reason := range result.Reasons {
+		d.gap("wireless." + reason)
+	}
+	if !result.Complete && len(result.Reasons) == 0 {
+		d.gap("wireless.incomplete")
+	}
+	d.association(station, targets, stationConfirmed)
+	for _, rep := range result.Reports {
+		for _, finding := range rep.Findings {
+			step := DiagnosticStep{Module: "wireless", Collection: station.CollectionID, Kind: string(finding.Layer), Basis: "inferred", Code: string(finding.Code)}
+			if len(station.Candidates) == 1 {
+				c := station.Candidates[0]
+				step.ObservedAt, step.DeviceKey, step.ObservationID = c.ObservedAt, c.DeviceKey, c.ObservationID
+			}
+			d.Steps = append(d.Steps, step)
+			if finding.Level >= diagnose.LevelWarn {
+				d.Status = "findings"
+			}
+		}
+	}
+
+}
+
+// A switch observation may belong to another host reusing the same IP.
+// Keep that observation, but never attach its policy to the wireless client.
+func (d *Diagnosis) switchIdentity(l telemetry.CollectionLocation, result ac.StationDiagnosis) bool {
+	cs := result.Associations.Candidates
+	if len(cs) == 0 {
+		return true
+	}
+	if len(cs) != 1 || len(cs[0].Stations) != 1 || l.Location.MAC.IsZero() {
+		return false
+	}
+	if cs[0].Stations[0].MAC.String() != l.Location.MAC.String() {
+		d.gap("wireless.endpoint_identity_conflict")
+		return false
+	}
+	return len(result.Reports) == 1
+}
+
+func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.StationDiagnosis, vrf string, targets map[string]endpointDevice) {
+	for _, issue := range l.Issues {
+		d.gap("swtele." + issue.Code)
+	}
+	for _, id := range l.Evidence {
+		d.addRef(id)
+	}
+	if l.Status != "ok" && l.Status != "findings" && len(l.Issues) == 0 {
+		d.gap("swtele.incomplete")
+	}
+	if l.Status == "findings" {
+		d.Status = "findings"
+	}
+	allowPolicy := d.switchIdentity(l, result)
+	join := pathReport{SWTele: &telemetry.CollectionPath{CollectionID: l.CollectionID, Members: l.Members}}
+	port, unique := l.Location.Attachment()
+	if !unique {
+		d.gap("swtele.attachment_unverified")
+	}
+	for _, p := range slices.Concat(l.Location.Access, l.Location.Candidates) {
+		step := DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "access", Basis: "inferred", Code: string(l.Location.Confidence), Interface: p.Interface, VLAN: p.VLAN, ObservedAt: p.ObservedAt, VRF: l.Location.RoutingVRF}
+		if !l.Location.MAC.IsZero() {
+			step.MAC = l.Location.MAC.String()
+		}
+		if m, ok := join.switchMember(p.Mgmt); ok {
+			step.DeviceKey, step.Device = m.DeviceKey, m.Name
+			if unique && port.Mgmt == p.Mgmt && port.Interface == p.Interface && p.Up && contemporaneous(p.ObservedAt, p.RoleObservedAt) {
+				step.Basis = "observed"
+				if allowPolicy {
+					targets[m.DeviceKey] = endpointDevice{p.ObservedAt, p.Interface}
+				}
+			} else {
+				d.gap("swtele.port_unverified")
+			}
+		} else {
+			d.gap("swtele.member_identity_unverified")
+		}
+		d.Steps = append(d.Steps, step)
+	}
+
+	station := result.Associations
+	if len(station.Candidates) > 0 {
+		if len(result.Reports) == 0 || vrf != "" || !join.joinWireless(station, l.Location) {
+			d.gap("wireless.uplink_unverified")
+		} else {
+			d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.ObservedAt})
+		}
+
+	}
+}
+
+func (d *Diagnosis) association(r wireless.AssociationReport, targets map[string]endpointDevice, confirmed bool) {
+	if len(r.Candidates) > 1 {
+		d.gap("wireless.multiple_associations")
+	}
+	for _, c := range r.Candidates {
+		step := DiagnosticStep{Module: "wireless", Collection: r.CollectionID, Kind: "association", Basis: "observed", Code: "station", DeviceKey: c.DeviceKey, AP: c.AP, ObservedAt: c.ObservedAt, ObservationID: c.ObservationID}
+		if len(c.Stations) != 1 || c.ObservationID == "" || c.ObservedAt.IsZero() {
+			d.gap("wireless.station_unverified")
+			step.Basis = "inferred"
+		} else {
+			st := c.Stations[0]
+			step.MAC, step.VLAN = st.MAC.String(), st.VLAN
+			if !confirmed {
+				step.Basis = "inferred"
+			}
+			if confirmed && len(r.Candidates) == 1 && !st.MAC.IsZero() && st.MAC.Unicast() {
+				targets[c.DeviceKey] = endpointDevice{at: c.ObservedAt}
+			}
+			d.authorization(c, st, step, confirmed && len(r.Candidates) == 1)
+		}
+		d.Steps = append(d.Steps, step)
+	}
+}
+
+func (d *Diagnosis) authorization(c wireless.AssociationCandidate, st wireless.AssociatedStation, step DiagnosticStep, confirmed bool) {
+	switch {
+	case st.SessionGap != "":
+		d.gap("wireless." + st.SessionGap)
+		return
+	case len(st.Sessions) > 1:
+		d.gap("wireless.ambiguous_authorization")
+		return
+	case len(st.Sessions) == 0:
+		d.gap("wireless.authorization_unobserved")
+		return
+	}
+	s := st.Sessions[0]
+	if !matchesStation(c, st, s) || s.AuthorizedVLAN == 0 {
+		d.gap("wireless.authorization_unverified")
+		return
+	}
+	step.ObservedAt, step.ObservationID = s.ObservedAt, s.ObservationID
+	step.Kind, step.Code, step.AuthorizedVLAN = "authorization", "authorized_vlan", s.AuthorizedVLAN
+	if confirmed && st.VLAN != 0 && st.VLAN != s.AuthorizedVLAN {
+		step.Code = "vlan_conflict"
+		d.Status = "findings"
+		d.gap("wireless.vlan_conflict")
+	}
+	d.Steps = append(d.Steps, step)
+}
+
+func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Run, targets map[string]endpointDevice, q pathRequest) error {
+	if len(targets) == 0 {
+		d.gap("baseline.unbound_endpoint")
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(targets))
+	rows, err := store.OutcomesFor(ctx, path, store.CollectionRef{Environment: d.Environment, Module: ref.Module, ID: ref.ID}, keys)
+	if errors.Is(err, store.ErrReplayUnavailable) {
+		d.gap("baseline.assessment_unavailable")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	verified, err := d.verifiedConfigurations(ctx, path, ref.ID, rows, q)
+	if err != nil {
+		return err
+	}
+	found := map[string]bool{}
+	for _, o := range rows {
+		when, ok := targets[o.DeviceKey]
+		if !ok || verified[o.DeviceKey].IsZero() {
+			continue
+		}
+		if !relevantPolicy(o, when.port) {
+			continue
+		}
+		if !contemporaneous(when.at, o.ObservedAt) {
+			d.gap("baseline.time_unverified")
+			continue
+		}
+		if !verified[o.DeviceKey].Equal(o.ObservedAt) || o.ObservationID != store.ObservationID(ref.ID, o.DeviceKey, 0) || o.Policy == "" || o.Status != "pass" && o.Status != "fail" {
+			d.gap("baseline.rule_unverified")
+			continue
+		}
+		found[o.DeviceKey] = true
+		d.Steps = append(d.Steps, DiagnosticStep{Module: ref.Module, Collection: ref.ID, Kind: "device_policy", Interface: when.port, Subject: o.Subject, Basis: "inferred", Code: o.Rule + "." + o.Status, DeviceKey: o.DeviceKey, ObservedAt: o.ObservedAt, ObservationID: o.ObservationID})
+		if o.Status == "fail" {
+			d.Status = "findings"
+		}
+	}
+	if len(found) < len(targets) {
+		d.gap("baseline.coverage_incomplete")
+	}
+	return nil
+}
+
+func (d *Diagnosis) verifiedConfigurations(ctx context.Context, path, id string, rows []assess.Observation, q pathRequest) (map[string]time.Time, error) {
+	// Read only the endpoint's controllers and edge devices, never the
+	// configuration bodies of every device in this environment.
+	verified := map[string]time.Time{}
+	for _, o := range rows {
+		if _, ok := verified[o.DeviceKey]; ok {
+			continue
+		}
+		verified[o.DeviceKey] = time.Time{}
+		m, err := store.PinnedMember(ctx, path, store.CollectionRef{Environment: d.Environment, Module: "baseline", ID: id}, o.DeviceKey)
+		if errors.Is(err, store.ErrUnattestedCommand) || errors.Is(err, store.ErrReplayUnavailable) {
+			d.gap("baseline.receipt_unverified")
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !q.Selector.Match(m.Device) {
+			continue
+		}
+		if m.Receipt.Source != cache.SourceCollected || len(m.Capture.Outputs) != 1 {
+			d.gap("baseline.receipt_unverified")
+			continue
+		}
+		output := m.Capture.Outputs[0]
+		if output.Command != "running-config" || !output.OK() || output.RecordedAt.After(time.Now()) || !policy.ConfigurationReceipt(m.Receipt, output.RecordedAt) {
+			d.gap("baseline.receipt_unverified")
+			continue
+		}
+		if !policy.ValidConfigurationBody(output.Raw) {
+			d.gap("baseline.invalid_configuration")
+			continue
+		}
+		verified[o.DeviceKey] = output.RecordedAt
+	}
+	return verified, nil
+}
+
+// Device-wide rules apply to the controller or edge switch. A failing
+// neighbor port is never evidence about this station's attachment.
+func relevantPolicy(o assess.Observation, port string) bool {
+	if !strings.HasPrefix(o.Rule, "nac.") && !strings.HasPrefix(o.Rule, "aaa.") {
+		return false
+	}
+	if o.Rule == "nac.ports" || o.Subject != "device" {
+		if port == "" {
+			return false
+		}
+		name, _ := assess.NewSubject("interface", port).MarshalText()
+		return string(name) == o.Subject
+	}
+	return true
+}
+
+func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection) error {
+	report := pathReport{Source: q.Source, Destination: q.Destination, Environment: d.Environment}
+	doc := newOutcome("path")
+	for _, mod := range pathDomains {
+		ref, ok := refs[mod]
+		if !ok {
+			continue
+		}
+		if err := report.trace(ctx, path, q, ref, doc, input{}); err != nil {
+			return err
+		}
+	}
+	report.join(q, doc)
+	for _, issue := range doc.issues {
+		d.gap(property(issue, "code"))
+	}
+	for _, id := range doc.evidence {
+		d.addRef(id)
+	}
+	if doc.status == "findings" {
+		d.Status = "findings"
+	}
+	for _, s := range report.segments() {
+		d.Steps = append(d.Steps, DiagnosticStep{Module: s.Module, Collection: s.Collection, Branch: s.Branch, NextHop: s.NextHop, Device: s.Device, Kind: s.Kind, Basis: s.Basis, Code: s.Reason, DeviceKey: s.DeviceKey, Interface: s.Interface, VLAN: s.VLAN, VRF: s.VRF, ObservedAt: s.ObservedAt, ObservationID: s.Observation})
+	}
+	return nil
+}

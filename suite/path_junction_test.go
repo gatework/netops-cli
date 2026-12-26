@@ -6,16 +6,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/evidence"
 	op "github.com/gatework/netops/operator"
 	trace "github.com/gatework/swtele/path"
 
 	fabric "github.com/gatework/fabric/operator"
-	"github.com/gatework/fabric/reach"
 	"github.com/gatework/swtele"
 	access "github.com/gatework/swtele/locate"
 	telemetry "github.com/gatework/swtele/operator"
 	"github.com/gatework/wireless"
-	"github.com/gatework/wireless/adapter/associations"
 )
 
 func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
@@ -31,10 +30,10 @@ func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
 	}
 	port := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", Up: true, VLAN: 20, ObservedAt: now, RoleObservedAt: now, Peers: []access.Peer{{Kind: access.PeerAP, Name: "AP-1"}}}
 	location := access.Location{Confidence: access.Exact, MAC: mac, Access: []access.Port{port}, Bindings: []access.Binding{{VRF: "blue"}}}
-	end := reach.End{Switch: "leaf", MAC: "0011.2233.4455", Port: "Ethernet1/1", VLAN: 20, VRF: "blue"}
+	end := fabric.PathEnd{Switch: "leaf", MAC: "0011.2233.4455", Port: "Ethernet1/1", VLAN: 20, VRF: "blue"}
 	member := fabric.PathMember{DeviceKey: "leaf-key", Name: "leaf", Management: port.Mgmt, FirstObservedAt: now.Add(-time.Minute), ObservedAt: now, Evidence: []string{"obs-leaf"}}
 	report := pathReport{SWTele: &telemetry.CollectionPath{CollectionID: "wired", Members: []telemetry.PathMember{{DeviceKey: "leaf-key", Management: port.Mgmt, Evidence: []string{"obs-fdb"}}}}, Fabric: &fabric.CollectionPath{CollectionID: "overlay", Members: []fabric.PathMember{member}}}
-	association := associations.Report{Subject: mac.String(), CollectionID: "ac", Candidates: []associations.Candidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Stations: []associations.Station{{MAC: station, VLAN: 20}}}}}
+	association := wireless.AssociationReport{Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete}}, Candidates: []wireless.AssociationCandidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}}}
 	doc := newOutcome("path")
 	report.joinFabric(mac.String(), location, end, doc)
 	if !report.joinWireless(association, location) || len(report.Junctions) != 2 || report.Junctions[0].VRF != "blue" || report.Junctions[1].SourceCollection != "ac" {
@@ -51,6 +50,11 @@ func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
 	report.joinFabric(mac.String(), location, end, doc)
 	if len(report.Junctions) != 0 || doc.status != "partial" {
 		t.Fatalf("contradictory observations were joined: %+v", report)
+	}
+	missing := association
+	missing.Controllers = nil
+	if report.joinWireless(missing, location) {
+		t.Fatal("absent controller evidence accepted")
 	}
 	location.Access[0].Peers = append(location.Access[0].Peers, access.Peer{Kind: access.PeerAP, Name: "AP-2"})
 	if report.joinWireless(association, location) {

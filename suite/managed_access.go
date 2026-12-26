@@ -12,6 +12,7 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "backup.plan change.plan"},
 		{Effect: "read", Permission: "read", Scope: "device_filter", Names: "check locate inventory.list"},
 		{Effect: "read", Permission: "read", Scope: "catalog", Names: "describe"},
+		{Effect: "read", Permission: "read", Scope: "diagnostic_sources", Names: "diagnose"},
 		{Effect: "read", Permission: "read", Scope: "path_sources", Names: "path"},
 		{Effect: "read", Permission: "read", Scope: "environment", Names: "cache.status snapshot.list topology.discover"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "cross_module", Names: "change.show"},

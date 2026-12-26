@@ -24,8 +24,25 @@ import (
 // Register adds cross-domain tasks to the operator CLI.
 func Register(root *cobra.Command) {
 	registerQueries(root)
-	root.AddCommand(pathCommand(), describeCommand(), exportCommand(), migrationCommand())
+	root.AddCommand(compareCommand(), evidenceCommand(), diagnoseCommand(), pathCommand(), describeCommand(), exportCommand(), migrationCommand())
 	routeChange(root)
+	for _, cmd := range root.Commands() {
+		switch cmd.Name() {
+		case "evidence", "diagnose", "path", "check", "locate", "compare":
+			cmd.PreRunE = validateSuiteSettings
+		}
+	}
+}
+
+// The aggregate operations resolve one shared environment. Never silently
+// interpret a provider's settings or credential switches in another module.
+func validateSuiteSettings(c *cobra.Command, _ []string) error {
+	for _, name := range []string{"settings", "no-settings", "env-file"} {
+		if c.Flags().Changed(name) {
+			return ncli.WithIssue(fmt.Errorf("%w: %s 不支持 --%s，请使用 --environment", ncli.ErrUsage, c.Name(), name), name, "unsupported")
+		}
+	}
+	return nil
 }
 
 func registerQueries(root *cobra.Command) {
@@ -93,7 +110,7 @@ func describeCommand() *cobra.Command {
 		if full {
 			fields["full"] = true
 		}
-		doc, err := describe(Operations(), fields)
+		doc, err := describe(buildCatalog(), fields)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}
@@ -268,7 +285,7 @@ func routeChange(root *cobra.Command) {
 				continue
 			}
 			explicit, _ := c.Flags().GetString("environment")
-			op, name, found, err := ownerOperation(c.Context(), explicit, ref, action, Operations())
+			op, name, found, err := ownerOperation(c.Context(), explicit, ref, action, buildCatalog())
 			if err != nil {
 				return err
 			}
@@ -312,6 +329,7 @@ func ownerOperation(ctx context.Context, explicit, ref, action string, ops []ope
 	if err != nil {
 		return operator.Operation{}, "", false, err
 	}
+	ctx = store.WithPrivateEnvironment(ctx, name)
 	module, err := changeOwner(ctx, path, ref)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sql.ErrNoRows) {
 		return operator.Operation{}, name, false, nil

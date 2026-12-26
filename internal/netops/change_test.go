@@ -119,7 +119,7 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 	if err := os.WriteFile(script, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}
-	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--save", "--backup")
+	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--snapshot", scriptSnapshot(t, &r, out, d.s.text, testDevice("1")), "--save", "--backup")
 	if err := os.Remove(script); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 			t.Fatalf("%v: %d, dials %d", args, code, d.opened)
 		}
 	}
-	root := filepath.Join(r.env().ToolDir(""), "changes")
+	root := filepath.Join(r.env().ToolDir("operator-network"), "changes")
 	if _, err := os.Stat(filepath.Join(root, "attempts")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unapproved attempt: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 		return doc.Result
 	}
 	a := run(0, "change", "--apply", id, "--confirm", id)
-	if a.ID == "" || a.Plan != id || a.State != "completed" || !a.Success || !slices.Equal(d.s.calls, []string{original, "save", "config"}) {
+	if a.ID == "" || a.Plan != id || a.State != "completed" || !a.Success || !slices.Equal(d.s.calls, []string{"config", original, "config", "save"}) {
 		t.Fatalf("apply: %+v, calls %v", a, d.s.calls)
 	}
 	if len(a.Artifacts) != 1 || !a.Artifacts[0].Durable {
@@ -174,7 +174,7 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 	if shown.Plan != a.Plan || shown.Directory != a.Directory || d.opened != 1 {
 		t.Fatal("attempt not independently readable")
 	}
-	if got := run(0, "change", "--verify", a.ID); got.Targets[0].Status != "verified" || !slices.Equal(d.s.calls, []string{original, "save", "config", "config"}) {
+	if got := run(0, "change", "--verify", a.ID); got.Targets[0].Status != "verified" || !slices.Equal(d.s.calls, []string{"config", original, "config", "save", "config"}) {
 		t.Fatal("readback failed")
 	}
 	d.s.text = "hostname drifted\n"
@@ -186,6 +186,12 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 	if history.State != "completed" || history.Verification == nil || history.Verification.State != "unverified" || history.Verification.Targets[0].Reason != "drifted" {
 		t.Fatalf("lost the original or latest verification: %+v", history)
 	}
+	d.s.calls = nil
+	refused := run(1, "change", "--apply", id, "--confirm", id)
+	if refused.State != "failed" || refused.Targets[0].Reason != "drifted" || !slices.Equal(d.s.calls, []string{"config"}) {
+		t.Fatal("drift did not stop before the first write")
+	}
+	d.s.text = "hostname applied\n"
 	second := run(0, "change", "--apply", id, "--confirm", id)
 	if a.ID == second.ID || a.Directory == second.Directory {
 		t.Fatal("reused attempt")
@@ -306,7 +312,7 @@ func TestCloseFailureAndReassignedDevice(t *testing.T) {
 	if err := os.WriteFile(script, []byte("cmd"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--backup")
+	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--snapshot", scriptSnapshot(t, &r, out, d.s.text, testDevice("1")), "--backup")
 	args := []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}
 	if code := r.Run(t.Context(), args); code != 4 {
 		t.Fatalf("close failure: %d %s %s", code, out, diag)
@@ -324,4 +330,15 @@ func TestCloseFailureAndReassignedDevice(t *testing.T) {
 	if code := r.Run(t.Context(), args); code != 2 || d.opened != 1 {
 		t.Fatalf("reassigned identity: exit %d dials %d", code, d.opened)
 	}
+}
+
+func scriptSnapshot(t *testing.T, r *Runtime, out *bytes.Buffer, text string, ds ...device.Device) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, d := range ds {
+		if err := os.WriteFile(filepath.Join(dir, d.Name+"-"+d.Mgmt.String()+".txt"), []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return importTestSnapshot(t, r, out, dir, ds...)
 }

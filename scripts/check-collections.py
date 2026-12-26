@@ -20,6 +20,7 @@ import zipfile
 
 WORKSPACE = Path(__file__).resolve().parents[2]
 TOOLS = ("netops", "baseline", "fabric", "wireless", "swtele")
+DATA = Path(".local/share/gatework/v1")
 
 
 def executable(tool, binary_dir):
@@ -127,7 +128,7 @@ def check_selection(run, work, peer):
                         (["--exclude", "127.0.0.2-127.0.0.1"], (2,)),
                         (["--exclude", "127.0.0.1-127.0.0.256"], (2,)),
                     ]
-                    database = home / ".local/share/gatework/default.sqlite"
+                    database = home / DATA / "default.sqlite"
                     initial = evidence_counts(database)
                     for scope, codes in empty_scopes:
                         attempt = run(tool, ["collect", *live_flags, *scope, "--json"],
@@ -185,7 +186,7 @@ def evidence_counts(path):
 
 
 def check_exports(run, work):
-    source = work / ".local/share/gatework/default.sqlite"
+    source = work / DATA / "default.sqlite"
     public = work / "public.sqlite"
     run("netops", ["export", "-o", str(public)])
     with open_evidence(source) as src, open_evidence(public) as exported:
@@ -278,7 +279,7 @@ def check(binary_dir, work):
                 server.terminate()
                 server.wait(timeout=3)
 
-    source = work / ".local/share/gatework/environments/default/tools/netops/latest"
+    source = work / DATA / "environments/default/tools/netops/latest"
     assert (source / "backup/SIM-LEAF-127.0.0.1.txt").is_file()
     selection = ["--select", "127.0.0.1"]
     imported = run("fabric", ["cache", "import", str(source), *selection])["result"]
@@ -339,6 +340,8 @@ def check(binary_dir, work):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("collection checks require assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, help="use binaries from a single directory")
     args = parser.parse_args()

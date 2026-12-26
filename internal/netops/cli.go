@@ -19,6 +19,7 @@ import (
 	settingcli "github.com/gatework/netops/cli/settings"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/operator"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/snapshot"
 	"github.com/gatework/netops/term"
@@ -26,6 +27,7 @@ import (
 
 // Runtime supplies process boundaries. Tests inject sources and the device port.
 type Runtime struct {
+	delivery *ncli.Delivery
 	// Extend installs cross-domain operations in the suite executable.
 	Extend func(*cobra.Command)
 
@@ -85,8 +87,10 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 	if r.Now == nil {
 		r.Now = time.Now
 	}
-	output := term.NewCommandOutput(r.Out)
-	defer output.Finish(&exitCode)
+	delivery := ncli.NewDelivery(r.Out, r.Err)
+	output := delivery.Output
+	defer delivery.Finish(&exitCode)
+	r.delivery = delivery
 	r.Out = output
 	root := r.commands() //nolint:contextcheck // Cobra supplies the invocation context to RunE through ncli.Execute.
 	if r.Extend != nil {
@@ -98,12 +102,23 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 	root.SetOut(r.Out)
 	root.SetErr(r.Err)
 	cmd, err := ncli.Execute(ctx, root)
+	// A denied managed readback must not publish an attempt document.
+	if errors.Is(err, operator.ErrDenied) && ctx.Err() == nil {
+		_ = term.Printf(r.Err, "netops：access_denied\n")
+		return term.ExitError
+	}
 	classified := err
 	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
 		classified = errors.Join(ncli.ErrUsage, err)
 	}
+	if errors.Is(err, ncli.ErrUsage) && cmd != nil && (cmd.Name() == "backup" || cmd.Name() == "exec") && cmd.Flags().Arg(0) == "run" {
+		classified = ncli.WithIssue(classified, "run", "retired_command")
+	}
 	ncli.ConfigureFailure(output, cmd, args, classified)
 	if ctx.Err() != nil {
+		if delivery.WasSent() {
+			return term.ExitUndecided
+		}
 		return ncli.ExitCode(ctx.Err())
 	}
 	if exit, ok := errors.AsType[interface {
@@ -132,8 +147,6 @@ func safeError(err error) string {
 		return errBackupIdentity.Error()
 	case errors.Is(err, errBackupArtifact):
 		return errBackupArtifact.Error()
-	case errors.Is(err, errCollectionConflict):
-		return errCollectionConflict.Error()
 	case errors.Is(err, errMissingInventory):
 		return errMissingInventory.Error()
 	case errors.Is(err, inventory.ErrCacheEmpty):

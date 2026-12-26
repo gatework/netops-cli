@@ -7,11 +7,11 @@ import (
 	"time"
 
 	overlay "github.com/gatework/fabric/operator"
-	"github.com/gatework/fabric/reach"
 	"github.com/gatework/swtele"
 	access "github.com/gatework/swtele/locate"
 	telemetry "github.com/gatework/swtele/operator"
-	"github.com/gatework/wireless/adapter/associations"
+	"github.com/gatework/wireless"
+	ac "github.com/gatework/wireless/operator"
 )
 
 // Cross-source joins use the domain path engine's default observation window.
@@ -30,20 +30,40 @@ func contemporaneous(first time.Time, rest ...time.Time) bool {
 	return !earliest.IsZero() && latest.Sub(earliest) <= joinWindow
 }
 
+func completeControllers(record wireless.AssociationReport) bool {
+	return len(record.Controllers) > 0 && !slices.ContainsFunc(record.Controllers, func(c wireless.AssociationController) bool {
+		return !c.Status.Complete() || c.Failure != ""
+	})
+}
+
 func (r *pathReport) associations(ctx context.Context, path string, q pathRequest, ref pathCollection, doc *taskResult, in input) error {
 	for _, address := range []string{q.Source, q.Destination} {
-		record, err := associations.Read(ctx, path, ref.ID, address, q.Selector)
+		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{DBPath: path, CollectionID: ref.ID, Subject: address, Selector: q.Selector})
 		if err != nil {
 			return err
 		}
-		r.Wireless = append(r.Wireless, record)
-		incomplete := len(record.Controllers) == 0
-		for _, ac := range record.Controllers {
-			if !ac.Status.Complete() || ac.Failure != "" {
-				incomplete = true
+		record := result.Associations
+		verified := len(result.Reports) == 1
+		r.verifiedWireless = append(r.verifiedWireless, verified)
+		if !verified && len(record.Candidates) > 0 {
+			for _, reason := range result.Reasons {
+				doc.gap("wireless." + reason)
 			}
 		}
-		if incomplete {
+		// A path needs VLAN evidence, never the login identity or profile.
+		for _, candidate := range record.Candidates {
+			for _, station := range candidate.Stations {
+				if station.SessionGap != "" {
+					doc.gap("wireless." + station.SessionGap)
+				}
+				for j, s := range station.Sessions {
+					station.Sessions[j] = wireless.AuthSession{Kind: s.Kind, MAC: s.MAC, APName: s.APName, SSID: s.SSID,
+						AuthorizedVLAN: s.AuthorizedVLAN, ObservationID: s.ObservationID, ObservedAt: s.ObservedAt}
+				}
+			}
+		}
+		r.Wireless = append(r.Wireless, record)
+		if !completeControllers(record) {
 			doc.gap("wireless.client_coverage_incomplete")
 			doc.suggest("wireless.collect", r.Environment, in)
 		}
@@ -70,7 +90,7 @@ func (r *pathReport) join(q pathRequest, doc *taskResult) {
 		if len(record.Candidates) == 0 {
 			continue
 		}
-		if r.SWTele == nil {
+		if r.SWTele == nil || i >= len(r.verifiedWireless) || !r.verifiedWireless[i] {
 			doc.gap("wireless.uplink_unverified")
 			continue
 		}
@@ -112,7 +132,7 @@ func (r *pathReport) fabricMember(name string) (overlay.PathMember, bool) {
 	return member, count == 1 && member.DeviceKey != "" && len(member.Evidence) > 0
 }
 
-func (r *pathReport) joinFabric(address string, location access.Location, end reach.End, doc *taskResult) {
+func (r *pathReport) joinFabric(address string, location access.Location, end overlay.PathEnd, doc *taskResult) {
 	port, ok := location.Attachment()
 	vrf := location.RoutingVRF
 	if vrf == "" && len(location.Bindings) > 0 {
@@ -146,9 +166,9 @@ func (r *pathReport) joinFabric(address string, location access.Location, end re
 	r.Junctions = append(r.Junctions, pathJunction{Endpoint: address, Source: "swtele", Destination: "fabric", SourceCollection: r.SWTele.CollectionID, DestinationCollection: r.Fabric.CollectionID, VLAN: port.VLAN, VRF: vrf, Evidence: slices.Concat(observed.Evidence, overlay.Evidence), Device: port.Mgmt, Interface: port.Interface, Basis: "matching_observed_mac_port_vlan_and_routing_instance"})
 }
 
-func (r *pathReport) joinWireless(record associations.Report, location access.Location) bool {
+func (r *pathReport) joinWireless(record wireless.AssociationReport, location access.Location) bool {
 	port, ok := location.Attachment()
-	if !ok || !port.Up || len(record.Candidates) != 1 {
+	if !ok || !port.Up || len(record.Candidates) != 1 || !completeControllers(record) {
 		return false
 	}
 	c := record.Candidates[0]
@@ -156,8 +176,13 @@ func (r *pathReport) joinWireless(record associations.Report, location access.Lo
 		return false
 	}
 	st := c.Stations[0]
-	if st.MAC.IsZero() || st.MAC.String() != location.MAC.String() || st.VLAN == 0 || st.VLAN != port.VLAN {
+	if st.SessionGap != "" || len(st.Sessions) > 1 || st.MAC.IsZero() || st.MAC.String() != location.MAC.String() || st.VLAN == 0 || st.VLAN != port.VLAN {
 		return false
+	}
+	for _, session := range st.Sessions {
+		if !matchesStation(c, st, session) || session.AuthorizedVLAN != 0 && session.AuthorizedVLAN != st.VLAN || !contemporaneous(session.ObservedAt, c.ObservedAt, port.ObservedAt, port.RoleObservedAt) {
+			return false
+		}
 	}
 	peer, unique := location.AccessPeer()
 	observed, identified := r.switchMember(port.Mgmt)
@@ -166,4 +191,9 @@ func (r *pathReport) joinWireless(record associations.Report, location access.Lo
 	}
 	r.Junctions = append(r.Junctions, pathJunction{Endpoint: record.Subject, Source: "wireless", Destination: "swtele", SourceCollection: record.CollectionID, DestinationCollection: r.SWTele.CollectionID, VLAN: port.VLAN, Evidence: append(slices.Clone(observed.Evidence), c.ObservationID), Device: port.Mgmt, Interface: port.Interface, Basis: "station_mac_vlan_and_advertised_ap"})
 	return true
+}
+
+func matchesStation(c wireless.AssociationCandidate, st wireless.AssociatedStation, s wireless.AuthSession) bool {
+	return s.MAC == st.MAC && !st.MAC.IsZero() && s.ObservationID != "" && contemporaneous(c.ObservedAt, s.ObservedAt) &&
+		(s.APName == "" || strings.EqualFold(s.APName, c.AP)) && (s.SSID == "" || st.SSID == "" || s.SSID == st.SSID)
 }

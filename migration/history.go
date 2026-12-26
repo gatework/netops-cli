@@ -25,7 +25,9 @@ const historyDeviceMapping = "CREATE TABLE migration_swtele_devices(model_id TEX
 func projectHistory(ctx context.Context, db *store.DB) error {
 	return db.Write(ctx, func(tx *sql.Tx) error {
 		var present bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hist_batch')").Scan(&present); err != nil || !present {
+		const hasHistory = `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+			AND name IN ('hist_batch','history_schema','ledger_history'))`
+		if err := tx.QueryRowContext(ctx, hasHistory).Scan(&present); err != nil || !present {
 			return err
 		}
 		if err := history.InstallArchiveSchema(ctx, tx); err != nil {

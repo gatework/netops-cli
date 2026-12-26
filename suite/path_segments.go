@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gatework/fabric/topology"
+	fabric "github.com/gatework/fabric/operator"
 	access "github.com/gatework/swtele/locate"
 	"github.com/gatework/swtele/path"
 )
@@ -136,8 +136,8 @@ func (r *pathReport) fabricSegments() []pathSegment {
 		}
 	}
 	t := r.Fabric.Trace
-	s := pathSegment{Module: "fabric", Collection: r.Fabric.CollectionID, Branch: "source_to_destination", Kind: "fabric_forwarding", Device: t.From.Switch, Interface: t.From.Port, NextHop: t.To.Switch, VRF: t.From.VRF, Basis: "inferred", Reason: t.Mode.String()}
-	if len(t.Hops) == 0 || t.Verdict == topology.VerdictUnknown {
+	s := pathSegment{Module: "fabric", Collection: r.Fabric.CollectionID, Branch: "source_to_destination", Kind: "fabric_forwarding", Device: t.From.Switch, Interface: t.From.Port, NextHop: t.To.Switch, VRF: t.From.VRF, Basis: "inferred", Reason: t.Mode}
+	if len(t.Hops) == 0 || t.Verdict == fabric.PathVerdictUnknown {
 		s.Basis, s.Reason = "missing", "forwarding_unconfirmed"
 	}
 	if t.Break != nil {

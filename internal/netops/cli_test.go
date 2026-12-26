@@ -25,7 +25,7 @@ func TestSharedSettingsAndFormat(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"explicit", []string{"--settings", path, "settings", "show", "--format", "json"}, filepath.Join(home, "chosen")},
+		{"explicit", []string{"--settings", path, "settings", "show", "--format", "json"}, filepath.Join(home, "chosen", "v1")},
 		{"discovery disabled", []string{"settings", "show", "--no-settings", "--json"}, filepath.Join((bootstrap.Env{Home: home, App: "netops"}).ToolDir("default"), "runs")},
 		{"global JSON", []string{"--json", "settings", "show", "--no-settings"}, filepath.Join((bootstrap.Env{Home: home, App: "netops"}).ToolDir("default"), "runs")},
 	} {

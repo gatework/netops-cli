@@ -54,6 +54,7 @@ func locate(ctx context.Context, in input) (input, error) {
 		}
 		q.cutoff = time.Now().Add(-ttl)
 	}
+	ctx = store.WithPrivateEnvironment(ctx, name)
 	err = store.Read(ctx, path, func(db *sql.DB) error { return q.read(ctx, db) })
 	if errors.Is(err, fs.ErrNotExist) {
 		q.doc.gap("environment_missing")

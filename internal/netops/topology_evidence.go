@@ -10,14 +10,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/describe"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/neighbor"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/snapshot"
 )
@@ -71,13 +70,13 @@ func matchesCapture(c capture.Capture, d device.Device) bool {
 
 func topologyCommands(d device.Device, dim evidence.Dimension) []string {
 	if dim == "neighbors" {
-		p, ok := neighbor.Lookup(d.Platform)
+		p, ok := profiles.Neighbor(d.Platform)
 		if !ok {
 			return nil
 		}
 		return []string{p.Command}
 	}
-	p, err := describe.Lookup(d.Platform)
+	p, err := profiles.Description(d.Platform)
 	if err != nil {
 		return nil
 	}

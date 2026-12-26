@@ -34,16 +34,12 @@ type scriptResult struct {
 
 func scriptPath(d device.Device) string { return "scripts/" + store.Name(d.ID) + ".json" }
 
-func scriptConfig(ctx context.Context, s ops.Session) (string, error) {
-	cfg, ok := s.(ops.ConfigReader)
-	if !ok {
-		return "", failure.New(failure.CodeUnsupported, "deploy: configuration readback")
+func scriptConfig(ctx context.Context, s ops.Session, dev device.Device) (string, error) {
+	body, raw, err := ops.CaptureConfig(ctx, s)
+	if _, err = ops.BindCapture(dev, raw, err); err != nil {
+		return "", err
 	}
-	body, err := cfg.Config(ctx)
-	if err == nil && body == "" {
-		err = failure.New(failure.CodeIncomplete, "deploy: empty configuration")
-	}
-	return body, err
+	return body, nil
 }
 
 func (r Runtime) deploy(ctx context.Context, p reviewedPlan, d ops.Dialer, j *journal.Attempt, locks *lease.Manager, st *store.Store, result *runResult) error {
@@ -78,6 +74,9 @@ func (r Runtime) deploy(ctx context.Context, p reviewedPlan, d ops.Dialer, j *jo
 	defer cancel()
 	for _, item := range rep.Results {
 		v := item.Value
+		if v.Pending != nil || v.Accepted > 0 || v.Saved {
+			r.delivery.Sent(j.ID)
+		}
 		if v.Device.ID != "" {
 			result.Scripts = append(result.Scripts, v)
 		}
@@ -108,60 +107,110 @@ func (r Runtime) deployDevice(ctx context.Context, dev device.Device, p reviewed
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, locks.Release(ctx, set)) }()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+		defer cancel()
+		err = errors.Join(err, locks.Release(cleanup, set))
+	}()
+	plan := reviewedScript{dev: dev, baseline: p.Baselines[dev.ID], digest: evidence.Digest(j.Plan), commands: scriptCommands(p, dev)}
+	a, err := apply.Begin(ctx, apply.Request[string]{Plan: plan, Journal: j.Execution(j.Plan, dev.ID), Mode: apply.ModeExecute, Now: r.Now})
+	if err != nil {
+		return err
+	}
+	stage := apply.StageOpen
 	op, closeErr := d.Open(ctx, dev, func(ctx context.Context, s ops.Session) error {
-		if expected, ok := p.Baselines[dev.ID]; ok {
-			body, err := scriptConfig(ctx, s)
-			if err != nil {
+		stage = apply.StagePrecheck
+		sess := &scriptSession{Session: s, dev: dev, save: p.Save}
+		if _, err := a.Execute(ctx, sess); err != nil {
+			return err
+		}
+		if p.Save {
+			stage = apply.StageSave
+			if err := a.Save(ctx, sess.saver.Save); err != nil {
 				return err
 			}
-			if expected != evidence.DigestString(body) {
-				return errors.New("netops: device configuration differs from reviewed baseline")
-			}
-		} else if operator.ManagedActor(ctx) != "" {
-			return errors.New("netops: missing managed configuration baseline")
+			v.Saved = true
 		}
-		return v.send(ctx, s, p, st, r)
+		if p.Backup {
+			stage = apply.StageJournal
+			pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+			defer cancel()
+			receipt, err := backup.Save(pc, st, dev, []byte(sess.body), r.Now(), cache.SourceCollected)
+			v.Backup = &receipt
+			return err
+		}
+		return nil
 	})
-	return errors.Join(op, closeErr)
+	rec, err := a.Finalize(ctx, stage, op, closeErr)
+	v.Accepted, v.Pending, v.Observed = rec.Acked, rec.Pending, rec.Observed
+	return err
 }
 
-func (v *scriptResult) send(ctx context.Context, s ops.Session, p reviewedPlan, st *store.Store, r Runtime) error {
-	for i, line := range scriptsFor(p.Scripts, v.Device.Platform) {
-		v.Pending = &i
-		if _, e := st.WriteJSON(ctx, scriptPath(v.Device), v); e != nil {
-			v.Pending = nil
-			return e
-		}
-		if e := s.Write(ctx, change.Command{Text: line, Sensitive: true}); e != nil {
-			if failure.Primary(e) == failure.CodeRejected {
-				v.Pending = nil
-			}
-			return e
-		}
-		v.Pending = nil
-		v.Accepted++
-		if _, e := st.WriteJSON(ctx, scriptPath(v.Device), v); e != nil {
-			return e
+// reviewedScript executes an opaque, digest-bound command list. Verification
+// records the observed running configuration for subsequent exact comparison.
+type reviewedScript struct {
+	dev              device.Device
+	baseline, digest evidence.Digest
+	commands         []change.Command
+}
+
+func (p reviewedScript) Meta() change.Meta                { return change.Meta{ID: string(p.digest)} }
+func (p reviewedScript) Target() device.Device            { return p.dev.Clone() }
+func (p reviewedScript) Baseline() evidence.Digest        { return p.baseline }
+func (p reviewedScript) Digest() (evidence.Digest, error) { return p.digest, nil }
+func (p reviewedScript) Commands() []change.Command       { return p.commands }
+func (p reviewedScript) Precheck(before string) (change.Readiness, error) {
+	if evidence.DigestString(before) != p.baseline {
+		return 0, change.ErrDrifted
+	}
+	return change.Ready, nil
+}
+func (p reviewedScript) Verify(_, after string) (evidence.Digest, error) {
+	if after == "" {
+		return "", change.ErrUnverified
+	}
+	return evidence.DigestString(after), nil
+}
+
+func scriptCommands(p reviewedPlan, dev device.Device) []change.Command {
+	commands := change.Commands(scriptsFor(p.Scripts, dev.Platform)...)
+	for i := range commands {
+		commands[i].Sensitive = true
+	}
+	return commands
+}
+
+type scriptSession struct {
+	ops.Session
+	dev    device.Device
+	save   bool
+	saver  ops.Saver
+	writer ops.Writer
+	body   string
+}
+
+func (s *scriptSession) Read(ctx context.Context) (string, error) {
+	text, err := scriptConfig(ctx, s.Session, s.dev)
+	s.body = text
+	return text, err
+}
+func (s *scriptSession) PrepareWrites(ctx context.Context, commands []change.Command) error {
+	if pf, ok := s.Session.(ops.Preflighter); ok {
+		if err := pf.Preflight(ctx, commands, "", s.save); err != nil {
+			return err
 		}
 	}
-	if p.Save {
-		if e := s.Save(ctx); e != nil {
-			return e
+	var ok bool
+	if s.writer, ok = s.Session.(ops.Writer); !ok {
+		return failure.New(failure.CodeUnsupported, "write")
+	}
+	if s.save {
+		if s.saver, ok = s.Session.(ops.Saver); !ok {
+			return failure.New(failure.CodeUnsupported, "save")
 		}
-		v.Saved = true
-	}
-	body, e := scriptConfig(ctx, s)
-	if e != nil {
-		return e
-	}
-	v.Observed = evidence.DigestString(body)
-	if p.Backup {
-		pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
-		defer cancel()
-		rec, e := backup.Save(pc, st, v.Device, []byte(body), r.Now(), cache.SourceCollected)
-		v.Backup = &rec
-		return e
 	}
 	return nil
+}
+func (s *scriptSession) Write(ctx context.Context, cmd change.Command) error {
+	return s.writer.Write(ctx, cmd)
 }
