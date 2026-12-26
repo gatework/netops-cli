@@ -13,7 +13,7 @@ import (
 	"github.com/gatework/netops/operator"
 )
 
-// The evidence command deliberately accepts only the four provider operations.
+// The evidence command deliberately accepts only evidence provider operations.
 // It cannot invoke arbitrary catalog entries, handoffs, plans or device changes.
 func evidenceRoute(op operator.Operation) bool {
 	module, action, _ := strings.Cut(op.ID, ".")
@@ -23,6 +23,8 @@ func evidenceRoute(op operator.Operation) bool {
 	switch action {
 	case "collections", "members", "model":
 		return op.Effect == "read"
+	case "reproject":
+		return op.Effect == "read" && (module == "fabric" || module == "wireless")
 	case "refresh":
 		return op.Effect == "collect"
 	}
@@ -31,7 +33,7 @@ func evidenceRoute(op operator.Operation) bool {
 
 func evidenceCommand() *cobra.Command {
 	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查看采集批次、成员和模型，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
-		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence fabric.refresh --select id=leaf-a",
+		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence wireless.reproject --collection-id ID --device-key KEY\n  netops evidence fabric.refresh --select id=leaf-a",
 		RunE:    runEvidence}
 	f := c.Flags()
 	f.String("collection-id", "", "固定采集批次")
@@ -49,7 +51,7 @@ func evidenceCommand() *cobra.Command {
 func runEvidence(c *cobra.Command, args []string) error {
 	op, err := lookup(followUpOperations(), args[0])
 	if err != nil || !evidenceRoute(op) {
-		return fmt.Errorf("%w: 仅支持业务模块的 collections、members、model 和 refresh", ncli.ErrUsage)
+		return fmt.Errorf("%w: 仅支持业务模块的 collections、members、model、reproject 和 refresh", ncli.ErrUsage)
 	}
 	ncli.SetResultSchema(c, op.ID+".v1")
 	registry, err := operator.NewRegistry([]operator.Operation{op})

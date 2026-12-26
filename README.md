@@ -30,6 +30,19 @@ netops evidence fabric.model --environment lab --collection-id ID --device-key K
 
 使用 `--before` 传递批次页的 `next_before`，成员与模型使用 `--offset` 传递 `next_offset`。查询不会访问设备。只有明确执行 `netops evidence fabric.refresh --environment lab --select id=leaf-a` 才会为所选目标新建批次。所有域均可额外传 `--exclude`。复查先前结果时保留原 ID。旧数据缺少逐命令证明时返回 `receipt_unverified`，不会假定当时采集成功。
 
+### 只在本次查询重建
+
+```sh
+netops evidence fabric.reproject --environment lab --collection-id ID --device-key KEY --table segments --json
+netops evidence wireless.reproject --environment lab --collection-id ID --device-key KEY --table aps --json
+```
+
+先从相应领域的成员页取得同一批次的键。Fabric 支持 `segments`、`bindings`、`peers`，无线支持 `bindings`、`aps`。每组首项为默认表。保留 `result.parser_version`、`result.observations`、`issues` 与查询参数。继续翻页时仍用 `.reproject` 和同一批次。重建只读原始回执，不覆盖旧投影，也不会自动补采。
+
+### 显式启用服务限额
+
+例如 `GATEWORK_SERVICE_LIMITS=1 netops evidence fabric.refresh --environment lab --select id=leaf-a`。命令和嵌套操作共用 5 分钟时限、总计 16 个连接、每地址 2 个连接。采集原文每地址 128 MiB、单次请求 256 MiB，操作注册表的编码结果累计 32 MiB。直接向终端写出的普通 CLI 文本不经过注册表。命令默认沿用原有的设备超时和单条输出限制。
+
 ## 固定批次诊断
 
 ```sh

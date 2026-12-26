@@ -58,6 +58,7 @@ func TestEvidenceCommandParity(t *testing.T) {
 		t.Fatalf("inconsistent CLI %s vs %s", got, want)
 	}
 	run(0, "evidence", "fabric.collections", "--limit", "1")
+	run(1, "evidence", "fabric.reproject", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	run(1, "evidence", "fabric.model", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	for _, args := range [][]string{{"fabric.refresh"}, {"fabric.collect"}, {"fabric.change.apply"}, {"fabric.members", "--collection-id", "first", "--select", "site=lab"}, {"baseline.model", "--device-key", "d"}} {
 		run(2, append([]string{"evidence"}, args...)...)
