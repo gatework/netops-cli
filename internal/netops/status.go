@@ -55,7 +55,7 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		r.collectionRoot = bootstrap.ResolvePath(root, ".", r.Home)
+		r.collectionRoot = bootstrap.VersionedDir(bootstrap.ResolvePath(root, ".", r.Home))
 		s, path, err := r.load(ctx, *base)
 		if err != nil {
 			return err
@@ -150,14 +150,14 @@ func (row *coverageRow) sharedCoverage(ctx context.Context, d device.Device, fle
 	if st, ok, err := fleet.Status(ctx, d.Mgmt); err != nil {
 		return err
 	} else if ok {
-		row.Attempt = &st
+		row.Attempt = cache.StatusForReport(&st)
 	}
 	if configs != nil {
 		head, st, err := configs.Status(ctx, store.DeviceKey(d, d.Labels["view"]))
 		if err != nil && !errors.Is(err, archive.ErrNotFound) {
 			return err
 		}
-		row.Configuration, row.ConfigurationAttempt = head, st
+		row.Configuration, row.ConfigurationAttempt = head, cache.StatusForReport(st)
 	}
 	row.Covered = row.Covered || row.Answers > 0 || row.Configuration != nil
 	return nil
@@ -210,6 +210,7 @@ func (r Runtime) observations(ctx context.Context, runs string, sel device.Selec
 			}
 			if match {
 				rec.Device = dev
+				rec.Device.Labels = nil
 				status.Runtime = append(status.Runtime, rec)
 			}
 		}

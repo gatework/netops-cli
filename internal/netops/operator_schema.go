@@ -1,6 +1,9 @@
 package netops
 
 import (
+	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,10 +56,10 @@ func ResultVariants(schemas ...map[string]any) map[string]any {
 	for i, schema := range schemas {
 		prefix := "v" + strconv.Itoa(i) + "_"
 		fields, _ := schema["properties"].(map[string]any)
-		variants = append(variants, qualifyRefs(fields["result"], prefix))
+		variants = append(variants, cloneSchemaValue(fields["result"], prefix))
 		source, _ := schema["$defs"].(map[string]any)
 		for name, def := range source {
-			defs[prefix+name] = qualifyRefs(def, prefix)
+			defs[prefix+name] = cloneSchemaValue(def, prefix)
 		}
 	}
 	result := map[string]any{"anyOf": variants}
@@ -66,28 +69,53 @@ func ResultVariants(schemas ...map[string]any) map[string]any {
 	return operator.WithResultSchema(result)
 }
 
-func qualifyRefs(value any, prefix string) any {
+// cloneSchema preserves concrete argument types such as []string. A variant
+// prefix qualifies local references when composing several providers.
+func cloneSchema(fields map[string]any, prefix string) map[string]any {
+	clone := maps.Clone(fields)
+	for name, child := range fields {
+		if ref, ok := child.(string); prefix != "" && ok && name == "$ref" && strings.HasPrefix(ref, "#/$defs/") {
+			clone[name] = "#/$defs/" + prefix + strings.TrimPrefix(ref, "#/$defs/")
+			continue
+		}
+		clone[name] = cloneSchemaValue(child, prefix)
+	}
+	return clone
+}
+
+func cloneSchemaValue(value any, prefix string) any {
 	switch v := value.(type) {
 	case map[string]any:
-		clone := make(map[string]any, len(v))
-		for name, child := range v {
-			if ref, ok := child.(string); ok && name == "$ref" && strings.HasPrefix(ref, "#/$defs/") {
-				clone[name] = "#/$defs/" + prefix + strings.TrimPrefix(ref, "#/$defs/")
-			} else {
-				clone[name] = qualifyRefs(child, prefix)
-			}
-		}
-		return clone
+		return cloneSchema(v, prefix)
 	case []any:
-		clone := make([]any, len(v))
+		clone := slices.Clone(v)
 		for i, child := range v {
-			clone[i] = qualifyRefs(child, prefix)
+			clone[i] = cloneSchemaValue(child, prefix)
 		}
 		return clone
+	case []map[string]any:
+		clone := slices.Clone(v)
+		for i, child := range v {
+			clone[i] = cloneSchema(child, prefix)
+		}
+		return clone
+	case []string:
+		return slices.Clone(v)
+	case json.RawMessage:
+		return slices.Clone(v)
 	default:
 		return value
 	}
 }
 
-// OperationResultSchema returns the public result of a built-in executable task.
-func OperationResultSchema(id string) map[string]any { return resultTypes()[id] }
+// OperationResultSchema returns a private copy of a built-in task's result contract.
+func OperationResultSchema(id string) map[string]any { return cloneSchema(resultTypes()[id], "") }
+
+// CloneOperation copies the public descriptor while retaining its bound handler.
+func CloneOperation(op operator.Operation) operator.Operation {
+	op.Route = slices.Clone(op.Route)
+	op.Aliases = slices.Clone(op.Aliases)
+	op.InputSchema = cloneSchema(op.InputSchema, "")
+	op.OutputSchema = cloneSchema(op.OutputSchema, "")
+	return op
+}

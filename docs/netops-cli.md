@@ -49,7 +49,7 @@ environments:
     runtime_ttl: 2h
 ```
 
-环境数据库的默认位置为 `~/.local/share/gatework/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
+环境数据库的默认位置为 `~/.local/share/gatework/v1/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
 
 ```sh
 netops migrate --dry-run --environment default
@@ -89,7 +89,7 @@ bin/netops snapshot list --environment lab
 bin/netops snapshot show "$SNAPSHOT" --environment lab
 bin/netops topology discover --environment lab --offline
 bin/netops topology discover --environment lab --collect --max-age 10m
-bin/netops change --plan --kind deploy --environment lab --script-for h3c=ntp.txt --save --backup
+bin/netops change --plan --kind deploy --environment lab --snapshot "$SNAPSHOT_ID" --script-for h3c=ntp.txt --save --backup
 bin/netops change --plan --kind topology --environment lab --snapshot "$SNAPSHOT"
 bin/netops change --show "$PLAN" --environment lab
 bin/netops change --apply "$PLAN" --confirm "$PLAN" --environment lab
@@ -113,7 +113,7 @@ bin/netops cache status --exclude 'site=hq role=lab'
 
 `collect --command` 和 `collect --commands-file` 采集运行态回显，全部目标平台的命令必须
 通过驱动只读判断才会打开会话。`change --plan --kind deploy` 必须提供 `--script` 或
-`--script-for 平台=文件`。空行与 `#` 注释忽略，其余按设备 CLI 原样发送，
+`--script-for 平台=文件`。执行时要求计划绑定 `--snapshot ID` 中每台目标的配置摘要。缺少基线的计划仅供预览。现场配置变动会阻止发送。通用脚本只能记录下发确认与回读配置摘要，业务效果由操作者另行核实。空行与 `#` 注释忽略，其余按设备 CLI 原样发送，
 没有本地 shell 解释。平台脚本优先于通用脚本。保存与备份按顺序进行，单设备阶段
 失败后停止。`--stop-after-failures` 达到阈值后阻止新设备启动，已启动设备继续。
 未启动的设备在逐台结果和批次汇总中均记为 `skipped`。脚本记录已接受数量与保存回执。
@@ -139,20 +139,20 @@ bin/netops cache status --exclude 'site=hq role=lab'
 
 发现顺序为 `--settings`、`NETOPS_CONFIG`、启动目录 `netops.yml`、
 `~/.gatework/netops.yml`。只加载一个文件。公开设置按参数、进程环境、工具 YAML、环境配置、默认值的优先级解析。YAML 路径相对配置文件，参数路径相对启动目录。初始化不覆盖现有文件。
-设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework`，可分别用
+设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework/v1`，可分别用
 `GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 覆盖。工具设置可只包含 `environment: operator-network`。
 它引用 `environments/operator-network.yml` 中的清单、SSH 设置和凭据文件。`--environment` 优先于
 `GATEWORK_ENVIRONMENT` 和工具设置的环境名。清单路径相对声明它的 YAML 解析。
 
 环境的 `cache/` 存可刷新证据，`snapshots/` 存固定证据集，`tools/netops/` 存本工具的采集批次和变更记录。
 `collect` 默认备份运行配置，`latest/backup` 链接到带持久回执的批次，`runs/` 保存逐台报告。
-指定 `--command` 后采集只读运行回显。`--collection-dir` 可指定本次采集和批次的位置。
+指定 `--command` 后采集只读运行回显。`--collection-dir DIR` 将本次采集和批次写到 `DIR/v1`。自定义数据根也按版本隔离，旧记录留给旧版本查看。
 
 
 凭据文件查找顺序为 `--env-file`、环境配置的 `env_file`、与设置同名的 `.env`（如
 `~/.gatework/netops.env`）、配置目录中的 `.env`。进程环境覆盖凭据文件。
 凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
-Netdisco 使用来源身份定位缓存。设备采集支持在凭据文件中设置 `EXPECT_RECORD_*` 控制会话录像。
+Netdisco 使用来源身份定位缓存。会话录像默认关闭，在凭据文件中设置 `EXPECT_RECORD=on` 可为支持录像的采集显式开启。
 
 `--settings FILE` 选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`settings validate` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
 并显示本次选中的目标。

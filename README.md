@@ -7,6 +7,7 @@
 ## 常用查询
 
 ```sh
+netops diagnose 192.0.2.20 --select site=hq --json
 netops locate 192.0.2.20 --json
 netops path 192.0.2.20 198.51.100.8 --select site=hq --json
 netops check --select site=hq --json
@@ -16,6 +17,39 @@ netops export -o observations.sqlite
 
 定位与巡检读取当前环境的本地证据。按采集 ID 复核时加 `--collection ID`，读取下一页时加 `--offset N`。
 
+## 按批次查看证据
+
+`netops evidence` 与 MCP 使用相同的操作、权限效果、返回 schema 和分页。命令行参数名用连字符，JSON 字段用下划线。支持 swtele、fabric、wireless、baseline。默认输出缩进 JSON，`--json` 输出单行。下面的 ID 和设备键从上一步结果取得。
+
+```sh
+netops evidence fabric.collections --environment lab --limit 5 --json
+netops evidence fabric.members --environment lab --collection-id ID --json
+netops describe fabric.model --json
+netops evidence fabric.model --environment lab --collection-id ID --device-key KEY --table nve_vnis --json
+```
+
+使用 `--before` 传递批次页的 `next_before`，成员与模型使用 `--offset` 传递 `next_offset`。查询不会访问设备。只有明确执行 `netops evidence fabric.refresh --environment lab --select id=leaf-a` 才会为所选目标新建批次。所有域均可额外传 `--exclude`。复查先前结果时保留原 ID。旧数据缺少逐命令证明时返回 `receipt_unverified`，不会假定当时采集成功。
+
+## 固定批次诊断
+
+```sh
+netops diagnose 192.0.2.20 --environment lab --to 198.51.100.8 --json
+netops diagnose 02:00:5e:10:00:01 --collection wireless=W1 --collection swtele=S1 --collection baseline=B1
+netops diagnose 192.0.2.20 --collect --select site=hq --exclude role=lab --json
+netops compare baseline B1 B2 --environment lab --json
+netops compare wireless W1 W2 --environment lab
+```
+
+把示例中的批次 ID 替换为 `result.collections` 返回的值。默认只读本地环境库，按模块一次性选定批次。指定任意 `--collection 模块=ID` 后只重放列出的来源，缺失时不回退。复查时保留原环境、筛选条件、目标和 VRF。显式历史查询检查观测之间的时间差，不按今天的时钟把历史判为过期。
+
+诊断分别给出关联、授权 VLAN、交换机接入、配置基线和可选的转发分支。无线与有线衔接需要唯一终端、同一 MAC 和 VLAN、可验证 AP 邻居以及 30 分钟内的观测。授权会话必须有独立回执。基线只关联同一设备和匹配接口的 NAC、AAA 规则。存在转发表项不能证明实际报文已送达。
+
+`result.steps` 的 `basis` 区分观测、推断和缺失，`result.gaps` 保留未核实事项，`evidence` 指向原始批次和观测。退出码 0 表示没有已知问题或缺口，1 表示证据不足或运行失败，2 表示参数错误，3 表示发现问题。已有问题时仍须查看缺口。默认的时效取环境 `runtime_ttl`，没有环境配置时取 24 小时。
+
+仅显式 `--collect` 才会在指定设备范围内调用需要补证的模块。须提供 `--select`，或显式提供 `--all` 覆盖 IPv4 和 IPv6 管理地址。二者互斥，均可附加 `--exclude`。补采强制请求新观测。SWTele 使用 `--native-only` 避免再次调起外部生产者。模块间可能读取同一台设备。不能同时固定批次和补采。产生补采时，JSON 同时提供 `previous_result` 和新的 `result`，原批次仍可重放。失败会记录 `collection_failed`，不会代入上次成功的 ID。
+
+`compare` 读取两个明确指定的私有评估，按设备、规则和对象输出新增、持续、恢复与不可比较项。使用 baseline 检查或 wireless 健康巡检发布的批次。仅有原始采集或公开摘要时不能比较。此命令只在本地读取对象明细。
+
 ## 本地构建
 
 设备导出使用主 `net-connector` 的厂商规程。归档 worker 的 SSH 通道由此工具管理。
@@ -24,10 +58,16 @@ netops export -o observations.sqlite
 make build
 ./bin/netops collect --select 'site=hq role=access' --exclude 'hostname=LAB-*'
 ./bin/netops cache status
-./bin/netops change --plan --kind deploy --script ntp.txt
+./bin/netops change --plan --kind deploy --snapshot "$SNAPSHOT_ID" --script ntp.txt
 ```
 
-使用并列仓库验证固定候选依赖时运行 `python3 scripts/verify-modules.py`。脚本按依赖顺序暂存候选模块，以 `GOWORK=off -mod=readonly` 独立构建九个可执行文件。使用 `--connector /path/to/net-connector` 指定连接器候选源码，`--check` 执行各仓库的完整检查，`--output /path/to/new-directory` 保留代理、日志和二进制。开发未发布的预发布版本时，`--tidy` 可按模块依赖顺序刷新候选校验和。各仓库完成 `make build` 后，`python3 scripts/check-collections.py` 会在隔离的主目录中用本地 SSH 检查采集、回放、取消和备份互通。
+构建默认关闭工作区。正式依赖未对齐时，在包含 netparse 的并列仓库中运行 `python3 scripts/verify-modules.py`。使用 `--output 新目录` 保留九个二进制，`--check` 追加各仓候选的构建、vet 和竞态测试。临时依赖图仅用于联调。旧的 `--stage`、`--tidy`、`--jobs` 和单独指定连接器路径已移除，请把候选放在同级目录。正式依赖使用 `../netops/scripts/check-consumers.sh release` 独立验证。
+
+`netops evidence` 和 `diagnose` 使用相同的套件环境。未传 `--environment` 时先取 `GATEWORK_ENVIRONMENT`，再读 `netops.yml`，最后使用 `default`。独立专业 CLI 保留自己的默认环境。跨域核查请始终携带环境和批次。没有正向设备范围的诊断不生成可执行的补采建议。
+
+聚合查询使用 `--environment`，拒绝会被忽略的 `--settings`、`--no-settings`、`--env-file`。五个网络 CLI 默认关闭操作日志。可设 `GATEWORK_LOG_LEVEL=info` 向标准错误输出 JSON 完成事件，也支持 `debug`、`warn`、`error` 和 `off`。事件只含操作名、随机请求 ID、状态、退出码和耗时等固定字段。业务输出仍写标准输出。命令已发送但回执写入失败时返回 4，先按执行 ID 复核，勿直接重试。
+
+各仓库完成 `make build` 后，`python3 scripts/check-collections.py` 会在隔离的主目录中用本地 SSH 检查采集、回放、取消和备份互通。
 
 在 `~/.gatework/netops.yml` 设置 `environment: operator-network` 即可使用该环境的共享清单、配置缓存和运行回显。配置、命令与迁移方式见
 [CLI 使用说明](docs/netops-cli.md)。

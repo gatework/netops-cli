@@ -8,13 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/operator"
 	store "github.com/gatework/netops/store/environment"
 )
 
 func TestRoutedChangeUsesReferenceOwner(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("GATEWORK_DATA_HOME", root)
+	home := t.TempDir()
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_ENVIRONMENT", "other")
 	plan, attempt := strings.Repeat("a", 64), strings.Repeat("b", 32)

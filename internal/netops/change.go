@@ -123,7 +123,7 @@ func loadPlan(ctx context.Context, root, ref string) (reviewedPlan, error) {
 	return p, nil
 }
 
-func (r Runtime) showChange(c *cobra.Command, o options, ref string) error {
+func (r Runtime) showChange(c *cobra.Command, o options, ref string) (resultErr error) {
 	s, _, err := r.load(c.Context(), o)
 	if err != nil {
 		return err
@@ -143,6 +143,7 @@ func (r Runtime) showChange(c *cobra.Command, o options, ref string) error {
 	if err != nil {
 		return err
 	}
+	defer closeAttempt(j, &resultErr)
 	if err = a.lastVerification(c.Context(), root, j); err != nil {
 		return err
 	}
@@ -305,7 +306,7 @@ func validAttemptID(id string) bool {
 	return err == nil && hex.EncodeToString(raw) == id
 }
 
-func readAttempt(ctx context.Context, root, id string) (*journal.Attempt, attemptSummary, error) {
+func readAttempt(ctx context.Context, root, id string) (out *journal.Attempt, summary attemptSummary, err error) {
 	var a attemptSummary
 	if !validAttemptID(id) {
 		return nil, a, fmt.Errorf("%w: 需要 32 位执行 ID", ncli.ErrUsage)
@@ -314,6 +315,11 @@ func readAttempt(ctx context.Context, root, id string) (*journal.Attempt, attemp
 	if err != nil {
 		return nil, a, err
 	}
+	defer func() {
+		if out == nil {
+			err = errors.Join(err, j.Close())
+		}
+	}()
 	if !evidence.Digest(j.Plan).Valid() {
 		return nil, a, errors.New("执行关联的计划摘要无效")
 	}

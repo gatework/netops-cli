@@ -179,7 +179,11 @@ func (r Runtime) transferOne(ctx context.Context, dev device.Device, d ops.Diale
 	perform := func(ctx context.Context) error {
 		op, ce := d.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
 			if o.save {
-				if err := session.Save(ctx); err != nil {
+				saver, ok := session.(ops.Saver)
+				if !ok {
+					return failure.New(failure.CodeUnsupported, "save")
+				}
+				if err := saver.Save(ctx); err != nil {
 					return err
 				}
 			}

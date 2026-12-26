@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/apply"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
@@ -123,6 +124,28 @@ func testRuntime(t *testing.T, d *fakeDialer) (Runtime, *bytes.Buffer, *bytes.Bu
 	var out, diagnostic bytes.Buffer
 	return Runtime{Home: t.TempDir(), Environ: map[string]string{}, In: strings.NewReader(""), Out: &out, Err: &diagnostic, Dialer: d, Source: inventory.Static{Records: []device.Device{testDevice("1")}}}, &out, &diagnostic
 }
+func TestBackupArchiveFailureDoesNotStartProgress(t *testing.T) {
+	t.Parallel()
+	dial := &fakeDialer{}
+	r, _, diag := testRuntime(t, dial)
+	r.Now, r.collectionRoot = time.Now, t.TempDir()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := settings{profile: &bootstrap.Environment{CacheDir: blocked}, Parallel: 1}
+	dev := testDevice("1")
+	res := runResult{Targets: []target{{Device: dev}}}
+	err = r.backup(t.Context(), []device.Device{dev}, dial, s, options{}, st, &res)
+	if err == nil || dial.opened != 0 || diag.Len() != 0 {
+		t.Fatalf("archive failure: %v, dials %d, progress %q", err, dial.opened, diag)
+	}
+}
+
 func TestBackupUsesCurrentBytesAndKeepsThemOnCloseFailure(t *testing.T) {
 	for _, closeFailure := range []bool{false, true} {
 		t.Run(map[bool]string{true: "close_failed", false: "success"}[closeFailure], func(t *testing.T) {
@@ -139,11 +162,11 @@ func TestBackupUsesCurrentBytesAndKeepsThemOnCloseFailure(t *testing.T) {
 			if strings.Join(d.s.calls, ",") != "save,config" {
 				t.Fatal(d.s.calls)
 			}
-			entries, e := os.ReadDir(filepath.Join(dir, "runs"))
+			entries, e := os.ReadDir(filepath.Join(dir, "v1", "runs"))
 			if e != nil || len(entries) != 1 {
 				t.Fatal(e, entries)
 			}
-			batch := filepath.Join(dir, "runs", entries[0].Name())
+			batch := filepath.Join(dir, "v1", "runs", entries[0].Name())
 			body, a, _, e := readArtifact(t.Context(), batch, "192.0.2.1")
 			if e != nil || string(body) != d.s.text || !a.Durable {
 				t.Fatalf("%q %+v %v", body, a, e)
@@ -237,16 +260,16 @@ func TestExecRejectsWriteBeforeDial(t *testing.T) {
 	}
 }
 func TestScriptThresholdDoesNotStartRemainingDevices(t *testing.T) {
-	d := &fakeDialer{s: &fakeSession{failWrite: true}}
+	d := &fakeDialer{s: &fakeSession{text: "hostname sw1\n", failWrite: true}}
 	r, out, _ := testRuntime(t, d)
 	r.Source = inventory.Static{Records: []device.Device{testDevice("1"), testDevice("2"), testDevice("3")}}
 	script := filepath.Join(t.TempDir(), "cmds")
 	if e := os.WriteFile(script, []byte("configure terminal\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--parallel", "1", "--stop-after-failures", "1")
+	id := issueTestPlan(t, r, out, "deploy", "--script", script, "--snapshot", scriptSnapshot(t, &r, out, d.s.text, testDevice("1"), testDevice("2"), testDevice("3")), "--parallel", "1", "--stop-after-failures", "1")
 	out.Reset()
-	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}); code != 1 {
+	if code := r.Run(t.Context(), []string{"change", "--apply", id, "--confirm", id, "--quiet", "--json"}); code != 4 {
 		t.Fatalf("%d", code)
 	}
 	if d.opened != 1 {
@@ -265,7 +288,7 @@ func TestScriptThresholdDoesNotStartRemainingDevices(t *testing.T) {
 	if counts["failed"] != 1 || counts["skipped"] != 2 || len(doc.Result.Targets) != 3 {
 		t.Fatalf("batch counts %v, targets %v", counts, doc.Result.Targets)
 	}
-	for i, status := range []string{"failed", "skipped", "skipped"} {
+	for i, status := range []string{"uncertain", "skipped", "skipped"} {
 		if doc.Result.Targets[i].Status != status {
 			t.Fatalf("target %d: got %q, want %q", i, doc.Result.Targets[i].Status, status)
 		}
@@ -349,11 +372,11 @@ func TestProgressOutputFailureLowersPersistedSuccess(t *testing.T) {
 	if code := r.Run(t.Context(), []string{"collect", "--collection-dir", dir}); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
-	entries, e := os.ReadDir(filepath.Join(dir, "runs"))
+	entries, e := os.ReadDir(filepath.Join(dir, "v1", "runs"))
 	if e != nil || len(entries) != 1 {
 		t.Fatal(e)
 	}
-	body, e := os.ReadFile(filepath.Join(dir, "runs", entries[0].Name(), "report.json"))
+	body, e := os.ReadFile(filepath.Join(dir, "v1", "runs", entries[0].Name(), "report.json"))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -378,4 +401,9 @@ func TestInvalidExclusionsStopBeforeDeploy(t *testing.T) {
 		}
 
 	}
+}
+
+func (s *fakeSession) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	text, err := s.Config(ctx)
+	return text, capture.Capture{Outputs: []capture.Output{{Command: "config", Raw: text, RecordedAt: time.Now()}}}, err
 }

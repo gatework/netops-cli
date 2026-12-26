@@ -1,0 +1,222 @@
+package suite
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	ncli "github.com/gatework/netops/cli"
+	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/term"
+)
+
+func diagnoseOperation() operator.Operation {
+	props := input{}
+	for _, key := range []string{"target", "to", "environment", "src-vrf", "dst-vrf"} {
+		props[key] = input{"type": "string", "minLength": 1, "maxLength": 128}
+	}
+	for _, key := range []string{"select", "exclude", "collection"} {
+		props[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
+	}
+	return operator.Operation{
+		ID: "netops.diagnose", Route: []string{"netops", "diagnose"}, Usage: "netops diagnose TARGET", Effect: "read",
+		Description:  "离线核对终端关联、授权 VLAN、交换机接入口、配置基线和可选目的路径",
+		InputSchema:  input{"type": "object", "properties": props, "required": []string{"target"}, "additionalProperties": false},
+		OutputSchema: taskSchema(operator.ResultSchemaFor[Diagnosis]()),
+		Invoke:       invokeDiagnosis,
+	}
+}
+
+func invokeDiagnosis(ctx context.Context, in input) (input, error) {
+	req := DiagnoseRequest{Environment: property(in, "environment"), Target: property(in, "target"), To: property(in, "to"), SourceVRF: property(in, "src-vrf"), DestinationVRF: property(in, "dst-vrf")}
+	var err error
+	for k, v := range map[string]*[]string{"select": &req.Select, "exclude": &req.Exclude, "collection": &req.Collections} {
+		if *v, err = conditions(in[k]); err != nil {
+			return nil, err
+		}
+	}
+	d, err := Diagnose(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return d.document(req), nil
+}
+
+func (d *Diagnosis) document(req DiagnoseRequest) input {
+	t := newOutcome("diagnose")
+	t.status = d.Status
+	t.evidence = d.Evidence
+	for _, gap := range d.Gaps {
+		t.gap(gap)
+	}
+	if len(req.Collections) == 0 && len(req.Select) > 0 {
+		req.Environment = d.Environment
+		for _, mod := range d.refreshDomains() {
+			if op, err := lookup(followUpOperations(), diagnosticAction(mod)); err == nil && op.Effect == "collect" {
+				t.addAction(op, req.collectionArguments(mod))
+			}
+		}
+	}
+	doc := t.document()
+	doc["result"] = *d
+	return doc
+}
+
+func collectionScope(req *DiagnoseRequest, collect, all bool) error {
+	switch {
+	case all && (!collect || len(req.Select) > 0):
+		return ncli.WithIssue(ncli.ErrUsage, "all", "constraint")
+	case collect && len(req.Collections) > 0:
+		return ncli.WithIssue(fmt.Errorf("%w: 固定采集不能同时补采", ncli.ErrUsage), "collection", "constraint")
+	case collect && !all && len(req.Select) == 0:
+		return ncli.WithIssue(fmt.Errorf("%w: 补采须指定 --select 或 --all", ncli.ErrUsage), "select", "required")
+	case all:
+		req.Select = allManagementAddresses()
+	}
+	return nil
+}
+
+func diagnoseCommand() *cobra.Command {
+	var req DiagnoseRequest
+	var collect, all bool
+	cmd := &cobra.Command{Use: "diagnose IP或MAC", Short: "诊断终端接入、认证、基线和转发路径", GroupID: "network", Args: cobra.ExactArgs(1),
+		Example: "  netops diagnose 192.0.2.10 --to 203.0.113.8\n  netops diagnose 192.0.2.10 --collection swtele=ID --collection wireless=ID\n  netops diagnose 192.0.2.10 --collect --select site=hq",
+		RunE: func(c *cobra.Command, args []string) error {
+			req.Target = args[0]
+			req.Environment, _ = c.Flags().GetString("environment")
+			if err := collectionScope(&req, collect, all); err != nil {
+				return err
+			}
+			d, err := Diagnose(c.Context(), req)
+			if err != nil {
+				return err
+			}
+			prior := d
+			refresh := collect && len(prior.refreshDomains()) != 0
+			if refresh {
+				d, err = refreshDiagnosis(c.Context(), req, d, collectEvidence)
+				if err != nil {
+					return err
+				}
+			}
+			doc := d.document(req)
+			if refresh {
+				doc["previous_result"] = prior
+			}
+			if machine(c) {
+				err = json.NewEncoder(c.OutOrStdout()).Encode(doc)
+			} else {
+				if refresh {
+					c.Println("补采前的批次")
+					for _, r := range prior.Collections {
+						c.Println(term.SingleLine("  --collection " + r.Module + "=" + r.ID))
+					}
+					c.Println("补采后的诊断")
+				}
+				err = d.render(c.OutOrStdout(), len(req.Collections) == 0)
+			}
+			if err != nil {
+				return err
+			}
+			return reportedStatus(doc)
+		}}
+	f := cmd.Flags()
+	f.StringVar(&req.To, "to", "", "目的 IP 或 MAC，增加路径核查")
+	f.StringVar(&req.SourceVRF, "src-vrf", "", "源路由实例")
+	f.StringVar(&req.DestinationVRF, "dst-vrf", "", "目的路由实例")
+	f.StringArrayVar(&req.Collections, "collection", nil, "固定 模块=采集ID，可重复，仅查询指定批次")
+	f.StringArrayVar(&req.Select, "select", nil, "限定设备范围，可重复")
+	f.StringArrayVar(&req.Exclude, "exclude", nil, "排除设备，可重复")
+	f.BoolVar(&all, "all", false, "补采整个环境，可用 --exclude 排除设备")
+	f.BoolVar(&collect, "collect", false, "只读补采有证据缺口的来源并生成新批次")
+	ncli.SetResultSchema(cmd, "netops.diagnose.v1")
+	return cmd
+}
+
+func (d *Diagnosis) render(w io.Writer, current bool) error {
+	var out strings.Builder
+	line := func(format string, values ...any) {
+		out.WriteString(term.SingleLine(fmt.Sprintf(format, values...)))
+		out.WriteByte('\n')
+	}
+	line("%s  环境 %s  %s", d.Target, d.Environment, d.Status)
+	for _, r := range d.Collections {
+		line("  --collection %s=%s", r.Module, r.ID)
+	}
+	for _, s := range d.Steps {
+		fields := []string{s.Device, s.MAC, s.AP, s.Interface, s.VRF, s.Branch, s.NextHop}
+		if !s.ObservedAt.IsZero() {
+			fields = append(fields, s.ObservedAt.Format(time.RFC3339))
+		}
+		info := strings.Join(strings.Fields(strings.Join(fields, " ")), " ")
+		if s.VLAN > 0 {
+			info += fmt.Sprintf(" VLAN %d", s.VLAN)
+		}
+		if s.AuthorizedVLAN > 0 {
+			info += fmt.Sprintf(" 授权 VLAN %d", s.AuthorizedVLAN)
+		}
+		line("%s  %s  %s  %s  %s", s.Module, s.Kind, s.Basis, s.Code, strings.TrimSpace(info))
+	}
+	for _, gap := range d.Gaps {
+		line("待核实  %s  %s", gap, explainGap(gap))
+	}
+	if current && len(d.refreshDomains()) > 0 {
+		line("建议补采  %s", strings.Join(d.refreshDomains(), ", "))
+	}
+	_, err := io.WriteString(w, out.String())
+	return err
+}
+
+func explainGap(gap string) string {
+	_, code, ok := strings.Cut(gap, ".")
+	if !ok {
+		code = gap
+	}
+	switch code {
+	case "no_endpoint_evidence":
+		return "没有能与目标对应的观测，请核对地址和设备范围"
+	case "collection_unavailable":
+		return "所选范围内没有这个批次，请核对环境和采集 ID"
+	case "collection_failed":
+		return "本轮补采失败或不完整，未用旧成功结果替代"
+	case "stale_evidence":
+		return "观测超过环境配置的有效期，不能代表当前状态"
+	case "no_association":
+		return "所选控制器未发现该终端，不能据此判定离线"
+	case "multiple_associations", "ambiguous_association", "endpoint_ambiguous":
+		return "存在多个候选，请缩小控制器或交换机范围"
+	case "ambiguous_authorization", "conflicting_authorization":
+		return "存在多个认证回执或身份信息冲突，不能确认授权 VLAN"
+	case "authorization_time_unverified":
+		return "认证回执时间缺失或与终端观测不在同一时间窗口"
+	case "authorization_unobserved", "authorization_unverified":
+		return "缺少与终端、接入点和时间匹配的认证回执"
+	case "vlan_conflict":
+		return "控制器记录的 VLAN 与授权 VLAN 不一致，请核对接入策略"
+	case "endpoint_identity_conflict":
+		return "同一地址对应的无线终端和交换机 MAC 不一致，接入口基线不能归给该终端"
+	case "uplink_unverified":
+		return "缺少同时匹配的终端 MAC、VLAN、AP 邻居或时间证据"
+	case "unbound_endpoint":
+		return "没有唯一的接入设备可用于关联基线"
+	case "time_unverified":
+		return "配置与接入观测时间无法在 30 分钟内对齐"
+	case "invalid_configuration":
+		return "配置为空或编码无效，无法核实基线结论"
+	case "assessment_unavailable", "coverage_incomplete":
+		return "缺少同设备、同对象的基线评估明细"
+	case "port_unverified", "attachment_unverified", "endpoint_unconfirmed":
+		return "转发表不足以证明唯一的有效接入口"
+	case "forwarding_unconfirmed", "forwarding_evidence_unavailable":
+		return "缺少完整的转发证据，无法确认端到端路径"
+	}
+	if strings.HasPrefix(code, "missing_") {
+		return "采集缺少该类观测"
+	}
+	return "该项证据不完整，请核对原批次的采集回执"
+}

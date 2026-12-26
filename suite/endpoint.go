@@ -17,7 +17,7 @@ import (
 // resolution is owned by the server. File operations return a CLI handoff.
 func ForEnvironment(environment, _ string) []operator.Operation {
 	var ops []operator.Operation
-	for _, op := range Operations() {
+	for _, op := range buildCatalog() {
 		if !strings.HasPrefix(op.ID, "netops.") {
 			continue
 		}
@@ -26,9 +26,10 @@ func ForEnvironment(environment, _ string) []operator.Operation {
 		}
 		ops = append(ops, boundOperation(op, environment))
 	}
-	return operator.BindManagedChange(managedAccess(ops), "netops", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
+	bound := operator.BindManagedChange(managedAccess(ops), "netops", environment, func(ctx context.Context, argv []string, out, diagnostics io.Writer) int {
 		return netops.RunOperation(netops.WithOperatorEnvironment(ctx, environment), argv, out, diagnostics)
 	})
+	return cloneOperations(bound)
 }
 
 func boundOperation(op operator.Operation, environment string) operator.Operation {

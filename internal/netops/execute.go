@@ -15,8 +15,8 @@ import (
 	ncli "github.com/gatework/netops/cli"
 	"github.com/gatework/netops/cli/cachecmd"
 
-	"github.com/gatework/expect/record"
 	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
 	sshtransport "github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/transport/telnet"
@@ -31,6 +31,7 @@ import (
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/store/recording"
 	"github.com/gatework/netops/term"
 )
 
@@ -73,7 +74,7 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		return r.files(ctx, action, o, args[0])
 	}
 	if o.directory != "" {
-		r.collectionRoot = bootstrap.ResolvePath(o.directory, ".", r.Home)
+		r.collectionRoot = bootstrap.VersionedDir(bootstrap.ResolvePath(o.directory, ".", r.Home))
 	}
 	var progressErr error
 	r.outputErr = &progressErr
@@ -353,13 +354,14 @@ func (r Runtime) dialer(s settings, env map[string]string, disableRecording bool
 		tr = d
 	}
 	opts := connector.Options{Registry: vendors.Builtin(), Credentials: credential.Env{Prefix: "NETOPS", Environ: env}, Transport: transport.Retrying{Dialer: tr, Retries: s.SSH.Retries}, Port: s.SSH.Port, Timeout: s.Timeout}
-	if disableRecording {
-		opts.Recorder = record.Disabled()
+	if !disableRecording {
+		open, err := (recording.Target{Root: r.env().DataRoot(), Home: r.Home}).Recorder(env)
+		if err != nil {
+			return nil, bootstrap.ErrConfig
+		}
+		opts.Recorder = terminal.RecordWith(open)
 	}
 	d, err := connector.NewDialerFromEnv(opts, env)
-	if errors.Is(err, record.ErrConfig) {
-		return nil, bootstrap.ErrConfig
-	}
 	if err != nil {
 		return nil, err
 	}

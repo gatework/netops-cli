@@ -5,9 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strconv"
 	"strings"
 
+	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
@@ -31,17 +31,8 @@ type topologyResult struct {
 	Plan      *change.Envelope    `json:"plan,omitempty"`
 }
 
-// Include neighbor identity: a re-cabled port invalidates its description plan.
-func topologyFingerprint(m describe.Model) evidence.Digest {
-	h := evidence.NewHasher("netops/topology/v1")
-	h.Set("descriptions", []string{string(describe.Fingerprint(m))})
-	for i, n := range m.Neighbors {
-		h.Set(strconv.Itoa(i), []string{n.LocalPort, n.System, n.Port, n.ChassisID, string(n.Protocol)})
-	}
-	return h.Sum()
-}
 func readTopology(ctx context.Context, s ops.Session, platform string) (describe.Model, error) {
-	p, e := describe.Lookup(platform)
+	p, e := profiles.Description(platform)
 	if e != nil {
 		return describe.Model{}, failure.New(failure.CodeUnsupported, "topology: profile")
 	}
@@ -52,7 +43,7 @@ func readTopology(ctx context.Context, s ops.Session, platform string) (describe
 	return p.FromCapture(ctx, c)
 }
 func neighborsFrom(ctx context.Context, c capture.Capture, platform string) ([]neighbor.Neighbor, error) {
-	p, ok := neighbor.Lookup(platform)
+	p, ok := profiles.Neighbor(platform)
 	if !ok {
 		return nil, failure.New(failure.CodeUnsupported, "topology: neighbors")
 	}
@@ -86,14 +77,18 @@ func (r Runtime) planDescription(model describe.Model, dev device.Device, policy
 	if !ok {
 		return v, nil, nil
 	}
-	profile, e := describe.Lookup(dev.Platform)
+	profile, e := profiles.Description(dev.Platform)
 	if e != nil {
 		return v, nil, e
 	}
 	if !profile.Writable() {
 		return v, nil, nil
 	}
-	p, e = change.NewPlan(change.Meta{ID: dev.ID, Author: "netops", Created: r.Now().UTC()}, dev, model, c, topologyFingerprint)
+	codec, e := change.NewCodec(describe.Fingerprint, describe.Decoder(profiles.Description))
+	if e != nil {
+		return v, nil, e
+	}
+	p, e = codec.NewPlan(change.Meta{ID: dev.ID, Author: "netops", Created: r.Now().UTC()}, dev, model, c)
 	if errors.Is(e, change.ErrSatisfied) {
 		return v, nil, nil
 	}
@@ -160,7 +155,7 @@ func settleTopologyAnalysis(ctx context.Context, result *runResult, rep batch.Re
 }
 
 func topologyModel(ctx context.Context, dev device.Device, c capture.Capture) (describe.Model, error) {
-	profile, err := describe.Lookup(dev.Platform)
+	profile, err := profiles.Description(dev.Platform)
 	if err != nil {
 		return describe.Model{}, failure.Wrap(failure.CodeUnsupported, "topology: profile", err)
 	}
@@ -171,26 +166,37 @@ func topologyModel(ctx context.Context, dev device.Device, c capture.Capture) (d
 	return model, nil
 }
 
-func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan, j *journal.Attempt, locks *lease.Manager, result *runResult) error {
-	codec, err := change.NewCodec(topologyFingerprint, describe.Decoder())
+func decodeTopologyPlan(ob topologyObservation) (*change.Plan[describe.Model], error) {
+	codec, err := change.NewCodec(describe.Fingerprint, describe.Decoder(profiles.Description))
 	if err != nil {
-		return err
+		return nil, err
 	}
+	body, err := json.Marshal(ob.Plan)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := codec.Decode(body)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesDevice(plan.Target(), ob.Device) || plan.Inverted() {
+		return nil, change.ErrInvalid
+	}
+	return plan, nil
+}
+
+func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan, j *journal.Attempt, locks *lease.Manager, result *runResult) error {
 	var ps []*change.Plan[describe.Model]
 	neighbors := make(map[string]evidence.Digest)
 	for _, ob := range p.Topology {
 		if ob.Plan == nil {
 			continue
 		}
-		body, err := json.Marshal(ob.Plan)
+		plan, err := decodeTopologyPlan(ob)
 		if err != nil {
 			return err
 		}
-		plan, err := codec.Decode(body)
-		if err != nil {
-			return err
-		}
-		neighbors[ob.Device.ID] = topologyFingerprint(describe.Model{Neighbors: ob.Neighbors})
+		neighbors[ob.Device.ID] = describe.NeighborFingerprint(ob.Neighbors)
 		ps = append(ps, plan)
 	}
 	deployed, e := ops.Deploy(ctx, ops.DeployRequest[describe.Model]{
@@ -199,7 +205,7 @@ func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan
 		Dialer: d,
 		Read: func(ctx context.Context, session ops.Session, p *change.Plan[describe.Model]) (describe.Model, error) {
 			model, err := readTopology(ctx, session, p.Target().Platform)
-			if err == nil && neighbors[p.Target().ID] != topologyFingerprint(describe.Model{Neighbors: model.Neighbors}) {
+			if err == nil && neighbors[p.Target().ID] != describe.NeighborFingerprint(model.Neighbors) {
 				err = change.ErrDrifted
 			}
 			return model, err
@@ -212,6 +218,13 @@ func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan
 		Save:     p.Save,
 		Leases:   locks, Holder: lease.Holder{Tool: "netops", Actor: operator.ManagedActor(ctx), Purpose: j.ID},
 	})
+	for _, wave := range deployed.Waves {
+		for _, o := range wave.Outcomes {
+			if o.Record.Sent() {
+				r.delivery.Sent(j.ID)
+			}
+		}
+	}
 	settleTopology(result, deployed)
 	return e
 }

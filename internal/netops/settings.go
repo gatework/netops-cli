@@ -136,6 +136,7 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
 		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
 	}
+	defaultRuns, defaultInventory := s.Directory, s.Netdisco.CacheDirectory
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
@@ -161,25 +162,7 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 			return s, path, bootstrap.ErrConfig
 		}
 	}
-	base := "."
-	if path != "" {
-		base = filepath.Dir(path)
-	}
-	for _, p := range []*string{&s.Directory, &s.Inventory, &s.SSH.KnownHosts, &s.Netdisco.CacheDirectory} {
-		*p = bootstrap.ResolvePath(*p, base, r.Home)
-	}
-	if o.directory != "" {
-		s.Directory = filepath.Join(bootstrap.ResolvePath(o.directory, ".", r.Home), "runs")
-	}
-	if o.inventory != "" {
-		s.Inventory = bootstrap.ResolvePath(o.inventory, ".", r.Home)
-	}
-	if o.server != "" {
-		s.TFTP.Server = o.server
-	}
-	if o.root != "" {
-		s.TFTP.Root = o.root
-	}
+	resolveSettingsPaths(&s, o, r.Home, path, defaultRuns, defaultInventory)
 	if profile != nil {
 		if s.Inventory != "" && filepath.Clean(s.Inventory) != filepath.Clean(profile.Inventory) {
 			return s, path, fmt.Errorf("%w: inventory 与所选环境不一致", bootstrap.ErrConfig)
@@ -191,6 +174,35 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	}
 	return s, path, s.validate()
 }
+
+func resolveSettingsPaths(s *settings, o options, home, path, defaultRuns, defaultInventory string) {
+	base := "."
+	if path != "" {
+		base = filepath.Dir(path)
+	}
+	for _, p := range []*string{&s.Directory, &s.Inventory, &s.SSH.KnownHosts, &s.Netdisco.CacheDirectory} {
+		*p = bootstrap.ResolvePath(*p, base, home)
+	}
+	if s.Directory != defaultRuns {
+		s.Directory = bootstrap.VersionedDir(s.Directory)
+	}
+	if s.Netdisco.CacheDirectory != defaultInventory {
+		s.Netdisco.CacheDirectory = bootstrap.VersionedDir(s.Netdisco.CacheDirectory)
+	}
+	if o.directory != "" {
+		s.Directory = filepath.Join(bootstrap.VersionedDir(bootstrap.ResolvePath(o.directory, ".", home)), "runs")
+	}
+	if o.inventory != "" {
+		s.Inventory = bootstrap.ResolvePath(o.inventory, ".", home)
+	}
+	if o.server != "" {
+		s.TFTP.Server = o.server
+	}
+	if o.root != "" {
+		s.TFTP.Root = o.root
+	}
+}
+
 func (r Runtime) loadCredentials(ctx context.Context, path, explicit string) (map[string]string, error) {
 	envFile := bootstrap.ResolvePath(explicit, ".", r.Home)
 	if envFile == "" && path != "" {

@@ -3,7 +3,6 @@ package suite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,7 +21,7 @@ import (
 	store "github.com/gatework/netops/store/environment"
 	switchdata "github.com/gatework/swtele"
 	swtele "github.com/gatework/swtele/operator"
-	"github.com/gatework/wireless/adapter/associations"
+	"github.com/gatework/wireless"
 )
 
 type pathRequest struct {
@@ -31,23 +30,21 @@ type pathRequest struct {
 	Pins                                           map[string]string
 }
 
-type pathCollection struct {
-	Module   string    `json:"module"`
-	ID       string    `json:"collection_id"`
-	Started  time.Time `json:"started_at"`
-	Finished time.Time `json:"finished_at"`
-}
+type pathCollection = store.Run
 
 type pathReport struct {
-	Segments    []pathSegment          `json:"segments"`
-	Source      string                 `json:"source"`
-	Destination string                 `json:"destination"`
-	Environment string                 `json:"environment"`
-	Collections []pathCollection       `json:"collections"`
-	Wireless    []associations.Report  `json:"wireless,omitempty"`
-	SWTele      *swtele.CollectionPath `json:"swtele,omitempty"`
-	Fabric      *fabric.CollectionPath `json:"fabric,omitempty"`
-	Junctions   []pathJunction         `json:"junctions"`
+	// One private, independently verified association proof per endpoint.
+	verifiedWireless []bool
+
+	Segments    []pathSegment                `json:"segments"`
+	Source      string                       `json:"source"`
+	Destination string                       `json:"destination"`
+	Environment string                       `json:"environment"`
+	Collections []pathCollection             `json:"collections"`
+	Wireless    []wireless.AssociationReport `json:"wireless,omitempty"`
+	SWTele      *swtele.CollectionPath       `json:"swtele,omitempty"`
+	Fabric      *fabric.CollectionPath       `json:"fabric,omitempty"`
+	Junctions   []pathJunction               `json:"junctions"`
 }
 
 type pathJunction struct {
@@ -135,15 +132,20 @@ func parsePath(in input) (pathRequest, error) {
 	if err != nil {
 		return q, err
 	}
-	q.Pins = make(map[string]string)
+	q.Pins, err = collectionPins(pins, pathDomains)
+	return q, err
+}
+
+func collectionPins(pins, allowed []string) (map[string]string, error) {
+	out := make(map[string]string, len(pins))
 	for _, pin := range pins {
 		mod, id, ok := strings.Cut(pin, "=")
-		if !ok || id == "" || strings.ContainsAny(id, "= \t\r\n") || q.Pins[mod] != "" || !slices.Contains([]string{"wireless", "swtele", "fabric"}, mod) {
-			return q, ncli.WithIssue(fmt.Errorf("%w: collection 形如 模块=采集ID，每个模块只指定一次", ncli.ErrUsage), "collection", "invalid_value")
+		if !ok || id == "" || strings.ContainsAny(id, "= \t\r\n") || out[mod] != "" || !slices.Contains(allowed, mod) {
+			return nil, ncli.WithIssue(fmt.Errorf("%w: collection 形如 模块=采集ID，每个模块只指定一次，可选模块 %s", ncli.ErrUsage, strings.Join(allowed, ", ")), "collection", "invalid_value")
 		}
-		q.Pins[mod] = id
+		out[mod] = id
 	}
-	return q, nil
+	return out, nil
 }
 
 var pathDomains = []string{"wireless", "swtele", "fabric"}
@@ -151,14 +153,18 @@ var pathDomains = []string{"wireless", "swtele", "fabric"}
 // Keep one whole collection per domain, so that a path never combines unrelated
 // switches from multiple runs. Compare only collections containing the scope.
 func selectPathCollections(ctx context.Context, path string, q pathRequest) (map[string]pathCollection, error) {
+	return selectCollections(ctx, path, q, pathDomains)
+}
+
+func selectCollections(ctx context.Context, path string, q pathRequest, domains []string) (map[string]pathCollection, error) {
 	refs := map[string]pathCollection{}
 	err := store.Read(ctx, path, func(db *sql.DB) error {
-		for _, module := range pathDomains {
+		for _, module := range domains {
 			id := q.Pins[module]
 			if len(q.Pins) > 0 && id == "" {
 				continue
 			}
-			ref, err := pathCollectionFor(ctx, db, module, id, q.Selector)
+			ref, err := store.SelectRun(ctx, db, module, id, q.Selector)
 			if err != nil {
 				return err
 			}
@@ -171,58 +177,6 @@ func selectPathCollections(ctx context.Context, path string, q pathRequest) (map
 	return refs, err
 }
 
-func pathCollectionFor(ctx context.Context, db *sql.DB, module, id string, sel device.Selector) (pathCollection, error) {
-	// Fixed IDs are always handed to the domain, even when no member matches.
-	// Without selectors use the covering collection index without decoding inventory.
-	query := `SELECT collection_id,started_at,finished_at,NULL FROM v1_collections
-        WHERE module=? AND (?='' OR collection_id=?) ORDER BY julianday(coalesce(nullif(finished_at,''),started_at)) DESC,finished_at DESC,collection_id LIMIT 1`
-	if !sel.Empty() && id == "" {
-		query = `SELECT c.collection_id,c.started_at,c.finished_at,coalesce(p.device_json,
-            CASE WHEN NOT EXISTS (SELECT 1 FROM v1_members n JOIN v1_collections nc USING(collection_id)
-                WHERE n.device_key=m.device_key AND n.collection_id<>m.collection_id AND
-                julianday(coalesce(nullif(nc.finished_at,''),nc.started_at))>=julianday(coalesce(nullif(c.finished_at,''),c.started_at)))
-            THEN json_object('id',d.device_id,'mgmt',d.management_address,'name',d.name,'platform',d.platform,
-                'site',d.site,'role',d.role,'vendor',d.vendor,'model',d.model,'labels',json(d.labels)) END)
-            FROM v1_collections c JOIN v1_members m USING(collection_id) JOIN v1_devices d USING(device_key)
-            LEFT JOIN private_members p USING(collection_id,device_key)
-            WHERE c.module=? AND (?='' OR c.collection_id=?) ORDER BY julianday(coalesce(nullif(c.finished_at,''),c.started_at)) DESC,c.finished_at DESC,c.collection_id,m.device_key`
-	}
-	rows, err := db.QueryContext(ctx, query, module, id, id)
-	if err != nil {
-		return pathCollection{}, fmt.Errorf("path: read collections: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		ref := pathCollection{Module: module}
-		var at, end string
-		var identity []byte
-		if err := rows.Scan(&ref.ID, &at, &end, &identity); err != nil {
-			return ref, fmt.Errorf("path: read collection: %w", err)
-		}
-		if !sel.Empty() && id == "" {
-			if identity == nil {
-				continue
-			}
-			var d device.Device
-			if err := json.Unmarshal(identity, &d); err != nil {
-				return ref, fmt.Errorf("path: decode member: %w", err)
-			}
-			if !sel.Match(d) {
-				continue
-			}
-		}
-		ref.Started, err = time.Parse(time.RFC3339Nano, at)
-		if err == nil && end != "" {
-			ref.Finished, err = time.Parse(time.RFC3339Nano, end)
-		}
-		if err != nil {
-			return ref, fmt.Errorf("path: read collection time: %w", err)
-		}
-		return ref, nil
-	}
-	return pathCollection{}, errors.Join(rows.Err())
-}
-
 func networkPath(ctx context.Context, in input) (input, error) {
 	q, err := parsePath(in)
 	if err != nil {
@@ -232,6 +186,7 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx = store.WithPrivateEnvironment(ctx, name)
 	r := pathReport{Environment: name, Source: q.Source, Destination: q.Destination, Collections: []pathCollection{}, Junctions: []pathJunction{}}
 	doc := newOutcome("path")
 	doc.schema = "netops.path.v2"
@@ -290,14 +245,22 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 	var observations []string
 	switch ref.Module {
 	case "fabric":
-		t, err := fabric.TraceCollection(ctx, path, ref.ID, q.Source, q.Destination, q.SourceVRF, q.DestinationVRF, q.Selector)
+		t, err := fabric.TraceCollection(ctx, fabric.TraceCollectionRequest{
+			DBPath: path, CollectionID: ref.ID, Selector: q.Selector,
+			Source: q.Source, Destination: q.Destination,
+			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
+		})
 		if err != nil {
 			return err
 		}
 		r.Fabric = &t
 		status, gaps, observations = t.Status, t.Issues, t.Evidence
 	case "swtele":
-		t, err := swtele.TraceCollection(ctx, path, ref.ID, q.Source, q.Destination, q.SourceVRF, q.DestinationVRF, q.Selector)
+		t, err := swtele.TraceCollection(ctx, swtele.TraceCollectionRequest{
+			DBPath: path, CollectionID: ref.ID, Selector: q.Selector,
+			Source: q.Source, Destination: q.Destination,
+			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
+		})
 		if err != nil {
 			return err
 		}

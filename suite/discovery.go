@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	domain "github.com/gatework/netops-cli/internal/netops"
 	"github.com/gatework/netops/operator"
 )
 
@@ -24,8 +25,14 @@ type catalogRow struct {
 
 type visibleOperationsKey struct{}
 
-// WithVisibleOperations restricts discovery to this caller's projected operations.
+// WithVisibleOperations snapshots the caller's descriptors for discovery.
 func WithVisibleOperations(ctx context.Context, visible []operator.Operation) context.Context {
+	return bindVisibleOperations(ctx, cloneOperations(visible))
+}
+
+// ProjectCatalog supplies an immutable request-local view. Avoid copying all
+// schema trees for a page of summary rows. describe copies any returned contracts.
+func bindVisibleOperations(ctx context.Context, visible []operator.Operation) context.Context {
 	return context.WithValue(ctx, visibleOperationsKey{}, visible)
 }
 
@@ -47,7 +54,7 @@ func catalogOperation(visible func() []operator.Operation) operator.Operation {
 			}
 			return describe(visible(), args)
 		}}
-	return op.WithCatalogScope(WithVisibleOperations)
+	return op.WithCatalogScope(bindVisibleOperations)
 }
 
 func describe(ops []operator.Operation, args input) (input, error) {
@@ -59,14 +66,14 @@ func describe(ops []operator.Operation, args input) (input, error) {
 			return nil, fmt.Errorf("%w: 具名详情与完整目录分别单独查询", operator.ErrArguments)
 		}
 		if full {
-			doc["result"] = ops
+			doc["result"] = cloneOperations(ops)
 			return doc, nil
 		}
 		item, err := lookup(ops, id)
 		if err != nil {
 			return nil, operator.ErrNotFound
 		}
-		doc["result"] = item
+		doc["result"] = domain.CloneOperation(item)
 		return doc, nil
 	}
 	limit, err := pageNumber(args, "limit", catalogPageSize, 1, 100)

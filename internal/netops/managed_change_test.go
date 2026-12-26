@@ -49,6 +49,9 @@ func TestManagedScriptUsesReviewedBaselineAndNativeReceipt(t *testing.T) {
 	if _, _, _, err := review(t.Context(), old); err == nil {
 		t.Fatal("unversioned script admitted")
 	}
+	if code := r.Run(t.Context(), []string{"change", "--apply", old, "--confirm", old}); code != 2 || d.opened != 0 {
+		t.Fatal("missing configuration baseline admitted by CLI")
+	}
 	ref := issueTestPlan(t, r, out, "deploy", "--script", script, "--snapshot", snapshot)
 	body, targets, action, err := review(t.Context(), ref)
 	if err != nil || len(targets) != 1 || action != "deploy" || !strings.Contains(body, scriptLine) || !strings.Contains(body, snapshot) || d.opened != 0 {
@@ -102,7 +105,7 @@ func TestScopedVerificationProjectsHistoricalAttempts(t *testing.T) {
 	if err := os.WriteFile(script, []byte("description approved"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ref := issueTestPlan(t, r, out, "deploy", "--script", script, "--exclude", "id=2", "--sample", "1")
+	ref := issueTestPlan(t, r, out, "deploy", "--script", script, "--snapshot", scriptSnapshot(t, &r, out, d.s.text, wanted, other, sampled), "--exclude", "id=2", "--sample", "1")
 	if code := r.Run(ctx, []string{"change", "--apply", ref, "--confirm", ref, "--json"}); code != 0 {
 		t.Fatalf("apply %d %s", code, diagnostic)
 	}
@@ -150,11 +153,7 @@ func TestScopedVerificationProjectsHistoricalAttempts(t *testing.T) {
 	admit := func(module string, dev device.Device) bool { return module == "netops" && matchesDevice(wanted, dev) }
 	deny := func(string, device.Device) bool { return false }
 	before := d.opened
-	var denied struct {
-		Result json.RawMessage
-		Issues []struct{ Code string }
-	}
-	if got := verify(deny, 1); json.Unmarshal([]byte(got), &denied) != nil || string(denied.Result) != "null" || len(denied.Issues) != 1 || denied.Issues[0].Code != "operation_failed" || d.opened != before {
+	if got := verify(deny, 1); got != "" || d.opened != before {
 		t.Fatalf("denied readback %s; dial count %d", got, d.opened)
 	}
 	got := verify(admit, 0)

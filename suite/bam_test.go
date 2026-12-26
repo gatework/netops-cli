@@ -25,6 +25,10 @@ func TestBAMOperatorRoutes(t *testing.T) {
 		var args map[string]any
 		var operand string
 		switch route.ID {
+		case "bam.host":
+			add = true
+			operand = "node.example.test"
+			args = map[string]any{"domain": operand, "view": int64(10), "target": "192.0.2.0/24"}
 		case "bam.host.add":
 			add = true
 			operand = "node.example.test"

@@ -13,6 +13,7 @@ import (
 
 	native "github.com/gatework/netops-cli/internal/netops"
 	"github.com/gatework/netops-cli/suite"
+	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/operator"
@@ -20,8 +21,9 @@ import (
 )
 
 func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("GATEWORK_DATA_HOME", root)
+	home := t.TempDir()
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_ENVIRONMENT", "wrong")
 	visible := suite.ForEnvironment("lab", t.TempDir())
@@ -100,8 +102,9 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 }
 
 func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("GATEWORK_DATA_HOME", root)
+	home := t.TempDir()
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	ac := device.Device{ID: "ac", Name: "ac", Mgmt: netip.MustParseAddr("192.0.2.4"), Platform: "h3c_wireless"}
 	start := time.Now().UTC()
@@ -158,9 +161,10 @@ func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
 }
 
 func TestNativeApplyHandoffKeepsImplicitEnvironment(t *testing.T) {
-	root := t.TempDir()
+	home := t.TempDir()
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
-	t.Setenv("GATEWORK_DATA_HOME", root)
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_ENVIRONMENT", "lab")
 	ref := strings.Repeat("a", 64)
 	if err := store.IndexChange(t.Context(), root, "lab", "fabric", ref, "", ""); err != nil {

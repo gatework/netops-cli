@@ -26,11 +26,31 @@ func domainOperations() []operator.Operation {
 	return slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wireless.Operations())
 }
 
-// Operations lists stable, individually routable operations for this build.
+// Operations lists individually routable operations for this build. Each
+// caller owns the descriptors independently of the discovery handler.
 func Operations() []operator.Operation {
+	return cloneOperations(buildCatalog())
+}
+
+func cloneOperations(ops []operator.Operation) []operator.Operation {
+	cloned := slices.Clone(ops)
+	for i, op := range ops {
+		cloned[i] = domain.CloneOperation(op)
+	}
+	return cloned
+}
+
+// buildCatalog keeps the descriptors captured by the handlers private.
+func buildCatalog() []operator.Operation {
 	ops := domainOperations()
+	for i, op := range ops {
+		if evidenceRoute(op) {
+			ops[i].Route = []string{"netops", "evidence", op.ID}
+			ops[i].Usage = strings.Join(ops[i].Route, " ")
+		}
+	}
 	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
-	ops = append(ops, pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"), network.CLIHandoff("migrate", "检查或迁移旧数据"))
+	ops = append(ops, diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"), network.CLIHandoff("migrate", "检查或迁移旧数据"))
 	routeChangeOperations(ops)
 	slices.SortFunc(ops, func(a, b operator.Operation) int { return cmp.Compare(a.ID, b.ID) })
 	return ops
@@ -209,6 +229,9 @@ func (d *taskResult) suggest(operation, env string, scope input) {
 		return
 	}
 	args := input{"environment": env}
+	if operation == "swtele.collect" && scope["native-only"] == true {
+		args["native-only"] = true
+	}
 	for _, key := range []string{"select", "exclude"} {
 		values, err := conditions(scope[key])
 		if err != nil {
@@ -217,6 +240,9 @@ func (d *taskResult) suggest(operation, env string, scope input) {
 		if len(values) > 0 {
 			args[key] = values
 		}
+	}
+	if target.Effect == "collect" && args["select"] == nil {
+		return
 	}
 	// A repeatable historical scope is only applicable to operations that
 	// accept the same collection. Live collection cannot reproduce it.
@@ -234,6 +260,10 @@ func (d *taskResult) suggest(operation, env string, scope input) {
 			args["collection"] = pin
 		}
 	}
+	d.addAction(target, args)
+}
+
+func (d *taskResult) addAction(target operator.Operation, args input) {
 	action, err := operator.NextAction(target, args)
 	if err != nil {
 		return
