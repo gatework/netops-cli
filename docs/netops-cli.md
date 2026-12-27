@@ -8,6 +8,26 @@ Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
 套件从 `bam-cli/operator` 读取操作声明。使用 `netops describe bam.host.add --json` 和 `netops describe bam.host.resume --json` 可查看参数。两项操作均为人工交接，保留域名、网段、视图、执行 ID 及用户显式传入的选项。套件不会自动申请地址、写 DNS 或部署。运维人员在原环境使用 `bam host` 预览，显式选择 `--apply` 写入并核验回执。部署另需 `--deploy`，可能一并发布其他待部署的 DNS 变更。
 
+## 无线排障
+
+v0.15.0 使用 Wireless v0.25.0 提供以下 13 项无线对象操作。用 `netops describe wireless.controller.list --json` 确认当前二进制提供该入口。可用 `netops evidence wireless.current --environment lab` 核对观测。
+
+先运行 `netops evidence wireless.controller.list --environment lab --json`，按终端维度的有效批次选取 `collection_id` 和 `device_key`。保留该次采样时间，检查最近尝试和回退标记。以下命令的变量取自查询结果。
+
+```sh
+netops evidence wireless.controller.get --environment lab --collection-id "$BATCH" --device-key "$AC"
+netops evidence wireless.client.associations --environment lab --collection-id "$BATCH" --target 192.0.2.10
+netops evidence wireless.client.diagnose --environment lab --collection-id "$BATCH" --target 192.0.2.10
+netops evidence wireless.auth.sessions --environment lab --collection-id "$BATCH" --target 02:00:5e:10:00:01
+netops evidence wireless.ap.list --environment lab --collection-id "$BATCH" --device-key "$AC"
+netops evidence wireless.client.list --environment lab --collection-id "$BATCH" --device-key "$AC" --ap-key "$AP" --radio-id 1 --weak
+netops evidence wireless.assessment.list --environment lab
+netops evidence wireless.risk.list --environment lab --collection-id "$AFTER"
+netops evidence wireless.risk.compare --environment lab --before "$BEFORE" --after "$AFTER"
+```
+
+以上查询不会联机。按 IP 诊断保留原始目标。多个 MAC 共用 IP 时不得取第一页首行当成唯一终端，认证查询需显式指定待核对的 MAC。AP 行的 `object.ap_key` 可用于 `wireless.ap.get`、`wireless.radio.list`、`wireless.bss.list`。用 `netops describe wireless.ap.get --json` 查看参数和输出。分页使用 `--limit` 和 `--offset`，每页默认 50 项，最多 100。续页沿用同一批次与筛选条件，偏移量取自 `result.next_offset`。风险对比选用两次巡检的批次，遇到不可比或缺证时保留原因。
+
 ## 交换机运行证据
 
 先使用 `netops evidence swtele.collections --environment lab --json` 选择批次，再用 `swtele.members` 携带 `--collection-id` 确认设备键。查询模型时指定 `--device-key` 和 `--table`。批次号与 SWTele 台账的 `batch` 分开保存。
