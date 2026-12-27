@@ -6,7 +6,7 @@
 
 ## 迁移到 NetOps v2
 
-v0.12.0 与六个业务模块一起升级。数据从全新的 `gatework/v2` 目录开始，旧库只用原工具查看。常用命令保留人读输出，`--json` 使用 `gatework.operation.v2`。单独保存启动配置须先用 `change --plan --kind save --snapshot ID` 生成计划，再由人工确认。见[运维说明](docs/netops-cli.md)。
+布局 v3 将配置和运行数据收在 `~/.gatework`。可设置 `GATEWORK_HOME` 整体搬迁。首次运行 `netops settings init --environment lab`。已有旧配置时先运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run`，旧库只用原工具查看。常用命令保留人读输出，`--json` 使用 `gatework.operation.v2`。单独保存启动配置须先用 `change --plan --kind save --snapshot ID` 生成计划，再由人工确认。见[运维说明](docs/netops-cli.md)。
 
 ## 常用查询
 
@@ -27,7 +27,7 @@ netops export -o observations.sqlite
 
 用 `netops change --show PLAN_DIGEST --environment lab --json` 查阅已登记的计划。Firemon 方案申请执行时，套件只返回 `requires_operator` 和所属环境，退出码为 4。运维人员应核对原始审批与设备现状，再在 Firemon CLI 填写 `CONFIRM_DIGEST`。分段审批另行填写 `--confirm-scope`。未知的操作状态按执行失败处理。
 
-netops-cli v0.12.0 使用 Firemon v0.31.0。查询、变更和工单复核升级到 v5。切换前保留原库和回执，使用原版本核实在途执行。重新导入或采集配置，并按模型 20 重建待审批计划。详见 [Firemon 接口迁移](https://github.com/gatework/firemon/blob/v0.31.0/docs/cli-json-v2.md)。
+netops-cli v0.13.0 使用 Firemon v0.32.0。查询、变更和工单复核升级到 v5。切换前保留原库和回执，使用原版本核实在途执行。重新导入或采集配置，并按模型 20 重建待审批计划。详见 [Firemon 接口迁移](https://github.com/gatework/firemon/blob/v0.32.0/docs/cli-json-v2.md)。
 
 ## 按批次查看证据
 
@@ -88,11 +88,11 @@ make build
 
 构建默认关闭工作区。正式依赖未对齐时，在包含 netparse 的并列仓库中运行 `python3 scripts/verify-modules.py`。使用 `--output 新目录` 保留九个二进制，`--check` 追加各仓候选的构建、vet 和竞态测试。临时依赖图仅用于联调。旧的 `--stage`、`--tidy`、`--jobs` 和单独指定连接器路径已移除，四库和两个入口放在同级目录。用 `GATEWORK_CONSUMERS_DIR` 指定含六个业务仓的父目录。正式验证时将它指向已迁移的真实业务仓并运行 `../netops/scripts/check-consumers.sh release`。
 
-`netops evidence` 和 `diagnose` 使用相同的套件环境。未传 `--environment` 时先取 `GATEWORK_ENVIRONMENT`，再读 `netops.yml`，最后使用 `default`。独立专业 CLI 保留自己的默认环境。跨域核查请始终携带环境和批次。没有正向设备范围的诊断不生成可执行的补采建议。
+`netops evidence` 和 `diagnose` 使用相同的套件环境。未传 `--environment` 时先取 `GATEWORK_ENVIRONMENT`，再读 `gatework.yml` 的 `default_environment`，最后使用 `default`。各专业 CLI 沿用相同顺序。跨域核查请始终携带环境和批次。没有正向设备范围的诊断不生成可执行的补采建议。
 
-聚合查询使用 `--environment`，拒绝会被忽略的 `--settings`、`--no-settings`、`--env-file`。五个网络 CLI 默认关闭操作日志。可设 `GATEWORK_LOG_LEVEL=info` 向标准错误输出 JSON 完成事件，也支持 `debug`、`warn`、`error` 和 `off`。事件只含操作名、随机请求 ID、状态、退出码和耗时等固定字段。业务输出仍写标准输出。命令已发送但回执写入失败时返回 4，先按执行 ID 复核，勿直接重试。
+聚合查询使用 `--environment`，拒绝会被忽略的 `--settings`、`--no-settings`、`--env-file`。操作日志默认关闭。可在根设置中开启 `logging.file.enabled`，按环境和模块额外写入轮转 JSONL。可设 `GATEWORK_LOG_LEVEL=info` 向标准错误输出 JSON 完成事件，也支持 `debug`、`warn`、`error` 和 `off`。事件只含操作名、随机请求 ID、状态、退出码和耗时等固定字段。业务输出仍写标准输出。命令已发送但回执写入失败时返回 4，先按执行 ID 复核，勿直接重试。
 
 各仓库完成 `make build` 后，`python3 scripts/check-collections.py` 会在隔离的主目录中用本地 SSH 检查采集、回放、取消和备份互通。
 
-在 `~/.gatework/netops.yml` 设置 `environment: operator-network` 即可使用该环境的共享清单、配置缓存和运行回显。配置、命令与迁移方式见
+共享清单和连接设置放在 `~/.gatework/environments/operator-network/config/environment.yml`。运行 `netops settings paths --purpose changes --json` 可横向核对各模块的变更目录。配置、命令与迁移方式见
 [CLI 使用说明](docs/netops-cli.md)。

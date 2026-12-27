@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -55,8 +54,8 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	if err != nil {
 		return err
 	}
-	if p.Environment != s.Environment || p.SSH != s.SSH {
-		return fmt.Errorf("%w: 环境或设备连接设置与审阅计划不同", bootstrap.ErrConfig)
+	if err = p.checkConnection(ctx, r.env(), s); err != nil {
+		return err
 	}
 	if verify {
 		p, summary, err = p.scopedVerification(ctx, summary)
@@ -67,13 +66,10 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 			return errors.Join(printAttempt(c, "verify", summary), &exitError{term.ExitUndecided})
 		}
 	}
-	if s.Inventory == "" {
+	if !r.env().Managed() && s.Inventory == "" {
 		s.Inventory = p.Inventory
 	}
-	if s.profile != nil && !o.noSettings {
-		o.envFile = cmp.Or(o.envFile, s.profile.EnvFile)
-	}
-	credentials := sync.OnceValues(func() (map[string]string, error) { return r.loadCredentials(ctx, path, o.envFile) })
+	credentials := r.commandCredentials(ctx, s, path, o)
 	s.Netdisco.CacheMode = string(inventory.CacheOnly)
 	inv, err := r.readInventory(ctx, s, credentials, changeTargets)
 	if err != nil {
@@ -98,6 +94,24 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 		return r.verifyChange(c, p, j, summary, root, d)
 	}
 	return r.applyChange(c, p, root, ref, d)
+}
+
+func (p reviewedPlan) checkConnection(ctx context.Context, e bootstrap.Env, s settings) error {
+	if p.Environment != s.Environment {
+		return bootstrap.FieldError("environment")
+	}
+	if e.Managed() {
+		current, err := s.planConnection(ctx, e)
+		if err != nil {
+			return err
+		}
+		if p.Schema == 2 && p.Inventory == current.Inventory && p.SSH == current.SSH && p.HostKeys == current.HostKeys {
+			return nil
+		}
+	} else if p.Schema == 1 && p.SSH == s.SSH {
+		return nil
+	}
+	return fmt.Errorf("%w: 清单或连接设置与审阅计划不同", bootstrap.ErrConfig)
 }
 
 func (p reviewedPlan) checkInventory(ctx context.Context, inv *device.Inventory) error {
@@ -195,7 +209,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 		return err
 	}
 	defer closeAttempt(j, &resultErr)
-	if err := environment.IndexChange(ctx, r.env().DataRoot(), p.Environment, "netops", ref, j.ID, "started"); err != nil {
+	if err := environment.IndexChange(ctx, r.env().DatabaseTarget(p.Environment), p.Environment, "netops", ref, j.ID, "started"); err != nil {
 		return err
 	}
 	st, err := store.OpenExisting(filepath.Join(root, "attempts", j.ID))
@@ -206,7 +220,15 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 	if err != nil {
 		return err
 	}
-	a := attemptSummary{ID: j.ID, Plan: ref, State: "started", Operation: "change.apply", Targets: slices.Clone(p.Targets), Directory: batchStore.Root()}
+	directory := batchStore.Root()
+	if e := r.env(); e.Managed() {
+		directory, err = filepath.Rel(e.Paths(p.Environment).Dir, directory)
+		if err != nil || !filepath.IsLocal(directory) {
+			return bootstrap.ErrConfig
+		}
+		directory = filepath.ToSlash(directory)
+	}
+	a := attemptSummary{ID: j.ID, Plan: ref, State: "started", Operation: "change.apply", Targets: slices.Clone(p.Targets), Directory: directory}
 	if _, err = st.WriteJSON(ctx, "result.json", a); err != nil {
 		return err
 	}
@@ -257,7 +279,7 @@ func (r Runtime) persistApply(ctx context.Context, name string, st, batchStore *
 	if _, err := st.WriteJSON(pc, "result.json", a); err != nil {
 		return errors.Join(reportErr, err)
 	}
-	if err := environment.IndexChange(pc, r.env().DataRoot(), name, "netops", a.Plan, a.ID, a.State); err != nil {
+	if err := environment.IndexChange(pc, r.env().DatabaseTarget(name), name, "netops", a.Plan, a.ID, a.State); err != nil {
 		a.State, a.Success = "incomplete", false
 		_, markErr := st.WriteJSON(pc, "result.json", a)
 		return errors.Join(reportErr, err, markErr)

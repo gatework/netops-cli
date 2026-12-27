@@ -55,9 +55,14 @@ type transferSettings struct {
 }
 
 func defaults(e bootstrap.Env) settings {
-	return settings{Directory: filepath.Join(e.DataDir(), "runs"), Parallel: 4, Timeout: 2 * time.Minute,
+	runs, inventoryCache := filepath.Join(e.DataDir(), "runs"), filepath.Join(e.DataDir(), "inventory")
+	if e.Managed() {
+		m := e.Paths("")
+		runs, inventoryCache = m.Batches(), filepath.Join(m.Cache(), "inventory")
+	}
+	return settings{Directory: runs, Parallel: 4, Timeout: 2 * time.Minute,
 		SSH: sshSettings{Protocol: "ssh", Policy: "strict", Retries: 1}, TFTP: transferSettings{Worker: "/usr/local/bin/tftp-archive"},
-		Netdisco: inventory.NetdiscoConfig{DBSSLMode: "verify-full", CacheMode: "prefer", CacheTTL: 72 * time.Hour, CacheDirectory: filepath.Join(e.DataDir(), "inventory")}}
+		Netdisco: inventory.NetdiscoConfig{DBSSLMode: "verify-full", CacheMode: "prefer", CacheTTL: 72 * time.Hour, CacheDirectory: inventoryCache}}
 }
 func (s settings) validate() error {
 	if s.Snapshot != "" && !evidence.Digest(s.Snapshot).Valid() {
@@ -103,7 +108,7 @@ func (r Runtime) readProfile(ctx context.Context, o options, configured string, 
 	if r.operatorEnvironment != nil && o.environment != "" && o.environment != cmp.Or(*r.operatorEnvironment, "default") {
 		return nil, bootstrap.ErrConfig
 	}
-	if o.noSettings && o.environment == "" && r.operatorEnvironment == nil {
+	if !r.env().Managed() && o.noSettings && o.environment == "" && r.operatorEnvironment == nil {
 		return nil, ctx.Err()
 	}
 	env := r.env()
@@ -129,6 +134,9 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	if err := bootstrap.DecodeYAML(document.Body, &configured); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
+	if e.Managed() && (o.directory != "" || configured.Directory != "" || configured.Netdisco.CacheDirectory != "" || e.Environ["NETOPS_DIRECTORY"] != "" || configured.Environment != "" || len(configured.Environments) > 0) {
+		return s, path, fmt.Errorf("%w: 使用 gatework.yml 选择环境，托管目录由布局决定", bootstrap.ErrConfig)
+	}
 	profile, err := r.readProfile(ctx, o, configured.Environment, document)
 	if err != nil {
 		return s, path, err
@@ -141,15 +149,7 @@ func (r Runtime) resolveDocument(o options, document bootstrap.SettingsFile, con
 	s := defaults(e)
 	path := document.Path
 	var err error
-	if profile != nil {
-		tool := e.ToolDir(profile.Name)
-		s.Directory, s.Netdisco.CacheDirectory = filepath.Join(tool, "runs"), filepath.Join(tool, "inventory")
-		s.SSH.LoginTimeout = profile.SSH.LoginTimeout
-		s.SSH.Port, s.SSH.KnownHosts, s.SSH.Jump = profile.SSH.Port, profile.SSH.KnownHosts, profile.SSH.Jump
-		s.SSH.Policy = cmp.Or(profile.SSH.HostKeyPolicy, s.SSH.Policy)
-		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
-		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
-	}
+	applyProfile(&s, e, profile)
 	s.sources = pathSources(configured, profile)
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
 		return s, path, bootstrap.ErrConfig
@@ -193,6 +193,9 @@ func (r Runtime) resolveDocument(o options, document bootstrap.SettingsFile, con
 		}
 	}
 	resolveSettingsPaths(&s, o, r.Home, path)
+	if err = validateManagedPaths(e, s); err != nil {
+		return s, path, err
+	}
 	if profile != nil {
 		if s.Inventory != "" && filepath.Clean(s.Inventory) != filepath.Clean(profile.Inventory) {
 			return s, path, fmt.Errorf("%w: inventory 与所选环境不一致", bootstrap.ErrConfig)
@@ -203,7 +206,16 @@ func (r Runtime) resolveDocument(o options, document bootstrap.SettingsFile, con
 		s.Inventory, s.Environment, s.profile = profile.Inventory, profile.Name, profile
 		s.sources["inventory"] = "environment"
 	}
-	return s, path, s.validate()
+	// Validate replace against the explicit trust path before applying the
+	// layout default. An empty path must never reach the managed SSH dialer.
+	if err = s.validate(); err != nil {
+		return s, path, err
+	}
+	if e.Managed() && s.SSH.KnownHosts == "" {
+		s.sources["ssh.known_hosts"] = "default"
+	}
+	s.SSH.KnownHosts, err = e.ManagedKnownHosts(s.SSH.KnownHosts)
+	return s, path, err
 }
 
 func resolveSettingsPaths(s *settings, o options, home, path string) {
@@ -251,7 +263,9 @@ func resolveSettingsPaths(s *settings, o options, home, path string) {
 
 func (r Runtime) loadCredentials(ctx context.Context, path, explicit string) (map[string]string, error) {
 	envFile := bootstrap.ResolvePath(explicit, ".", r.Home)
-	if envFile == "" && path != "" {
+	if e := r.env(); e.Managed() {
+		path = e.ConfigPath()
+	} else if envFile == "" && path != "" {
 		dedicated := strings.TrimSuffix(path, filepath.Ext(path)) + ".env"
 		if _, err := os.Lstat(dedicated); !errors.Is(err, fs.ErrNotExist) {
 			envFile = dedicated
@@ -265,6 +279,9 @@ func (r Runtime) loadCredentials(ctx context.Context, path, explicit string) (ma
 }
 
 func initialize(ctx context.Context, e bootstrap.Env) (string, error) {
+	if e.Managed() {
+		return initializeLayout(ctx, e)
+	}
 	path := e.ConfigPath()
 	if path == "" {
 		return "", bootstrap.ErrConfig
@@ -293,7 +310,7 @@ func initialize(ctx context.Context, e bootstrap.Env) (string, error) {
 
 func pathSources(configured settings, profile *bootstrap.Environment) map[string]string {
 	sources := map[string]string{"directory": "default", "netdisco.cache_directory": "default", "ssh.known_hosts": "default"}
-	if profile != nil && profile.SSH.KnownHosts != "" {
+	if profile != nil && profile.SSH.KnownHosts != "" && !profile.KnownHostsDefaulted() {
 		sources["ssh.known_hosts"] = "environment"
 	}
 	if configured.TFTP.Root != "" {
@@ -312,4 +329,35 @@ func pathSources(configured settings, profile *bootstrap.Environment) map[string
 		sources["ssh.known_hosts"] = "settings"
 	}
 	return sources
+}
+
+func validateManagedPaths(e bootstrap.Env, s settings) error {
+	if !e.Managed() {
+		return nil
+	}
+	if err := e.CheckConfigPath(s.Inventory); err != nil {
+		return err
+	}
+	if s.Directory != e.Paths("").Batches() || s.Netdisco.CacheDirectory != filepath.Join(e.Paths("").Cache(), "inventory") {
+		return bootstrap.ErrConfig
+	}
+	return e.CheckPath(s.Netdisco.CacheDirectory)
+}
+
+func applyProfile(s *settings, e bootstrap.Env, profile *bootstrap.Environment) {
+	if profile != nil {
+		if !e.Managed() {
+			tool := e.ToolDir(profile.Name)
+			s.Directory, s.Netdisco.CacheDirectory = filepath.Join(tool, "runs"), filepath.Join(tool, "inventory")
+		}
+		s.SSH.LoginTimeout = profile.SSH.LoginTimeout
+		s.SSH.Port, s.SSH.Jump = profile.SSH.Port, profile.SSH.Jump
+		if !profile.KnownHostsDefaulted() {
+			s.SSH.KnownHosts = profile.SSH.KnownHosts
+		}
+		s.SSH.Policy = cmp.Or(profile.SSH.HostKeyPolicy, s.SSH.Policy)
+		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
+		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
+	}
+
 }

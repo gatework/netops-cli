@@ -499,13 +499,17 @@ func (r Runtime) prepareCommand(ctx context.Context, group, action string, o *op
 			return s, nil, nil, err
 		}
 	}
-	if s.profile != nil && !o.noSettings {
+	return s, r.commandCredentials(ctx, s, path, *o), scripts, nil
+}
+
+func (r Runtime) commandCredentials(ctx context.Context, s settings, path string, o options) credentialLoader {
+	env := r.env()
+	if s.profile != nil && !env.SkipCredentialDiscovery(o.noSettings) {
 		o.envFile = cmp.Or(o.envFile, s.profile.EnvFile)
 	}
-	credentials := sync.OnceValues(func() (map[string]string, error) {
+	return sync.OnceValues(func() (map[string]string, error) {
 		return r.loadCredentials(ctx, path, o.envFile)
 	})
-	return s, credentials, scripts, nil
 }
 func (r Runtime) resolveTopologySource(ctx context.Context, s settings, o *options) error {
 	if !o.acquire {

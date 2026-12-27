@@ -122,7 +122,7 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	}
 	adapted := &backupDialer{Dialer: d, st: st}
 	if s.profile != nil {
-		adapted.shared, err = archive.Open(filepath.Join(s.profile.CacheDir, "configurations"))
+		adapted.shared, err = archive.Open(s.profile.Storage().Configurations)
 		if err != nil {
 			return err
 		}
@@ -323,7 +323,7 @@ func (r Runtime) publishBackups(ctx context.Context, st *store.Store, s settings
 		return e
 	}
 	layout := r.env()
-	if root := layout.DataRoot(); root != "" {
+	if root := layout.DatabaseTarget(layout.EnvironmentName(s.profile)); root != "" {
 		var saveErr error
 		result.CollectionID, saveErr = environment.PublishBackup(persist, root, layout.EnvironmentName(s.profile), "netops", st.Root(), started, r.Now())
 		if saveErr != nil {
@@ -335,7 +335,7 @@ func (r Runtime) publishBackups(ctx context.Context, st *store.Store, s settings
 
 func (r Runtime) publishReceipts(ctx context.Context, s settings, c environment.Collection, data ops.Refreshed, result *runResult) error {
 	layout := r.env()
-	if root := layout.DataRoot(); root != "" && len(data.Receipts) > 0 {
+	if root := layout.DatabaseTarget(layout.EnvironmentName(s.profile)); root != "" && len(data.Receipts) > 0 {
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		var saveErr error

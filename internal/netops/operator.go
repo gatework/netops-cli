@@ -39,6 +39,12 @@ func OperatorCommands() *cobra.Command {
 // RunOperation executes a validated linked invocation with caller-owned output.
 func RunOperation(ctx context.Context, args []string, out, errOut io.Writer) int {
 	r := operatorRuntime(ctx)
+	if r.operatorEnvironment == nil {
+		r.Environ = bootstrap.Environ(os.Environ())
+		if name := ncli.InvocationEnvironment(OperatorCommands, args, ""); name != "" {
+			r.Environ["GATEWORK_ENVIRONMENT"] = name
+		}
+	}
 	r.In, r.Out, r.Err = strings.NewReader(""), out, errOut
 	return r.Run(ctx, args)
 }

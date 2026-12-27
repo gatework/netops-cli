@@ -41,9 +41,13 @@ func (v settingsValidator) run(c *cobra.Command, args []string) error {
 		}
 		o.config = args[0]
 	}
-	doc, err := r.env().ReadSettings(ctx, o.config, o.noSettings)
-	if err != nil {
-		return fmt.Errorf("%w: %w", bootstrap.ErrConfig, err)
+	var doc bootstrap.SettingsFile
+	var err error
+	if !all || !r.env().Managed() {
+		doc, err = r.env().ReadSettings(ctx, o.config, o.noSettings)
+		if err != nil {
+			return fmt.Errorf("%w: %w", bootstrap.ErrConfig, err)
+		}
 	}
 	res := validationResult{Path: doc.Path, Scope: "selected"}
 	if all {
@@ -51,7 +55,16 @@ func (v settingsValidator) run(c *cobra.Command, args []string) error {
 			return fmt.Errorf("%w: 全量检查不可指定单一环境或跳过设置", ncli.ErrUsage)
 		}
 		res.Scope = "declared"
-		res.Checked, err = r.validateDeclarations(ctx, doc)
+		if r.env().Managed() {
+			if o.config != "" {
+				return ncli.ErrUsage
+			}
+			res.Scope = "managed"
+			res.Path = r.Environ["GATEWORK_HOME"]
+			res.Checked, err = r.validateEnvironments(ctx)
+		} else {
+			res.Checked, err = r.validateDeclarations(ctx, doc)
+		}
 	} else {
 		err = r.validateSelected(ctx, doc, o, &res)
 	}
@@ -61,6 +74,9 @@ func (v settingsValidator) run(c *cobra.Command, args []string) error {
 	res.Valid = true
 	if machine, _ := c.Flags().GetBool("json"); machine {
 		return ncli.WriteCommandResult(c, res, nil)
+	}
+	if all && r.env().Managed() {
+		return term.Printf(c.OutOrStdout(), "各环境公共配置及已安装模块配置有效 %s\n", strings.Join(res.Checked, "、"))
 	}
 	if all {
 		return term.Printf(c.OutOrStdout(), "设置有效 %s，已校验文件内全部环境 %s\n", term.SingleLine(doc.Path), strings.Join(res.Checked, "、"))
@@ -78,8 +94,10 @@ func (r Runtime) validateSelected(ctx context.Context, doc bootstrap.SettingsFil
 	if err != nil {
 		return err
 	}
-	if err = r.validateSource(ctx, s); err != nil {
-		return err
+	if !r.env().Managed() || s.Inventory != "" || s.Netdisco.URL != "" {
+		if err = r.validateSource(ctx, s); err != nil {
+			return err
+		}
 	}
 	res.Environment = r.env().EnvironmentName(s.profile)
 	if s.profile != nil {
