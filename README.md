@@ -62,6 +62,17 @@ netops evidence fabric.model --environment lab --collection-id ID --device-key K
 
 使用 `--before` 传递批次页的 `next_before`，成员与模型使用 `--offset` 传递 `next_offset`。查询不会访问设备。只有明确执行 `netops evidence fabric.refresh --environment lab --select id=leaf-a` 才会为所选目标新建批次。所有域均可额外传 `--exclude`。复查先前结果时保留原 ID。旧数据缺少逐命令证明时返回 `receipt_unverified`，不会假定当时采集成功。
 
+### 无线控制器与终端
+
+无线排障可以先查看当前维度，再将选定批次和设备键传给 `wireless.model`。结果按条件取交集，继续翻页时保留所有条件。只读查询不会触发补采。
+
+```sh
+netops evidence wireless.current --environment lab --dimension clients --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table controller --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table clients --mac 0200-5e10-0001 --ip 192.0.2.10 --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table radios --ap-key "$AP" --radio-id 1 --min-usage-percent 70 --json
+```
+
 ### 只在本次查询重建
 
 ```sh

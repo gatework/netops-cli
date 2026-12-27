@@ -73,6 +73,9 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("table", "", "模型表名，见 describe 模块.model")
 	f.String("ap-key", "", "控制器内的 AP 关联键")
 	f.Int("radio-id", 0, "射频编号，从 1 开始")
+	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
+	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
+	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
 	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
 	f.String("rule", "", "无线巡检规则 ID 或基线规则目录返回的引用")
@@ -100,13 +103,7 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("change", "", "增量变更类型")
 	f.Int("vlan", 0, "VLAN")
 	f.Int("vni", 0, "VNI")
-	f.String("snapshot-id", "", "固定配置快照 ID")
-	f.String("report", "", "环境工件目录内的正式报告或分片目录")
-	f.String("finding-id", "", "问题标识")
-	f.String("topic", "", "按单个基线专项筛选规则")
-	f.String("platform", "", "按设备平台筛选基线规则")
-	f.Bool("objects", false, "基线巡检按对象显示判定")
-	f.String("revision", "", "续页时传递第一页的 revision")
+	addBaselineEvidenceFlags(f)
 	f.Int("limit", 0, "每页 1 到 100 条，缺省按模块设置，基线 20 条")
 	f.Int("offset", 0, "跳过的结果条数")
 	f.Bool("all", false, "显式选择整个环境，仅限支持整网刷新的模块，SWTele 不支持")
@@ -114,6 +111,16 @@ func evidenceDeclaration() *cobra.Command {
 	f.StringArray("select", nil, "刷新时必须显式选择设备，可重复")
 	f.StringArray("exclude", nil, "从刷新范围排除设备，可重复")
 	return c
+}
+
+func addBaselineEvidenceFlags(f *pflag.FlagSet) {
+	f.String("snapshot-id", "", "固定配置快照 ID")
+	f.String("report", "", "环境工件目录内的正式报告或分片目录")
+	f.String("finding-id", "", "问题标识")
+	f.String("topic", "", "按单个基线专项筛选规则")
+	f.String("platform", "", "按设备平台筛选基线规则")
+	f.Bool("objects", false, "基线巡检按对象显示判定")
+	f.String("revision", "", "续页时传递第一页的 revision")
 }
 
 // bindEvidenceReads captures the actual CLI flag types in the SDK's immutable
@@ -127,7 +134,7 @@ func bindEvidenceReads(ops []operator.Operation) {
 		if !evidenceRoute(source) {
 			continue
 		}
-		if strings.HasPrefix(source.ID, "wireless.") && strings.Count(source.ID, ".") == 2 {
+		if strings.HasPrefix(source.ID, "wireless.") && source.Effect == "read" {
 			props, _ := source.InputSchema["properties"].(input)
 			flags := slices.DeleteFunc(slices.Sorted(maps.Keys(props)), func(key string) bool { return key == "environment" })
 			route := operator.Route{Path: "evidence", Action: source.ID, Effect: source.Effect,
@@ -152,7 +159,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	var err error
 	for _, name := range []string{
 		"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
-		"ap-key", "radio-id", "target", "weak", "rule", "severity", "after",
+		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
 		"report", "topic", "platform", "objects", "finding-id", "snapshot-id", "revision",
 		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
 		"region", "vrf", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
@@ -164,7 +171,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		switch name {
 		case "weak", "objects":
 			fields[key], err = f.GetBool(name)
-		case "limit", "offset", "radio-id", "vlan", "vni":
+		case "limit", "offset", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
 		case "fields":
 			fields[key], err = f.GetStringSlice(name)

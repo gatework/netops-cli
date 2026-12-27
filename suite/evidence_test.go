@@ -179,6 +179,12 @@ func TestEvidenceServiceAccountAndValidation(t *testing.T) {
 			t.Errorf("missing public diagnostic %s", v)
 		}
 	}
+	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "radios", "--ap-key", strings.Repeat("a", 64), "--radio-id", "1", "--min-usage-percent", "0")
+	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--mac", "0200-5e10-0001", "--ip", "192.0.2.10", "--rssi-below", "20")
+	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "aps", "--ap-state", "Idle")
+	run(2, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "controller", "--radio-id", "1")
+	run(2, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--mac", "private-value")
+	run(2, "evidence", "wireless.refresh", "--dimension", "private-value", "--select", "id=ac1")
 	run(2, "evidence", "wireless.collections", "--settings", "private-value")
 	run(2, "evidence", "wireless.refresh", "--select", "site=lab", "--env-file", "private-value")
 	run(2, "diagnose", "192.0.2.10", "--no-settings")
@@ -289,5 +295,61 @@ func TestWirelessEvidenceRejectsMixedArguments(t *testing.T) {
 		if code := cli.Run(t.Context(), argv); code != 2 || !json.Valid(out.Bytes()) {
 			t.Errorf("expected usage error for %v, got %d: %s %s", args, code, &out, &diag)
 		}
+	}
+}
+
+func TestWirelessReplayArgumentsRoundTrip(t *testing.T) {
+	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
+	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
+	registry, err := operator.NewRegistry(suite.Operations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		action string
+		fields map[string]any
+	}{
+		{"collections", map[string]any{"limit": 1}},
+		{"members", map[string]any{"collection_id": "one", "offset": 1}},
+		{"current", map[string]any{"device_key": "ac", "dimension": []string{"clients", "access_points"}}},
+		{"reproject", map[string]any{"collection_id": "one", "device_key": "ac", "table": "aps"}},
+		{"model", map[string]any{"table": "radios", "radio_id": 1, "ap_key": strings.Repeat("a", 64), "min_usage_percent": 0}},
+		{"model", map[string]any{"table": "clients", "mac": "0200-5e10-0001", "ip": "192.0.2.10", "rssi_below": 20}},
+		{"model", map[string]any{"table": "aps", "ap_state": "Idle"}},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			op, ok := registry.Lookup("wireless." + tc.action)
+			if !ok {
+				t.Fatal("missing operation")
+			}
+			args := tc.fields
+			args["environment"] = "lab"
+			if tc.action == "model" {
+				args["device_key"], args["collection_id"] = "ac", "one"
+				args["limit"], args["offset"] = 1, 1
+			}
+			argv, err := op.CommandLine(args)
+			if err != nil || len(argv) < 4 || !slices.Equal(argv[:2], []string{"netops", "evidence"}) || !slices.Contains(argv, op.ID) || !slices.Contains(argv, "--json") {
+				t.Fatalf("route %v: %v", argv, err)
+			}
+			for key, v := range args {
+				values, ok := v.([]string)
+				if !ok {
+					values = []string{fmt.Sprint(v)}
+				}
+				for _, value := range values {
+					if !slices.Contains(argv, "--"+key+"="+value) {
+						t.Fatalf("missing %s=%s in %v", key, value, argv)
+					}
+				}
+			}
+			var out, diag bytes.Buffer
+			cli := native.Runtime{Extend: suite.Register, Out: &out, Err: &diag}
+			code := cli.Run(t.Context(), argv[1:])
+			var doc struct{ Operation, Status string }
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || code != 1 || doc.Operation != op.ID || doc.Status != "partial" {
+				t.Fatalf("unavailable collection returned %d: %s %s", code, &out, &diag)
+			}
+		})
 	}
 }

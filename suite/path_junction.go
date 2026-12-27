@@ -31,8 +31,10 @@ func contemporaneous(first time.Time, rest ...time.Time) bool {
 }
 
 func completeControllers(record wireless.AssociationReport) bool {
-	return len(record.Controllers) > 0 && !slices.ContainsFunc(record.Controllers, func(c wireless.AssociationController) bool {
-		return !c.Status.Complete() || c.Failure != ""
+	// A successful status can still represent an inherited observation, an
+	// unverified public projection or a different observation window.
+	return record.ClientScopeComplete() && !slices.ContainsFunc(record.Controllers, func(c wireless.AssociationController) bool {
+		return c.Failure != ""
 	})
 }
 
@@ -43,7 +45,7 @@ func (r *pathReport) associations(ctx context.Context, path string, q pathReques
 			return err
 		}
 		record := result.Associations
-		verified := len(result.Reports) == 1
+		verified := result.AssociationVerified
 		r.verifiedWireless = append(r.verifiedWireless, verified)
 		if !verified && len(record.Candidates) > 0 {
 			for _, reason := range result.Reasons {
