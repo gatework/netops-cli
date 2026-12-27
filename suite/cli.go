@@ -124,7 +124,7 @@ func describeCommand() *cobra.Command {
 		if full {
 			fields["full"] = true
 		}
-		doc, err := describe(buildCatalog(), fields)
+		doc, err := describe(cliCatalog(), fields)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ncli.ErrUsage, err)
 		}

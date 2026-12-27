@@ -20,7 +20,11 @@ func isAssistant(ctx context.Context) bool {
 }
 
 func assistantCatalog() []operator.Operation {
-	ops := slices.DeleteFunc(buildWithWireless(ac.AssistantOperations()), swteleop.HumanOnly)
+	return assistantView(buildWithWireless(ac.AssistantOperations()))
+}
+
+func assistantView(catalog []operator.Operation) []operator.Operation {
+	ops := slices.DeleteFunc(catalog, swteleop.HumanOnly)
 	for i, item := range ops {
 		switch item.ID {
 		case "netops.path", "netops.locate", "netops.diagnose":

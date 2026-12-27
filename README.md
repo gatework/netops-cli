@@ -1,5 +1,25 @@
 # netops-cli
 
+## 基线原子问答
+
+先选定环境和固定证据。报告使用环境 `artifacts/` 下的相对名称。设备键取自同批次或同快照的成员。每条命令均可独立调用。
+
+```sh
+export GATEWORK_ENVIRONMENT=lab
+netops describe baseline.assess --json
+netops evidence baseline.rules --limit 10 --json
+netops evidence baseline.rules --topic clock --platform h3c --json
+netops evidence baseline.members --snapshot-id "$SNAP" --json
+netops evidence baseline.assess --snapshot-id "$SNAP" --device-key "$KEY" --rule clock.timezone --json
+netops evidence baseline.assess --snapshot-id "$SNAP" --device-key "$KEY" --rule nac.ports --objects --json
+netops evidence baseline.findings --report audit --json
+netops evidence baseline.gaps --report audit --json
+netops evidence baseline.diagnose --report audit --device-key "$KEY" --finding-id "$ID" --json
+netops evidence baseline.finding.recheck --report audit --device-key "$KEY" --finding-id "$ID" --snapshot-id "$NEW" --json
+```
+
+先解析 JSON 的 `status`、`issues` 和 `result`。有未结项或证据不完整时，退出码可能非零。分页时保持条件，传回 `--revision` 和 `--offset`。仅 `config_resolved` 表明对应配置已复验，业务恢复另验。
+
 网络设备运维命令行工具。命令 `netops` 负责配置、清单、备份、采集、脚本下发
 和拓扑流程。`tftp-archive` 提供配套的 TFTP 文件核验与归档服务。设备连接与
 厂商命令交互由 `net-connector` 提供，批处理、存储和拓扑能力复用 `netops`。
