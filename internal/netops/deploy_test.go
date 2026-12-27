@@ -24,7 +24,7 @@ func TestDeployDeviceReleasesLeaseAfterCancellation(t *testing.T) {
 	defer cancel()
 	dial := interruptedCollection{cancel}
 	j := scriptAttempt(t)
-	p := reviewedPlan{planScope: planScope{Timeout: time.Minute, Baselines: map[string]evidence.Digest{"1": evidence.DigestString("running")}}, Scripts: map[string][]string{"": {"line"}}}
+	p := reviewedPlan{Timeout: time.Minute, Baselines: map[string]evidence.Digest{"1": evidence.DigestString("running")}, Scripts: map[string][]string{"": {"line"}}}
 	err = (Runtime{}).deployDevice(ctx, dev, p, dial, j, locks, nil, &scriptResult{})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("lost original cancellation: %v", err)
@@ -66,7 +66,7 @@ func TestDeployDevicePreservesCancellationAndReleaseFailure(t *testing.T) {
 	locks := lease.NewManager(failingReleaseStore{st, releaseErr}, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p := reviewedPlan{planScope: planScope{Timeout: time.Minute, Baselines: map[string]evidence.Digest{"1": evidence.DigestString("running")}}, Scripts: map[string][]string{"": {"line"}}}
+	p := reviewedPlan{Timeout: time.Minute, Baselines: map[string]evidence.Digest{"1": evidence.DigestString("running")}, Scripts: map[string][]string{"": {"line"}}}
 	j := scriptAttempt(t)
 	err = (Runtime{}).deployDevice(ctx, testDevice("1"), p, interruptedCollection{cancel}, j, locks, nil, &scriptResult{})
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, releaseErr) {

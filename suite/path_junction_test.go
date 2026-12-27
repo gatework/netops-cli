@@ -66,7 +66,7 @@ func TestRouteStepsMatchAgentWireSchema(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()
 	ip := netip.MustParseAddr("2001:db8::1")
-	step := trace.RouteStep{Device: "edge", Mgmt: ip, VRF: "blue", Lookup: ip, Prefix: netip.MustParsePrefix("2001:db8::/64"), Source: "fib", ObservedAt: now, NextHop: swtele.NextHop{Action: "forward", Address: ip, Metric: swtele.Some(uint64(0)), Preference: swtele.Some(uint64(100))}}
+	step := trace.RouteStep{Device: "edge", Mgmt: ip, VRF: "blue", Lookup: ip, Prefix: netip.MustParsePrefix("2001:db8::/64"), Source: "fib", ObservedAt: now, Action: "forward", Address: ip, Metric: swtele.Some(uint64(0)), Preference: swtele.Some(uint64(100))}
 	rib := step
 	rib.Source = "rib"
 	raw := pathReport{Source: ip.String(), Destination: "2001:db8::8", Collections: []pathCollection{}, Junctions: []pathJunction{}, SWTele: &telemetry.CollectionPath{CollectionID: "examined", Trace: trace.Result{Routes: []trace.RouteBranch{{Steps: []trace.RouteStep{step}, Delivered: true}, {Steps: []trace.RouteStep{rib}, Stop: trace.RouteStop{Reason: "no forwarding adjacency"}}}}}}

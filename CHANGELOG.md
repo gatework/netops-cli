@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v0.10.0（2026-12-26）
+
+- 最低构建版本统一为 Go 1.27.0，CI 使用 Go 1.27.x。预编译包仅提供 macOS arm64 和 Linux amd64。
+
 ## v0.9.0（2026-12-26）
 
 - `netops evidence` 新增 `fabric.reproject` 和 `wireless.reproject`。使用 `--collection-id` 和 `--device-key` 指定已有批次与设备，可按表分页只读重建观测，无需连接设备。
