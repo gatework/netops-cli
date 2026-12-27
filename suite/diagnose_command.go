@@ -205,7 +205,11 @@ func explainGap(gap string) string {
 	case "unbound_endpoint":
 		return "没有唯一的接入设备可用于关联基线"
 	case "time_unverified":
-		return "配置与接入观测时间无法在 30 分钟内对齐"
+		return "配置或接入观测缺少时间，或时差超过配置有效期"
+	case "runtime_time_skew":
+		return "跨域运行观测时差超过 5 分钟，请补采相关域"
+	case "mixed_collection":
+		return "同一域出现多个采集批次，请按单一批次重新核实"
 	case "invalid_configuration":
 		return "配置为空或编码无效，无法核实基线结论"
 	case "policy_excluded":

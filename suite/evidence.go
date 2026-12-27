@@ -4,13 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
 )
 
 // The evidence command deliberately accepts only evidence provider operations.
@@ -21,7 +24,7 @@ func evidenceRoute(op operator.Operation) bool {
 		return false
 	}
 	switch action {
-	case "collections", "members", "model":
+	case "collections", "members", "model", "current":
 		return op.Effect == "read"
 	case "reproject":
 		return op.Effect == "read" && (module == "fabric" || module == "wireless")
@@ -43,6 +46,7 @@ func evidenceCommand() *cobra.Command {
 	f.Int("limit", 50, "每页条数，1 到 100")
 	f.Int("offset", 0, "跳过的结果条数")
 	f.Bool("all", false, "显式选择整个环境，仅限支持整网刷新的模块，SWTele 不支持")
+	f.StringArray("dimension", nil, "查询或刷新指定采集维度，可重复")
 	f.StringArray("select", nil, "刷新时必须显式选择设备，可重复")
 	f.StringArray("exclude", nil, "从刷新范围排除设备，可重复")
 	return c
@@ -51,7 +55,7 @@ func evidenceCommand() *cobra.Command {
 func runEvidence(c *cobra.Command, args []string) error {
 	op, err := lookup(followUpOperations(), args[0])
 	if err != nil || !evidenceRoute(op) {
-		return fmt.Errorf("%w: 仅支持业务模块的 collections、members、model、reproject 和 refresh", ncli.ErrUsage)
+		return fmt.Errorf("%w: 仅支持业务模块的 current、collections、members、model、reproject 和 refresh", ncli.ErrUsage)
 	}
 	ncli.SetResultSchema(c, op.ID+".v1")
 	registry, err := operator.NewRegistry([]operator.Operation{op})
@@ -60,7 +64,7 @@ func runEvidence(c *cobra.Command, args []string) error {
 	}
 	fields := input{}
 	f := c.Flags()
-	for _, name := range []string{"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude"} {
+	for _, name := range []string{"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension"} {
 		if !f.Changed(name) {
 			continue
 		}
@@ -68,7 +72,7 @@ func runEvidence(c *cobra.Command, args []string) error {
 		switch name {
 		case "limit", "offset":
 			fields[key], err = f.GetInt(name)
-		case "select", "exclude":
+		case "select", "exclude", "dimension":
 			fields[key], err = f.GetStringArray(name)
 		default:
 			fields[key], err = f.GetString(name)
@@ -106,11 +110,7 @@ func runEvidence(c *cobra.Command, args []string) error {
 		}
 		return reportedStatus(doc)
 	}
-	enc := json.NewEncoder(c.OutOrStdout())
-	if !machine(c) {
-		enc.SetIndent("", "  ")
-	}
-	if err := enc.Encode(doc); err != nil {
+	if err := renderEvidence(c, doc); err != nil {
 		return err
 	}
 	return reportedStatus(doc)
@@ -118,3 +118,62 @@ func runEvidence(c *cobra.Command, args []string) error {
 
 // Select the full inventory without relying on a hostname or device label.
 func allManagementAddresses() []string { return []string{"ip=0.0.0.0/0", "ip=::/0"} }
+
+// Render only the provider's public projection. Structured results keep their native schema.
+func renderEvidence(c *cobra.Command, doc input) error {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	var v struct {
+		Operation, Status string
+		Result            input
+		Issues            []struct{ Code string }
+	}
+	if err = json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(c.OutOrStdout(), 0, 2, 2, ' ', 0)
+	fmt.Fprintln(w, term.SingleLine(v.Operation), v.Status)
+	for _, issue := range v.Issues {
+		fmt.Fprintln(w, term.SingleLine(issue.Code))
+	}
+	var rows []input
+	for _, key := range []string{"collections", "members", "rows"} {
+		if list, ok := v.Result[key].([]any); ok {
+			for _, val := range list {
+				if row, ok := val.(input); ok {
+					rows = append(rows, row)
+				}
+			}
+			delete(v.Result, key)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(v.Result)) {
+		if key != "observations" {
+			fmt.Fprintln(w, term.SingleLine(key), " ", term.SingleLine(fmt.Sprint(v.Result[key])))
+		}
+	}
+	headers := map[string]bool{}
+	for _, row := range rows {
+		for key := range row {
+			headers[key] = true
+		}
+	}
+	keys := slices.Sorted(maps.Keys(headers))
+	if len(keys) > 0 {
+		fmt.Fprintln(w, strings.Join(keys, "	"))
+	}
+	for _, row := range rows {
+		var cells []string
+		for _, key := range keys {
+			value := "-"
+			if v, ok := row[key]; ok {
+				value = term.SingleLine(fmt.Sprint(v))
+			}
+			cells = append(cells, value)
+		}
+		fmt.Fprintln(w, strings.Join(cells, "	"))
+	}
+	return w.Flush()
+}

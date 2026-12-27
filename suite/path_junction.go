@@ -14,8 +14,8 @@ import (
 	ac "github.com/gatework/wireless/operator"
 )
 
-// Cross-source joins use the domain path engine's default observation window.
-const joinWindow = 30 * time.Minute
+// Runtime evidence from different domains must be within five minutes.
+const joinWindow = 5 * time.Minute
 
 func contemporaneous(first time.Time, rest ...time.Time) bool {
 	earliest, latest := first, first

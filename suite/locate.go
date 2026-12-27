@@ -196,6 +196,24 @@ type locationFact struct {
 	sequence                                             int
 }
 
+// Only an explicitly attested claim may survive a later refresh of unrelated
+// dimensions. Rank before filtering by subject, including empty replacements,
+// failed attempts and legacy acquisitions with no coverage.
+const locationScopeSQL = `
+ LEFT JOIN v1_coverage v ON v.collection_id=r.collection_id AND v.device_key=r.device_key AND v.dimension=CASE
+ WHEN r.module='wireless' AND l.kind='wireless_association' THEN 'clients'
+ WHEN r.module='swtele' AND l.kind='mac_forwarding_port' THEN 'mac'
+ WHEN r.module='swtele' AND l.kind='arp_binding' THEN 'arp'
+ WHEN r.module='fabric' AND l.kind='evpn_mac_ip' THEN 'mac_ips'
+ WHEN r.module='fabric' AND l.kind IN ('mac_forwarding_port','evpn_remote_vtep','vpc_peer_port') THEN 'macs' END
+ WHERE l.subject COLLATE NOCASE IN (?2,?3)
+ AND (r.rank=1 OR (v.status='complete' AND v.source NOT IN ('fallback','unavailable')
+ AND v.observed_at=l.observed_at AND NOT EXISTS(
+  SELECT 1 FROM ranked n LEFT JOIN v1_coverage nv USING(collection_id,device_key)
+  WHERE n.module=r.module AND n.device_key=r.device_key AND n.rank<r.rank
+  AND (nv.dimension IS NULL OR (nv.dimension=v.dimension AND nv.status<>'not_requested'))
+ )))`
+
 func (q *locationQuery) locations(ctx context.Context, db *sql.DB, subject string) error {
 	view := "v2_locations"
 	if !q.scoped {
@@ -213,7 +231,7 @@ func (q *locationQuery) locations(ctx context.Context, db *sql.DB, subject strin
  FROM ranked r JOIN `+view+` l USING(collection_id,device_key) JOIN v1_devices d USING(device_key)
  LEFT JOIN private_members p USING(collection_id,device_key)
  LEFT JOIN v1_observations o ON o.collection_id=l.collection_id AND o.device_key=l.device_key AND o.observation_id=l.observation_id
- WHERE r.rank=1 AND l.subject COLLATE NOCASE IN (?2,?3)
+ `+locationScopeSQL+`
  ORDER BY l.observed_at DESC,r.module,l.location,r.device_key,l.kind,l.observation_id,l.region,l.vrf,l.vni`, q.collection, subject, alternate)
 	if err != nil {
 		return fmt.Errorf("locate: read observations: %w", err)

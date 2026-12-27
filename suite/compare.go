@@ -2,7 +2,6 @@ package suite
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
 
@@ -27,8 +26,8 @@ type Comparison struct {
 // Compare checks two exact private evaluations, never the latest run or the
 // current inventory. The observation timestamps determine comparability.
 func Compare(ctx context.Context, environment, module, before, after string) (Comparison, error) {
-	if (module != "wireless" && module != "baseline") || before == "" || after == "" || before == after {
-		return Comparison{}, fmt.Errorf("%w: 请指定 baseline 或 wireless 以及两个不同的采集 ID", ncli.ErrUsage)
+	if (module != "wireless" && module != "baseline" && module != "fabric" && module != "swtele") || before == "" || after == "" || before == after {
+		return Comparison{}, fmt.Errorf("%w: 请指定 baseline、fabric、swtele 或 wireless 以及两个不同的采集 ID", ncli.ErrUsage)
 	}
 	if operator.DeviceAuthorization(ctx) != nil {
 		return Comparison{}, errors.New("compare: full source access required")
@@ -67,8 +66,25 @@ func (r Comparison) document() input {
 	return doc
 }
 
+func compareOperation() operator.Operation {
+	props := input{"environment": environmentInput(), "module": input{"type": "string", "enum": defaultRetention().Modules}}
+	for _, k := range []string{"before", "after"} {
+		props[k] = input{"type": "string", "minLength": 1, "maxLength": 160}
+	}
+	return operator.Operation{ID: "netops.compare", Route: []string{"netops", "compare"}, Usage: "netops compare MODULE BEFORE AFTER", Description: "比较同一业务模块两次固定评估中的对象状态变化", Effect: "read",
+		InputSchema:  input{"type": "object", "properties": props, "required": []string{"module", "before", "after"}, "additionalProperties": false},
+		OutputSchema: taskSchema(operator.ResultSchemaFor[Comparison]()),
+		Invoke: func(ctx context.Context, in input) (input, error) {
+			r, err := Compare(ctx, property(in, "environment"), property(in, "module"), property(in, "before"), property(in, "after"))
+			if err != nil {
+				return nil, err
+			}
+			return r.document(), nil
+		}}
+}
+
 func compareCommand() *cobra.Command {
-	c := &cobra.Command{Use: "compare (baseline|wireless) BEFORE AFTER", Short: "对比两次评估中同一设备、规则和对象的变化", GroupID: "network", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
+	c := &cobra.Command{Use: "compare (baseline|wireless|fabric|swtele) BEFORE AFTER", Short: "对比两次评估中同一设备、规则和对象的变化", GroupID: "network", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
 		env, _ := c.Flags().GetString("environment")
 		result, err := Compare(c.Context(), env, args[0], args[1], args[2])
 		if err != nil {

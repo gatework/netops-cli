@@ -145,8 +145,9 @@ def check_selection(run, work, peer):
                     ]
                     database = home / DATA / "environment.sqlite"
                     initial = evidence_counts(database)
+                    all_scope = [] if tool == "netops" else ["--all"]
                     for scope, codes in empty_scopes:
-                        doc = run(tool, ["collect", *live_flags, *scope], codes=codes, home=home)
+                        doc = run(tool, ["collect", *all_scope, *live_flags, *scope], codes=codes, home=home)
                         assert not (directory / "connections").exists() and forward.accepted == 0, (tool, scope)
                         report = doc["result"] or {}
                         for result in (report, report.get("collect", {})):
@@ -174,7 +175,7 @@ def check_selection(run, work, peer):
 
                     # Exclusions alone start from the inventory and must filter
                     # before dialing, including the other working SSH address.
-                    expect(["collect", *negative, *live_flags], ["127.0.0.1"], False)
+                    expect(["collect", *all_scope, *negative, *live_flags], ["127.0.0.1"], False)
                     assert (directory / "connections").read_text().splitlines() == ["1"] * (3 * sessions), (tool, (directory / "connections").read_text())
                     assert forward.accepted == sessions, (tool, "dialed excluded IPv6 target")
                 finally:
@@ -243,17 +244,24 @@ def check_exports(run, work):
 def operation(tool, args, code, output):
     doc = json.loads(output)
     details = tool, args, code, output[:600]
-    commands = args[:2] if args[0] in ("cache", "snapshot") else args[:1]
+    commands = args[:2] if args[0] in ("cache", "snapshot", "history") else args[:1]
     if tool == "wireless" and args[0]=="health" and "--collect" in args:
         commands = ["health","collect"]
-    assert doc["schema"] == "gatework.operation.v2" and doc["operation"] == ".".join([tool, *commands]), details
-    assert doc["request_id"] and doc["generated"] and "result" in doc and "evidence" in doc, details
+    expected = args[1] if args[0] == "evidence" else ".".join([tool, *commands])
+    assert doc["schema"] == "gatework.operation.v2" and doc["operation"] == expected, details
+    # Evidence is the provider envelope verbatim. It has no CLI render clock.
+    assert doc["request_id"] and "result" in doc and "evidence" in doc, details
+    if args[0] != "evidence":
+        assert doc["generated"], details
     assert type(doc["result_version"]) is int and doc["result_version"] > 0, details
     assert isinstance(doc["issues"], list) and isinstance(doc["next_actions"], list), details
     statuses = {0: ("ok",), 1: ("partial", "failed", "denied"), 2: ("invalid",), 130: ("interrupted",)}
     assert doc["status"] in statuses[code], details
     if code:
-        assert any(issue["code"] and issue["exit_code"] == code for issue in doc["issues"]), details
+        if args[0] == "evidence":
+            assert any(issue["code"] for issue in doc["issues"]), details
+        else:
+            assert any(issue["code"] and issue["exit_code"] == code for issue in doc["issues"]), details
     return doc
 
 
@@ -412,6 +420,18 @@ def check(binary_dir, work, netops_bin):
     assert result["members"] == shown["members"]
     print("netops → fabric cache import → baseline snapshot, integrity and Excel filters passed", flush=True)
 
+    for provider in TOOLS[1:]:
+        current = run("netops", ["evidence", provider + ".current"], (0, 1))
+        assert current["result"]["rows"] and all(
+            row["attempt_id"] and row["dimension"] for row in current["result"]["rows"]
+        ), (provider, current)
+    before = run("netops", ["history", "verify"])["result"]["summary"]
+    copy = work / "before-rehearsal.sqlite"
+    rehearsed = run("netops", ["history", "rehearse", "--backup", str(copy)])["result"]
+    assert copy.is_file() and rehearsed["summary"]["digest"] == before["digest"]
+    assert run("netops", ["history", "prune", "--dry-run"])["result"]["summary"] == before
+    run("netops", ["history", "prune", "--apply"], (2,))
+    print("per-dimension evidence and private copy rehearsal passed", flush=True)
     check_exports(run, work)
     check_selection(run, work, peer)
 
