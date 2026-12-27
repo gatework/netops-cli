@@ -22,6 +22,8 @@ import (
 )
 
 func TestEvidenceCommandParity(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GATEWORK_HOME", "")
 	ctx := term.WithRequest(t.Context())
 	dir := t.TempDir()
 	t.Setenv("GATEWORK_DATA_HOME", dir)
@@ -60,6 +62,56 @@ func TestEvidenceCommandParity(t *testing.T) {
 		t.Fatalf("inconsistent CLI %s vs %s", got, want)
 	}
 	run(0, "evidence", "fabric.collections", "--limit", "1")
+	for _, action := range []string{"collect.preview", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "risk.evaluate", "risk.list", "risk.compare", "diagnose", "change.preview"} {
+		id := "fabric." + action
+		op, ok := registry.Lookup(id)
+		effect := "read"
+		if action == "change.preview" {
+			effect = "plan"
+		}
+		if !ok || op.Effect != effect || !slices.Equal(op.Route, []string{"netops", "evidence", id}) {
+			t.Fatalf("missing read-only evidence route %s", id)
+		}
+	}
+	// Exercise the CLI lookup and provider, including the safe response for
+	// an existing pre-index batch. A read must not implicitly reproject it.
+	key := filepath.Join(t.TempDir(), "identity")
+	if err := os.WriteFile(key, bytes.Repeat([]byte{1}, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWORK_IDENTITY_KEY_FILE", key)
+	for _, args := range [][]string{
+		{"fabric.object.resolve", "--allow-field", "ip", "--ip", "192.0.2.10"},
+		{"fabric.object.resolve", "--allow-field", "hostname", "--name", "leaf"},
+		{"fabric.object.resolve", "--allow-field", "mac", "--mac", "00:11:22:33:44:55"},
+		{"fabric.fact.list", "--fields", "up,asn"},
+		{"fabric.diagnose", "--scenario", "overlay"},
+		{"fabric.collect.preview", "--subject-id", "subject", "--dimension", "configuration"},
+		{"fabric.change.preview", "--source-id", "source", "--target-id", "target", "--vni", "10100", "--change", "vlan_vni_add"},
+	} {
+		argv := append([]string{"evidence"}, args...)
+		run(term.ExitStatus("partial"), append(argv, "--collection-id", batch.ID)...)
+	}
+	run(2, "evidence", "fabric.object.resolve", "--collection-id", batch.ID, "--allow-field", "raw")
+	run(2, "evidence", "fabric.collections", "--allow-field", "ip")
+	// Shared risk commands must not silently accept each other's selectors.
+	run(2, "evidence", "fabric.risk.list", "--collection-id", batch.ID, "--rule", "wireless.radio_busy")
+	run(2, "evidence", "fabric.risk.list", "--collection-id", batch.ID, "--weak=false")
+	run(2, "evidence", "wireless.risk.list", "--collection-id", batch.ID, "--rule-id", "fabric.bgp_no_prefixes")
+	run(2, "evidence", "wireless.risk.list", "--collection-id", batch.ID, "--allow-field", "ip")
+	run(2, "evidence", "fabric.collect.preview", "--collection-id", batch.ID, "--subject-id", "device", "--dimension", "configuration", "--select", "id=leaf-a")
+	report := run(term.ExitStatus("partial"), "evidence", "fabric.risk.list", "--collection-id", batch.ID, "--severity", "high", "--limit", "1")
+	var page struct {
+		Operation, Status string
+		Result            struct {
+			Collection string `json:"collection_id"`
+			Coverage   string `json:"coverage"`
+		}
+	}
+	if err := json.Unmarshal(report, &page); err != nil || page.Operation != "fabric.risk.list" || page.Status != "partial" || page.Result.Collection != batch.ID || page.Result.Coverage != "missing" || !bytes.Contains(report, []byte("projection_unavailable")) {
+		t.Fatalf("risk command: %s (%v)", report, err)
+	}
+	run(2, "evidence", "fabric.risk.list", "--collection-id", batch.ID, "--vni", "16777215")
 	run(1, "evidence", "fabric.reproject", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	run(1, "evidence", "fabric.model", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	for _, args := range [][]string{{"fabric.refresh"}, {"fabric.collect"}, {"fabric.change.apply"}, {"fabric.members", "--collection-id", "first", "--select", "site=lab"}, {"baseline.model", "--device-key", "d"}} {

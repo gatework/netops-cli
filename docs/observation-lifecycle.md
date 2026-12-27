@@ -70,3 +70,14 @@ netops history maintain --environment lab --schedule "15 3 * * *" --writers-migr
 `holds` 只在本机列出私有引用，支持按批次、类型和引用方精确过滤，返回 `next_offset` 时可翻页。切换前重新预览，旧摘要已失效。即使候选未变，修改保留天数也需重新确认。出现未知外键依赖时先梳理外部引用及迁移方式。
 
 `locate` 以设备和产生位置的能力查找证据。只刷新 CPU 时仍可看到原转发表。该表重新采集为空、失败，或后续批次缺少范围证明时，不会从旧位置推出当前连通性。显式 `--collection` 仍固定单一批次，Fabric 的 IP 与端口互证必须保持同批、同设备和同路由域。
+
+## Fabric 分域查询和评估版本
+
+使用同一批次限定路径的两端。`netops diagnose SOURCE --to DESTINATION` 接受相同的路径范围。两端可分别传 `--src-region`、`--src-vrf`、`--src-vlan`、`--src-vni` 及相应的 `--dst-*` 选项。
+
+```sh
+netops path 192.0.2.5 198.51.100.7 --environment lab --collection fabric=BATCH --src-region dc1 --src-vrf blue --src-vlan 101 --dst-region dc2 --dst-vrf blue --dst-vni 500102 --json
+netops compare fabric EARLY LATE --environment lab --before-evaluation-id OLD --after-evaluation-id NEW --json
+```
+
+比较时若每批只有一个版本，可省略两项评估 ID。多版本必须成对传入，系统核对批次归属。同一批次允许比较不同评估。当前风险关闭要求恢复凭据在 15 分钟内，过期、时钟异常和证据缺失均需复核。通过 `netops evidence fabric.risk.compare` 可进一步查阅历史判定和证据引用。所有示例都只读固定证据。

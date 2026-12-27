@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/gatework/bam-cli/registration"
+	"github.com/gatework/fabric"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/iface"
@@ -21,6 +23,13 @@ import (
 	"github.com/gatework/swtele"
 	ac "github.com/gatework/wireless/operator"
 )
+
+const maxFabricVNI = int(fabric.MaxVNI)
+
+func fabricBoundaries(ctx context.Context, layout bootstrap.Env, name string) (store.Boundaries, error) {
+	layout.App = "fabric"
+	return store.ReadBoundaries(ctx, layout.ChangeRoot(name))
+}
 
 type locationScope struct {
 	region, vrf string
@@ -39,6 +48,7 @@ type bindingEvidence struct {
 
 type locationQuery struct {
 	filter             locationScope
+	boundaries         store.Boundaries
 	proofs             map[string]map[bindingProof]*bindingEvidence
 	domains            map[locationScope]bool
 	scoped             bool
@@ -59,7 +69,7 @@ func locate(ctx context.Context, in input) (input, error) {
 	q := locationQuery{target: property(in, "target"), collection: property(in, "collection"), doc: doc, staleDevices: map[string][]string{}}
 	q.filter = locationScope{region: property(in, "region"), vrf: property(in, "vrf")}
 	if _, ok := in["vni"]; ok {
-		q.filter.vni, err = pageNumber(in, "vni", 0, 1, 16777215)
+		q.filter.vni, err = pageNumber(in, "vni", 0, 1, maxFabricVNI)
 		if err != nil {
 			return nil, err
 		}
@@ -84,6 +94,10 @@ func locate(ctx context.Context, in input) (input, error) {
 			ttl = profile.RuntimeTTL
 		}
 		q.cutoff = time.Now().Add(-ttl)
+		q.boundaries, err = fabricBoundaries(ctx, layout, name)
+		if err != nil {
+			return nil, err
+		}
 	}
 	ctx = store.WithPrivateEnvironment(ctx, name)
 	err = store.Read(ctx, path, func(db *sql.DB) error { return q.read(ctx, db) })
@@ -273,9 +287,15 @@ func (q *locationQuery) recordLocation(ctx context.Context, subject string, f lo
 		q.doc.gapAt("invalid_observed_at", f.id, f.key)
 		return
 	}
-	if f.module == "fabric" && !f.verified(d, subject) {
-		q.doc.gapAt("observation_unverified", f.id, f.key)
-		return
+	if f.module == "fabric" {
+		if reason := q.boundaries.Reason(f.key, t); reason != "" {
+			q.doc.gapAt("fabric."+reason, f.id, f.key)
+			return
+		}
+		if !f.verified(d, subject) || f.scope.vni < 0 || f.scope.vni > maxFabricVNI {
+			q.doc.gapAt("observation_unverified", f.id, f.key)
+			return
+		}
 	}
 	if binding != nil && f.obs == binding.observation {
 		return

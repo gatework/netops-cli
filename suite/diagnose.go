@@ -27,6 +27,7 @@ import (
 // DiagnoseRequest selects one endpoint and optional destination. Collection
 // pins are module=ID pairs. With any pins, unlisted domains are never read.
 type DiagnoseRequest struct {
+	SrcScope, DstScope                                 FabricScope
 	Environment, Target, To, SourceVRF, DestinationVRF string
 	Select, Exclude, Collections                       []string
 }
@@ -88,6 +89,16 @@ func (req DiagnoseRequest) parse() (pathRequest, error) {
 	} else if req.DestinationVRF != "" {
 		return q, fmt.Errorf("%w: --dst-vrf 需要 --to", ncli.ErrUsage)
 	}
+	if req.To == "" && (req.SrcScope != (FabricScope{}) || req.DstScope != (FabricScope{})) {
+		return q, fmt.Errorf("%w: Fabric 路径范围需要 --to", ncli.ErrUsage)
+	}
+	if err := req.SrcScope.validate(); err != nil {
+		return q, err
+	}
+	if err := req.DstScope.validate(); err != nil {
+		return q, err
+	}
+	q.SrcScope, q.DstScope = req.SrcScope, req.DstScope
 	q.SourceVRF, q.DestinationVRF = req.SourceVRF, req.DestinationVRF
 	scope, err := parseDeviceScope(input{"select": req.Select, "exclude": req.Exclude})
 	if err != nil {
@@ -154,6 +165,14 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		return Diagnosis{}, err
 	}
 	timing := newDiagnosisTiming(profile, historical)
+	// A refresh pins the acquisitions produced in this request but remains a
+	// current diagnosis. Only explicit historical requests bypass the index.
+	if _, ok := refs["fabric"]; ok && !historical {
+		q.boundaries, err = fabricBoundaries(ctx, layout, name)
+		if err != nil {
+			return Diagnosis{}, err
+		}
+	}
 	for _, mod := range domains {
 		if len(q.Pins) > 0 && q.Pins[mod] == "" {
 			continue

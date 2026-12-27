@@ -289,3 +289,20 @@ SSH 目标使用配套的 v3 worker，路径由 `tftp.worker` 设置。
 选择设备的条件仅在创建计划时生效。调用 `netops change --show`、`netops change --verify` 或对应 MCP 工具时不得再传 `select`、`exclude`。前者接受 64 位计划摘要或 32 位执行 ID，后者只接受 32 位执行 ID，均使用小写十六进制。原执行范围和调用者当前权限仍会受到检查。环境名为 1 至 64 个 ASCII 字符，以字母或数字开头，其余字符可包含字母、数字、下划线和连字符。批次 ID 使用单独的约束。
 
 日志按 `request_id` 匹配 stdout 文档，`status` 为操作结果，`delivery_failed` 表示输出是否失败。机器输出短写可能使 JSON 无法解析，普通命令报告安全诊断 `operation_failed`。若变更已送达，应按回执提示先核查原执行。
+
+## Fabric 固定批次查询
+
+先在授权的 Fabric 本机运行 `fabric risk scan --environment lab --collection-id BATCH --json`。这会为缺失索引的批次补建私有索引，并准备本地身份密钥。也可预先设置 `GATEWORK_IDENTITY_KEY_FILE`。使用同一用户、环境和密钥进行后续查询。
+
+```sh
+netops evidence fabric.object.resolve --environment lab --collection-id BATCH --kind switch --json
+netops evidence fabric.risk.list --environment lab --collection-id BATCH --limit 20 --json
+netops evidence fabric.fact.list --environment lab --collection-id BATCH --subject-id OBJECT --fields up,asn --json
+netops evidence fabric.collect.preview --environment lab --collection-id BATCH --subject-id DEVICE --dimension nve_vnis --json
+netops evidence fabric.evidence.explain --environment lab --collection-id BATCH --evidence-id REF --json
+netops evidence fabric.risk.compare --environment lab --before EARLIER_EVALUATION --after LATER_EVALUATION --json
+```
+
+以上原子操作使用同一次采集的对象 ID。`DEVICE` 取自 `fabric.object.resolve --kind switch` 返回的设备 ID。预览仅列出目标引用、数量和所需维度，不连接设备。精确检索名称、IP 或 MAC 时用 `--allow-field hostname`、`--allow-field ip` 或 `--allow-field mac` 声明确有权限查看的字段。
+
+下一页只增加或替换 `--cursor`，不要改变操作、页长或筛选值。检查 `status`、`result.coverage`、`result.gap_count` 和 `result.findings`。批次 ID 与评估 ID 用途不同。无线 `risk.compare` 的 `--before` 和 `--after` 使用批次 ID，Fabric 的同名操作使用评估 ID。通用 `netops compare` 使用批次 ID，多版本时需另传 `--before-evaluation-id` 和 `--after-evaluation-id`。读取缺证不触发设备访问。

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## v0.16.0（2026-12-27）
+
+- `path` 和 `diagnose --to` 可分别指定两端的区域、VRF、VLAN 和 VNI。固定评估比较支持成对版本号，过期的恢复证据不会触发当前关闭。
+- 接入 Fabric v0.31.0 和 NetOps v2.6.0，保留 `gatework.operation.v2` 和 `--json`。
+- `netops evidence` 新增 Fabric 固定批次对象、事实、关系、风险、证据下钻与离线预览入口。
+
 ## v0.15.0（2026-12-27）
 
 - 通过 `netops evidence` 提供无线控制器、AP、射频、终端、认证和风险复验查询。保留既有证据命令和选择器。
