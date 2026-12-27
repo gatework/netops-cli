@@ -144,7 +144,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 	if err != nil {
 		return err
 	}
-	a := attemptSummary{ID: j.ID, Plan: ref, State: "started", runResult: runResult{Operation: "change.apply", Targets: slices.Clone(p.Targets), Directory: batchStore.Root()}}
+	a := attemptSummary{ID: j.ID, Plan: ref, State: "started", Operation: "change.apply", Targets: slices.Clone(p.Targets), Directory: batchStore.Root()}
 	if _, err = st.WriteJSON(ctx, "result.json", a); err != nil {
 		return err
 	}

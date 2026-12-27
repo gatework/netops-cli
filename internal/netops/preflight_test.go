@@ -23,7 +23,7 @@ func (s *blockedScript) Preflight(_ context.Context, commands []change.Command, 
 func TestScriptReviewPrecedesDurableIntent(t *testing.T) {
 	t.Parallel()
 	session := &blockedScript{deny: errors.New("denied")}
-	p := reviewedPlan{planScope: planScope{Save: true}, Scripts: map[string][]string{"": {"line one", "line two"}}}
+	p := reviewedPlan{Save: true, Scripts: map[string][]string{"": {"line one", "line two"}}}
 	v := scriptResult{Device: testDevice("1")}
 	adapter := scriptSession{Session: session, dev: v.Device, save: true}
 	err := adapter.PrepareWrites(t.Context(), scriptCommands(p, v.Device))

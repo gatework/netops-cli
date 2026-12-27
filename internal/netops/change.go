@@ -172,7 +172,7 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if len(ds) == 0 {
 		return fmt.Errorf("%w: 所选范围暂无设备", ncli.ErrNoData)
 	}
-	p := reviewedPlan{Schema: 1, planScope: planScope{Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH, Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy, Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot}}
+	p := reviewedPlan{Schema: 1, Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH, Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy, Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot}
 	if kind == "deploy" {
 		p.Scripts = scripts
 		if p.Snapshot != "" {

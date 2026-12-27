@@ -18,7 +18,7 @@ func (p reviewedPlan) scopedVerification(ctx context.Context, a attemptSummary) 
 	p.Targets = p.participants()
 	idx := make(map[string]int, len(p.Targets))
 	result := attemptSummary{ID: a.ID, Plan: a.Plan, State: a.State,
-		runResult: runResult{Operation: "change.verify", Success: a.State == "completed" && a.Success, Targets: make([]target, len(p.Targets))}}
+		Operation: "change.verify", Success: a.State == "completed" && a.Success, Targets: make([]target, len(p.Targets))}
 	for i, row := range p.Targets {
 		if !allow("netops", row.Device) {
 			return p, attemptSummary{}, operator.ErrDenied
