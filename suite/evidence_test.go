@@ -112,6 +112,41 @@ func TestEvidenceCommandParity(t *testing.T) {
 		t.Fatalf("risk command: %s (%v)", report, err)
 	}
 	run(2, "evidence", "fabric.risk.list", "--collection-id", batch.ID, "--vni", "16777215")
+	rules := run(0, "evidence", "baseline.rules", "--limit", "1")
+	if !bytes.Contains(rules, []byte(`"revision"`)) || !bytes.Contains(rules, []byte(`"operation":"baseline.rules"`)) {
+		t.Fatal("atomic envelope", string(rules))
+	}
+	filtered := run(0, "evidence", "baseline.rules", "--topic", "clock", "--platform", "h3c")
+	var catalog struct {
+		Result struct {
+			Rows []struct {
+				Topic, Platform string
+				Audit           bool
+			}
+		}
+	}
+	if err := json.Unmarshal(filtered, &catalog); err != nil || len(catalog.Result.Rows) == 0 {
+		t.Fatalf("filtered baseline rules: %v %s", err, filtered)
+	}
+	for _, row := range catalog.Result.Rows {
+		if row.Topic != "clock" || row.Platform != "h3c" || !row.Audit {
+			t.Errorf("unexpected filtered rule %+v", row)
+		}
+	}
+	run(2, "evidence", "baseline.refresh.one", "--all")
+	run(2, "evidence", "baseline.refresh.one", "--all=false")
+	// Explicit false, zero and privileged fields stay visible to validation.
+	// Each provider must reject selectors from the other two domains.
+	run(2, "evidence", "baseline.rules", "--allow-field", "ip")
+	run(2, "evidence", "baseline.rules", "--weak=false")
+	run(2, "evidence", "baseline.rules", "--radio-id", "0")
+	run(2, "evidence", "baseline.rules", "--rule-id", "fabric.bgp_no_prefixes")
+	run(2, "evidence", "wireless.risk.list", "--collection-id", batch.ID, "--objects=false")
+	run(2, "evidence", "fabric.diagnose", "--collection-id", batch.ID, "--scenario", "overlay", "--objects=false")
+	run(2, "evidence", "baseline.rules", "--objects")
+	run(2, "evidence", "baseline.assess", "--topic", "ntp")
+	run(2, "evidence", "baseline.assess", "--device-key", strings.Repeat("a", 64))
+	run(2, "evidence", "baseline.findings", "--report", "../outside")
 	run(1, "evidence", "fabric.reproject", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	run(1, "evidence", "fabric.model", "--collection-id", "first", "--device-key", member.Receipt.DeviceKey())
 	for _, args := range [][]string{{"fabric.refresh"}, {"fabric.collect"}, {"fabric.change.apply"}, {"fabric.members", "--collection-id", "first", "--select", "site=lab"}, {"baseline.model", "--device-key", "d"}} {

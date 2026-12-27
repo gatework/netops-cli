@@ -25,7 +25,11 @@ import (
 )
 
 func domainOperations(wirelessOps []operator.Operation) []operator.Operation {
-	ops := slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wirelessOps)
+	return withBaseline(wirelessOps, baseline.Operations())
+}
+
+func withBaseline(wirelessOps, base []operator.Operation) []operator.Operation {
+	ops := slices.Concat(network.Operations(), bam.Operations(), base, fabric.Operations(), firemon.Operations(), swtele.Operations(), wirelessOps)
 	for i, op := range ops {
 		if op.ID == "fabric.collect.preview" {
 			ops[i] = fabric.ScopedCollectionPreview(op)
@@ -58,7 +62,10 @@ func buildCatalog() []operator.Operation {
 }
 
 func buildWithWireless(wirelessOps []operator.Operation) []operator.Operation {
-	ops := domainOperations(wirelessOps)
+	return assemble(domainOperations(wirelessOps))
+}
+
+func assemble(ops []operator.Operation) []operator.Operation {
 	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
 	ops = append(ops, historyOperation(), compareOperation(), diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
 	routeChangeOperations(ops)

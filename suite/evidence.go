@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	baseline "github.com/gatework/baseline/operator"
 	fabric "github.com/gatework/fabric/operator"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
@@ -29,8 +30,14 @@ func evidenceRoute(op operator.Operation) bool {
 		return false
 	}
 	switch action {
-	case "collect.preview", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "risk.evaluate", "diagnose":
+	case "collect.preview", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "risk.evaluate":
 		return module == "fabric" && op.Effect == "read"
+	case "diagnose":
+		return op.Effect == "read" && (module == "fabric" || module == "baseline")
+	case "rules", "assess", "findings", "gaps", "compare", "finding.recheck":
+		return module == "baseline" && op.Effect == "read"
+	case "refresh.one":
+		return module == "baseline" && op.Effect == "collect"
 	case "change.preview":
 		return module == "fabric" && op.Effect == "plan"
 	case "collections", "members", "model", "current":
@@ -53,8 +60,8 @@ func evidenceCommand() *cobra.Command {
 }
 
 func evidenceDeclaration() *cobra.Command {
-	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
-		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.refresh --select id=leaf-a"}
+	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、基线偏差、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
+		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.refresh --select id=leaf-a"}
 	f := c.Flags()
 	// Operator.CommandLine emits literal wire names such as collection_id.
 	// Normalize these aliases to the hyphenated flags shown by --help.
@@ -71,7 +78,7 @@ func evidenceDeclaration() *cobra.Command {
 	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
 	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
-	f.String("rule", "", "无线巡检规则 ID")
+	f.String("rule", "", "无线巡检规则 ID 或基线规则目录返回的引用")
 	f.String("severity", "", "风险级别")
 	f.String("before", "", "上一页的 next_before、无线较早批次 ID 或 Fabric 较早评估 ID")
 	f.String("after", "", "无线较晚批次 ID 或 Fabric 较晚评估 ID")
@@ -96,13 +103,24 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("change", "", "增量变更类型")
 	f.Int("vlan", 0, "VLAN")
 	f.Int("vni", 0, "VNI")
-	f.Int("limit", 50, "每页条数，1 到 100")
+	addBaselineEvidenceFlags(f)
+	f.Int("limit", 0, "每页 1 到 100 条，缺省按模块设置，基线 20 条")
 	f.Int("offset", 0, "跳过的结果条数")
 	f.Bool("all", false, "显式选择整个环境，仅限支持整网刷新的模块，SWTele 不支持")
 	f.StringArray("dimension", nil, "查询或刷新指定采集维度，可重复")
 	f.StringArray("select", nil, "刷新时必须显式选择设备，可重复")
 	f.StringArray("exclude", nil, "从刷新范围排除设备，可重复")
 	return c
+}
+
+func addBaselineEvidenceFlags(f *pflag.FlagSet) {
+	f.String("snapshot-id", "", "固定配置快照 ID")
+	f.String("report", "", "环境工件目录内的正式报告或分片目录")
+	f.String("finding-id", "", "问题标识")
+	f.String("topic", "", "按单个基线专项筛选规则")
+	f.String("platform", "", "按设备平台筛选基线规则")
+	f.Bool("objects", false, "基线巡检按对象显示判定")
+	f.String("revision", "", "续页时传递第一页的 revision")
 }
 
 // bindEvidenceReads captures the actual CLI flag types in the SDK's immutable
@@ -142,6 +160,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	for _, name := range []string{
 		"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
 		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
+		"report", "topic", "platform", "objects", "finding-id", "snapshot-id", "revision",
 		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
 		"region", "vrf", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
 	} {
@@ -150,7 +169,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		}
 		key := strings.ReplaceAll(name, "-", "_")
 		switch name {
-		case "weak":
+		case "weak", "objects":
 			fields[key], err = f.GetBool(name)
 		case "limit", "offset", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
@@ -169,9 +188,15 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 }
 
 func runEvidence(c *cobra.Command, args []string) error {
-	op, err := lookup(followUpOperations(), args[0])
+	var op operator.Operation
+	var err error
+	if strings.HasPrefix(args[0], "baseline.") && args[0] != "baseline.refresh" {
+		op, err = lookup(baseline.AtomicOperations(), args[0])
+	} else {
+		op, err = lookup(followUpOperations(), args[0])
+	}
 	if err != nil || !evidenceRoute(op) {
-		return fmt.Errorf("%w: 仅支持证据查询、无线与 Fabric 诊断、离线预览和显式补采", ncli.ErrUsage)
+		return fmt.Errorf("%w: 仅支持证据查询、基线原子巡检、无线与 Fabric 诊断、离线预览和显式补采", ncli.ErrUsage)
 	}
 	ncli.SetResultSchema(c, op.ID+".v1")
 	registry, err := operator.NewRegistry([]operator.Operation{op})
@@ -182,6 +207,9 @@ func runEvidence(c *cobra.Command, args []string) error {
 	fields, err := evidenceArguments(f)
 	if err != nil {
 		return err
+	}
+	if op.ID == "baseline.refresh.one" && f.Changed("all") {
+		return ncli.WithIssue(ncli.ErrUsage, "all", "constraint")
 	}
 	if all, _ := f.GetBool("all"); all {
 		if op.ID == "swtele.refresh" || op.Effect != "collect" || f.Changed("select") {
@@ -205,6 +233,9 @@ func runEvidence(c *cobra.Command, args []string) error {
 	doc, err := registry.Call(ctx, op.ID, fields, operator.Grants{"collect": op.Effect == "collect", "plan": op.ID == "fabric.change.preview"})
 	if errors.Is(err, operator.ErrArguments) {
 		issue := operator.ErrorIssue(err)
+		if issue.Code == "revision_changed" {
+			return term.WithIssue(fmt.Errorf("%w: 查询内容已变更，请从第一页重新读取", ncli.ErrUsage), term.Issue{Code: "revision_changed", Field: "revision"})
+		}
 		return ncli.WithIssue(fmt.Errorf("%w: %s 参数无效 %s，使用 netops describe %s 查看契约", ncli.ErrUsage, op.ID, issue.Field, op.ID), issue.Field, issue.Reason)
 	}
 	if err != nil {
@@ -302,4 +333,21 @@ func evidenceCaller(c *cobra.Command, op operator.Operation, args input) (contex
 		return nil, err
 	}
 	return fabric.WithLocalFields(c.Context(), property(args, "environment"), fields)
+}
+
+// Include the atomic read and scoped refresh routes in local CLI discovery.
+// Compatibility operations keep their original names and selectors.
+func cliCatalog() []operator.Operation {
+	ops := buildCatalog()
+	for _, item := range baseline.AtomicOperations() {
+		item.Route = []string{"netops", "evidence", item.ID}
+		item.Usage = strings.Join(item.Route, " ")
+		if i := slices.IndexFunc(ops, func(o operator.Operation) bool { return o.ID == item.ID }); i >= 0 {
+			ops[i] = item
+		} else {
+			ops = append(ops, item)
+		}
+	}
+	slices.SortFunc(ops, func(a, b operator.Operation) int { return strings.Compare(a.ID, b.ID) })
+	return ops
 }
