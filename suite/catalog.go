@@ -31,6 +31,7 @@ func domainOperations(wirelessOps []operator.Operation) []operator.Operation {
 			ops[i] = op.WithSelectorRoute("netops", "evidence", op.ID)
 		}
 	}
+	bindEvidenceReads(ops)
 	return ops
 }
 
@@ -55,12 +56,6 @@ func buildCatalog() []operator.Operation {
 
 func buildWithWireless(wirelessOps []operator.Operation) []operator.Operation {
 	ops := domainOperations(wirelessOps)
-	for i, op := range ops {
-		if evidenceRoute(op) {
-			ops[i].Route = []string{"netops", "evidence", op.ID}
-			ops[i].Usage = strings.Join(ops[i].Route, " ")
-		}
-	}
 	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
 	ops = append(ops, historyOperation(), compareOperation(), diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
 	routeChangeOperations(ops)

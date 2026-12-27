@@ -94,12 +94,12 @@ github.com/gatework/net-connector v0.30.0 h1:B2Rfk5VzUSOMn8tGNFAap94HadXewKwi0Yq
 github.com/gatework/net-connector v0.30.0/go.mod h1:z4DGBUF2gfXqfmxSmLpuB0kSoyEQQxEzN/sdjgXz1yM=
 github.com/gatework/netops/v2 v2.5.0 h1:PeEPaydC5MrX1xnela74EgSFkUDIGwLwUevOOafL+EA=
 github.com/gatework/netops/v2 v2.5.0/go.mod h1:DAqw7fU2RkBxaTRtdcweHUl1BmdHXS0tpS80EUN23Ew=
-github.com/gatework/netparse v0.4.0 h1:647L5UPXJE7lF9tewavMFKG0HpY74UB9v3npd7HLUDM=
-github.com/gatework/netparse v0.4.0/go.mod h1:F8b3WJC4p4ARIBRu+01CV2cWo9WXK5ZS6oLfHdMMji0=
+github.com/gatework/netparse v0.5.0 h1:iRIIC0Ln6mZUGRuOpzG/lsR0QkdAZOAJpzFQ6xVr0bY=
+github.com/gatework/netparse v0.5.0/go.mod h1:F8b3WJC4p4ARIBRu+01CV2cWo9WXK5ZS6oLfHdMMji0=
 github.com/gatework/swtele v0.25.0 h1:7DPMv326SuOXsKeQKo1bTR5cfVSqLxHem4URtORUBV4=
 github.com/gatework/swtele v0.25.0/go.mod h1:4iQ1nX0bPHD8r27Hj/ILZc4ysq8uhR+1yKtYzet6rfY=
-github.com/gatework/wireless v0.24.0 h1:bpdGrdp6OA5PznAX/Vbs43pv7f99DDkn+iD5wB1aM5w=
-github.com/gatework/wireless v0.24.0/go.mod h1:P8Nb3cGDZEe9qxWC1fuY+x1stDUmJgjegiGBMNNE9lQ=
+github.com/gatework/wireless v0.25.0 h1:ZcUhtWeDesrD/aA7G+7hmpj6uubIBH1pvMsQkC3YljQ=
+github.com/gatework/wireless v0.25.0/go.mod h1:MU62wj2a1qPA8daYVomlBEt5vNBaOSggv8T6t59ad3A=
 github.com/gliderlabs/ssh v0.3.8 h1:a4YXD1V7xMF9g5nTkdfnja3Sxy1PVDCj1Zg4Wb8vY6c=
 github.com/gliderlabs/ssh v0.3.8/go.mod h1:xYoytBv1sV0aL3CavoDuJIQNURXkkfPA/wxQ1pL1fAU=
 github.com/gobwas/glob v1.1.0 h1:CS8tIr7+5fu50N+tKsQy3osOU5jmhjHv0/ildcKAn2Q=

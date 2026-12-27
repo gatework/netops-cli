@@ -3,6 +3,7 @@ package suite_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -119,5 +120,87 @@ func TestEvidenceUsesSuiteEnvironment(t *testing.T) {
 	var doc struct{ Result struct{ Environment string } }
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || code != 1 || doc.Result.Environment != "lab" {
 		t.Fatal(code, err, out.String(), diag.String())
+	}
+}
+
+func TestWirelessEvidenceRoutes(t *testing.T) {
+	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
+	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
+	registry, err := operator.NewRegistry(suite.Operations())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op, ok := registry.Lookup("wireless.current"); !ok || !slices.Equal(op.Route, []string{"netops", "evidence", op.ID}) {
+		t.Fatal("missing current evidence route")
+	}
+	for _, action := range []string{
+		"controller.list", "controller.get", "ap.list", "ap.get", "radio.list", "bss.list",
+		"client.list", "client.associations", "auth.sessions", "client.diagnose",
+		"assessment.list", "risk.list", "risk.compare",
+	} {
+		id := "wireless." + action
+		op, ok := registry.Lookup(id)
+		if !ok || op.Effect != "read" || !slices.Equal(op.Route, []string{"netops", "evidence", id}) {
+			t.Fatalf("%s missing evidence route", id)
+		}
+		t.Run(action, func(t *testing.T) {
+			in := map[string]any{"environment": "lab", "limit": 1, "offset": 2, "device_key": "ac"}
+			switch action {
+			case "controller.list", "assessment.list":
+			case "risk.compare":
+				in["before"], in["after"] = "earlier", "later"
+			default:
+				in["collection_id"] = "sample"
+			}
+			switch action {
+			case "ap.get":
+				in["ap_key"] = "ap"
+			case "client.list":
+				in["radio_id"], in["weak"], in["ap_key"] = 1, false, "ap"
+			case "client.associations", "client.diagnose":
+				in["target"] = "192.0.2.1"
+			case "risk.list":
+				in["rule"], in["severity"] = "wireless.radio_busy", "medium"
+			}
+			argv, err := op.CommandLine(in)
+			if err != nil || len(argv) < 4 || argv[0] != "netops" || argv[1] != "evidence" || !slices.Contains(argv, id) {
+				t.Fatal(argv, err)
+			}
+			for key, v := range in {
+				if !slices.Contains(argv, fmt.Sprintf("--%s=%v", key, v)) {
+					t.Fatalf("missing %s in %v", key, argv)
+				}
+			}
+			var out, diag bytes.Buffer
+			cli := native.Runtime{Extend: suite.Register, Out: &out, Err: &diag}
+			code := cli.Run(t.Context(), argv[1:])
+			var doc struct{ Operation, Status string }
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || code > 1 || doc.Operation != id || doc.Status != "partial" {
+				t.Fatalf("%v returned %d: %s %s", argv, code, &out, &diag)
+			}
+		})
+	}
+}
+
+func TestWirelessEvidenceRejectsMixedArguments(t *testing.T) {
+	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
+	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"wireless.controller.list", "--limit", "101"},
+		{"wireless.ap.get", "--collection-id", "sample"},
+		{"wireless.client.diagnose", "--target", "192.0.2.1"},
+		{"wireless.client.list", "--collection-id", "sample", "--radio-id", "0"},
+		{"wireless.risk.compare", "--before", "sample"},
+		{"wireless.risk.compare", "--before", "sample", "--after", "sample"},
+		{"wireless.risk.list", "--collection-id", "sample", "--rule", "wireless.unknown"},
+		{"wireless.risk.list", "--collection-id", "sample", "--select", "id=ac1"},
+		{"wireless.change.apply", "--collection-id", "sample"},
+	} {
+		var out, diag bytes.Buffer
+		cli := native.Runtime{Extend: suite.Register, Out: &out, Err: &diag}
+		argv := append([]string{"evidence", "--json", "--environment", "lab"}, args...)
+		if code := cli.Run(t.Context(), argv); code != 2 || !json.Valid(out.Bytes()) {
+			t.Errorf("expected usage error for %v, got %d: %s %s", args, code, &out, &diag)
+		}
 	}
 }

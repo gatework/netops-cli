@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## v0.15.0（2026-12-27）
+
+- 通过 `netops evidence` 提供无线控制器、AP、射频、终端、认证和风险复验查询。保留既有证据命令和选择器。
+
 ## v0.14.0（2026-12-27）
 
 - `netops evidence` 统一提供当前证据、批次回放和定向补采。`netops compare` 可对照四域已保存的判断。保留 `gatework.operation.v2` 和 `--json`。
