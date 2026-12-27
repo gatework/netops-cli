@@ -161,13 +161,22 @@ func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
 }
 
 func TestNativeApplyHandoffKeepsImplicitEnvironment(t *testing.T) {
+	for _, module := range []string{"fabric", "firemon"} {
+		t.Run(module, func(t *testing.T) {
+			checkHandoff(t, module)
+		})
+	}
+}
+
+func checkHandoff(t *testing.T, module string) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_DATA_HOME", home)
 	root := bootstrap.VersionedDir(home)
 	t.Setenv("GATEWORK_ENVIRONMENT", "lab")
 	ref := strings.Repeat("a", 64)
-	if err := store.IndexChange(t.Context(), root, "lab", "fabric", ref, "", ""); err != nil {
+	if err := store.IndexChange(t.Context(), root, "lab", module, ref, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
@@ -176,10 +185,20 @@ func TestNativeApplyHandoffKeepsImplicitEnvironment(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, &out)
 	}
 	var doc struct {
-		Result struct{ CLI []string }
+		Result struct {
+			CLI   []string
+			Usage string
+		}
 		Status string
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Status != "requires_operator" || !slices.Equal(doc.Result.CLI, []string{"fabric", "change", "--apply", ref, "--confirm", ref, "--environment", "lab"}) {
+	confirm := ref
+	if module == "firemon" {
+		confirm = "CONFIRM_DIGEST"
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Status != "requires_operator" || !slices.Equal(doc.Result.CLI, []string{module, "change", "--apply", ref, "--confirm", confirm, "--environment", "lab"}) {
 		t.Fatalf("incomplete handoff: %v %s", err, &out)
+	}
+	if module == "firemon" && (!strings.Contains(doc.Result.Usage, "--confirm-scope") || !strings.Contains(doc.Result.Usage, "--environment lab")) {
+		t.Fatalf("incomplete approval instructions: %v", doc.Result.Usage)
 	}
 }

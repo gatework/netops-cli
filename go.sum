@@ -88,8 +88,8 @@ github.com/gatework/expect v0.11.0 h1:DarOiDVQ7OXCY6KF0UH8zCiLQYWEzIjnttoYG5FUG1
 github.com/gatework/expect v0.11.0/go.mod h1:S/0m2fDpOI/BiBWp0JtA3W7+gVWCEYZ6ckpCPKk6Z6Q=
 github.com/gatework/fabric v0.27.0 h1:9/hHNCr8f6qts7PvdU/BKHfTKP2+h2x9yYTUcn5z0/k=
 github.com/gatework/fabric v0.27.0/go.mod h1:TTqmosGPLbiWqyTfAVsDO4FvkmzCGW/tWD/x8awn3sY=
-github.com/gatework/firemon v0.29.0 h1:1AdoujIe54islamnuTwfRiKXkN1/OdNNzWOI4+AcaIE=
-github.com/gatework/firemon v0.29.0/go.mod h1:gFQEigXiM2bwXf7/1AguIrZYg5Nripgp0ZAw2/YVTxw=
+github.com/gatework/firemon v0.30.0 h1:OYa2W2h+6Z9gL7kWtYdKIyAgQiczO7AyPpgRX4wb2VI=
+github.com/gatework/firemon v0.30.0/go.mod h1:gFQEigXiM2bwXf7/1AguIrZYg5Nripgp0ZAw2/YVTxw=
 github.com/gatework/net-connector v0.28.0 h1:SqZtLNBti4KOrgaZSQS78oaqIzgm6nMj8SF0V+0RB3Q=
 github.com/gatework/net-connector v0.28.0/go.mod h1:vMWHwHB/WjFg6IFpDmmwJng94m5K8XIEyCmnEaiQB/M=
 github.com/gatework/netops v1.3.0 h1:+coSHpGFIzYBZK65ko/m0zxI6gq/vbcnmNhx98wMDAU=

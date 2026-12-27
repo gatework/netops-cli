@@ -17,6 +17,14 @@ netops export -o observations.sqlite
 
 定位与巡检读取当前环境的本地证据。按采集 ID 复核时加 `--collection ID`，读取下一页时加 `--offset N`。
 
+## Firemon 变更交接
+
+使用 `netops describe firemon.search --json` 核对当前提供方声明。访问查询由 `firemon search --snapshot ID --src 10.0.0.5 --dst 198.51.100.20 --service tcp/80 --strict --no-design --json` 执行。需要按前提推断时，人工查询可以省略 `--strict`。
+
+用 `netops change --show PLAN_DIGEST --environment lab --json` 查阅已登记的计划。Firemon 方案申请执行时，套件只返回 `requires_operator` 和所属环境，退出码为 4。运维人员应核对原始审批与设备现状，再在 Firemon CLI 填写 `CONFIRM_DIGEST`。分段审批另行填写 `--confirm-scope`。未知的操作状态按执行失败处理。
+
+netops-cli v0.11.0 使用 Firemon v0.30.0。查询、变更和工单复核升级到 v5。切换前保留原库和回执，使用原版本核实在途执行。重新导入或采集配置，并按模型 20 重建待审批计划。详见 [Firemon 接口迁移](https://github.com/gatework/firemon/blob/v0.30.0/docs/cli-json-v2.md)。
+
 ## 按批次查看证据
 
 `netops evidence` 与 MCP 使用相同的操作、权限效果、返回 schema 和分页。命令行参数名用连字符，JSON 字段用下划线。支持 swtele、fabric、wireless、baseline。默认输出缩进 JSON，`--json` 输出单行。下面的 ID 和设备键从上一步结果取得。
