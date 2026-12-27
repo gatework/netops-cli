@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,14 +20,16 @@ import threading
 import zipfile
 
 WORKSPACE = Path(__file__).resolve().parents[2]
+CONSUMERS = WORKSPACE / "consumers" if (WORKSPACE / "consumers").is_dir() else WORKSPACE
 TOOLS = ("netops", "baseline", "fabric", "wireless", "swtele")
-DATA = Path(".local/share/gatework/v1")
+DATA = Path(".local/share/gatework/v2")
 
 
 def executable(tool, binary_dir):
     if binary_dir:
         return (binary_dir / tool).resolve()
-    return WORKSPACE / ("netops-cli" if tool == "netops" else tool) / "bin" / tool
+    root = WORKSPACE / "netops-cli" if tool == "netops" else CONSUMERS / tool
+    return root / "bin" / tool
 
 
 # The fixture binds IPv4 localhost. Forward IPv6 localhost to that same SSH
@@ -57,6 +60,7 @@ class ForwardSSH(socketserver.BaseRequestHandler):
 
 
 def configure(settings, devices, port, keys):
+    assert 0 < port < 65536 and all(ipaddress.ip_address(d["mgmt"]).is_loopback for d in devices)
     inventory = settings / "devices.yml"
     inventory.write_text(json.dumps({"devices": devices}))
     profile = {"inventory": str(inventory), "ssh": {"port": port, "known_hosts": str(keys)}}
@@ -95,7 +99,7 @@ def check_selection(run, work, peer):
     for tool in TOOLS:
         directory = home / tool
         directory.mkdir()
-        fixtures = str(WORKSPACE / "wireless/vendors/h3c/testdata") if tool == "wireless" else ""
+        fixtures = str(CONSUMERS / "wireless/vendors/h3c/testdata") if tool == "wireless" else ""
         server = subprocess.Popen([peer, directory, fixtures], stdout=subprocess.PIPE, text=True)
         try:
             port = int(server.stdout.readline())
@@ -121,25 +125,23 @@ def check_selection(run, work, peer):
                 bridge = threading.Thread(target=forward.serve_forever, daemon=True)
                 bridge.start()
                 try:
-                    # A fresh store makes an unexpected saved configuration or
-                    # raw command output observable even when stdout is empty.
+                    # Neither empty nor invalid selections may dial or save evidence.
                     empty_scopes = [
-                        (["--exclude", "0.0.0.0/0", "--exclude", "::/0"], (0, 1, 2)),
+                        (["--exclude", "0.0.0.0/0", "--exclude", "::/0"], (1,)),
                         (["--exclude", "127.0.0.2-127.0.0.1"], (2,)),
                         (["--exclude", "127.0.0.1-127.0.0.256"], (2,)),
                     ]
                     database = home / DATA / "default.sqlite"
                     initial = evidence_counts(database)
                     for scope, codes in empty_scopes:
-                        attempt = run(tool, ["collect", *live_flags, *scope, "--json"],
-                                      codes=codes, machine=False, home=home)
+                        doc = run(tool, ["collect", *live_flags, *scope], codes=codes, home=home)
                         assert not (directory / "connections").exists() and forward.accepted == 0, (tool, scope)
-                        if attempt.stdout.strip():
-                            doc = json.loads(attempt.stdout)
-                            report = doc["result"] or {}
-                            assert not any(report.get(key) for key in ("receipts", "backups", "devices", "selected")), (tool, scope)
-                            assert not report.get("summary", {}).get("requested") and not doc.get("freshness"), (tool, scope)
-                            assert not any(row["status"] == "ready" for row in report.get("targets", [])), (tool, scope)
+                        report = doc["result"] or {}
+                        for result in (report, report.get("collect", {})):
+                            assert not any(result.get(key) for key in ("receipts", "backups", "devices", "selected")), (tool, scope)
+                            assert not result.get("summary", {}).get("requested"), (tool, scope)
+                            assert not any(row["status"] == "ready" for row in result.get("targets", [])), (tool, scope)
+                        assert not doc["evidence"] and not doc.get("freshness"), (tool, scope)
                         assert evidence_counts(database) == initial, (tool, scope)
                     expect(["collect", *mixed, *live_flags], both, False)
                     sessions = 2 if tool == "swtele" else 1
@@ -185,11 +187,24 @@ def evidence_counts(path):
         return conn.execute("SELECT (SELECT COUNT(*) FROM v1_members), (SELECT COUNT(*) FROM private_outputs)").fetchone()
 
 
+def check_export_receipt(doc, path, kind, source):
+    assert doc["result_version"] == 2
+    receipt = doc["result"]
+    assert receipt["kind"] == kind and receipt["source"] == source
+    assert receipt["environment"] == "default" and Path(receipt["file"]) == path
+    assert receipt["bytes"] == path.stat().st_size > 0
+    assert receipt["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def check_exports(run, work):
     source = work / DATA / "default.sqlite"
     public = work / "public.sqlite"
-    run("netops", ["export", "-o", str(public)])
+    doc = run("netops", ["export", "-o", str(public)])
+    check_export_receipt(doc, public, "public_sqlite", "default")
     with open_evidence(source) as src, open_evidence(public) as exported:
+        for db in (src, exported):
+            assert db.execute("PRAGMA user_version").fetchone() == (2,)
+            assert db.execute("PRAGMA application_id").fetchone() == (1196901718,)
         assert src.execute("SELECT environment,private FROM metadata").fetchone() == ("default", 1)
         assert exported.execute("SELECT environment,private FROM metadata").fetchone() == ("default", 0)
         modules = "SELECT DISTINCT module FROM v1_collections ORDER BY module"
@@ -204,15 +219,45 @@ def check_exports(run, work):
         observation, digest = src.execute("""SELECT observation_id,digest FROM private_outputs
             WHERE command='running-config' ORDER BY observation_id LIMIT 1""").fetchone()
     raw = work / "running-config.txt"
-    run("netops", ["export", "--evidence", observation, "-o", str(raw)])
-    assert hashlib.sha256(raw.read_bytes()).hexdigest() == digest
+    doc = run("netops", ["export", "--evidence", observation, "-o", str(raw)])
+    check_export_receipt(doc, raw, "observation_text", observation)
+    assert doc["result"]["sha256"] == digest
     other = work / "other.txt"
-    run("netops", ["export", "--environment", "other", "--evidence", observation, "-o", str(other)], (1,), False)
+    run("netops", ["export", "--environment", "other", "--evidence", observation, "-o", str(other)], (1,))
     assert not other.exists() and not (source.parent / "other.sqlite").exists()
     print("public SQLite coverage, private raw evidence and environment isolation passed", flush=True)
 
 
-def check(binary_dir, work):
+def operation(tool, args, code, output):
+    doc = json.loads(output)
+    details = tool, args, code, output[:600]
+    commands = args[:2] if args[0] in ("cache", "snapshot") else args[:1]
+    assert doc["schema"] == "gatework.operation.v2" and doc["operation"] == ".".join([tool, *commands]), details
+    assert doc["request_id"] and doc["generated"] and "result" in doc and "evidence" in doc, details
+    assert type(doc["result_version"]) is int and doc["result_version"] > 0, details
+    assert isinstance(doc["issues"], list) and isinstance(doc["next_actions"], list), details
+    statuses = {0: ("ok",), 1: ("partial", "failed", "denied"), 2: ("invalid",), 130: ("interrupted",)}
+    assert doc["status"] in statuses[code], details
+    if code:
+        assert any(issue["code"] and issue["exit_code"] == code for issue in doc["issues"]), details
+    return doc
+
+
+def check_wireless_health(doc):
+    # A single sample has no roaming history. Only this rule may be skipped.
+    assert doc["status"] == "partial"
+    controller, = doc["result"]["controllers"]
+    assessment = controller["assessment"]
+    skipped, = [rule for rule in assessment["rules"] if rule["state"] != "ran"]
+    assert skipped["rule"] == "wireless.pingpong" and skipped["state"] == "skipped"
+    assert skipped["reason"] == "insufficient_evidence" and skipped["missing"] == ["roaming_history"]
+    assert any(row["rule"] == "wireless.ap_not_running" for row in assessment["findings"])
+
+
+def check(binary_dir, work, netops_bin):
+    binaries = {tool: executable(tool, binary_dir) for tool in TOOLS}
+    if netops_bin:
+        binaries["netops"] = netops_bin.resolve()
     env = {"HOME": str(work), "PATH": os.environ["PATH"], "TERM": "dumb", "EXPECT_RECORD": "off",
            "NC_DEVICE_USERNAME": "fixture", "NC_DEVICE_PASSWORD": "fixture",
            "NETOPS_DEVICE_USERNAME": "fixture", "NETOPS_DEVICE_PASSWORD": "fixture"}
@@ -223,23 +268,21 @@ def check(binary_dir, work):
                    cwd=WORKSPACE / "netops-cli", check=True)
 
     def run(tool, args, codes=(0,), machine=True, home=None):
-        cli = [executable(tool, binary_dir), *args]
+        cli = [binaries[tool], *args]
         if machine:
             cli += ["--json"]
         p = subprocess.run(cli, cwd=home or work, env=(dict(env, HOME=str(home)) if home else env),
                            text=True, capture_output=True, timeout=45)
         if p.returncode not in codes:
             raise AssertionError((tool, args, p.returncode, p.stderr[-600:], p.stdout[:950]))
-        if machine and p.returncode not in (2, 130):
-            doc = json.loads(p.stdout)
-            assert doc["schema"].startswith(tool + ".") and doc["generated"] and "result" in doc
-            return doc
+        if machine:
+            return operation(tool, args, p.returncode, p.stdout)
         return p
 
     for tool in TOOLS:
         directory = work / tool
         directory.mkdir()
-        fixtures = str(WORKSPACE / "wireless/vendors/h3c/testdata") if tool == "wireless" else ""
+        fixtures = str(CONSUMERS / "wireless/vendors/h3c/testdata") if tool == "wireless" else ""
         server = subprocess.Popen([peer, directory, fixtures], stdout=subprocess.PIPE, text=True)
         try:
             port = int(server.stdout.readline())
@@ -250,6 +293,8 @@ def check(binary_dir, work):
             selection = ["--select", "127.0.0.1"]
             before = directory / "connections"
             assert run(tool, ["collect", "--online"], (2,), False).returncode == 2
+            invalid = run(tool, ["collect", "--online"], (2,))
+            assert invalid["result"] is None and invalid["issues"][0]["code"] == "invalid_arguments"
             assert not before.exists()
             acquired = run(tool, ["collect", *selection], codes=(1,) if tool == "swtele" else (0,))
             if tool == "swtele":
@@ -259,10 +304,16 @@ def check(binary_dir, work):
             assert before.read_text().splitlines() == ["1"]
             query = {"netops": ["cache", "status"], "baseline": ["check", "--topic", "snmp"],
                      "fabric": ["status"], "wireless": ["health"], "swtele": ["health"]}[tool]
-            query_codes = (1,) if tool == "swtele" else (0,)
+            query_codes = (1,) if tool in ("swtele", "wireless") else (0,)
             observed = run(tool, [*query, *selection], query_codes)
+            if tool == "wireless":
+                check_wireless_health(observed)
+                entry, = observed["evidence"]["controllers"]
+                receipt = entry["receipt"]
+                assert receipt["source"] == "stored" and receipt["stored"]
+                assert receipt["dimensions"] and all(d["status"] == "complete" for d in receipt["dimensions"])
             if tool == "swtele":
-                assert observed["freshness"]["assessment"]["missing_dimensions"]
+                assert observed["evidence"]["assessment"]["missing_dimensions"]
             run(tool, ["cache", "status", *selection])
             assert before.read_text().splitlines() == ["1"]
             server.terminate()
@@ -271,7 +322,9 @@ def check(binary_dir, work):
                 run(tool, [*query, "--offline", *selection], query_codes)
             else:
                 reuse = ["collect"] if tool == "netops" else [*query, "--collect"]
-                run(tool, [*reuse, "--max-age", "10m", *selection])
+                reused = run(tool, [*reuse, "--max-age", "10m", *selection], query_codes)
+                if tool == "wireless":
+                    check_wireless_health(reused)
             assert before.read_text().splitlines() == ["1"]
             print(tool, "loopback collection and stored query passed", flush=True)
         finally:
@@ -325,18 +378,24 @@ def check(binary_dir, work):
         listener.listen()
         listener.settimeout(8)
         configure(settings, devices, listener.getsockname()[1], directory / "known_hosts")
-        process = subprocess.Popen([executable("netops", binary_dir), "collect", "--select", "127.0.0.1"], cwd=work, env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            with listener.accept()[0]:
-                process.send_signal(signal.SIGINT)
-                out, err = process.communicate(timeout=8)
-            assert process.returncode == 130 and not out and err.count("已取消") == 1
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-    print("interrupt returned 130 with a single summary", flush=True)
+        for options in ([], ["--json"]):
+            args = ["collect", "--select", "127.0.0.1", *options]
+            process = subprocess.Popen([binaries["netops"], *args], cwd=work, env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                with listener.accept()[0]:
+                    process.send_signal(signal.SIGINT)
+                    out, err = process.communicate(timeout=8)
+                assert process.returncode == 130
+                if options:
+                    operation("netops", args, process.returncode, out)
+                else:
+                    assert not out and err.count("已取消") == 1
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    print("text and JSON interrupts returned 130 with a single summary", flush=True)
 
 
 if __name__ == "__main__":
@@ -344,6 +403,7 @@ if __name__ == "__main__":
         raise SystemExit("collection checks require assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, help="use binaries from a single directory")
+    parser.add_argument("--netops-bin", type=Path, help="override the netops binary")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="gatework-collection-test-") as tmp:
-        check(args.bin_dir, Path(tmp))
+        check(args.bin_dir, Path(tmp), args.netops_bin)

@@ -11,18 +11,19 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/store/environment"
-
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/journal"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/vendors"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/journal"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 // reviewedPlan is the complete private input to an apply. Source scripts are
@@ -34,20 +35,22 @@ type reviewedPlan struct {
 }
 
 type planScope struct {
-	Kind        string                     `json:"kind"`
-	Environment string                     `json:"environment"`
-	Inventory   string                     `json:"inventory,omitempty"`
-	SSH         sshSettings                `json:"ssh"`
-	Targets     []target                   `json:"targets"`
-	Topology    []topologyObservation      `json:"topology,omitempty"`
-	Snapshot    string                     `json:"snapshot,omitempty"`
-	Baselines   map[string]evidence.Digest `json:"configuration_baselines,omitempty"`
-	Parallel    int                        `json:"parallel"`
-	Timeout     time.Duration              `json:"timeout"`
-	StopAfter   int                        `json:"stop_after_failures"`
-	Policy      string                     `json:"success_policy"`
-	Save        bool                       `json:"save"`
-	Backup      bool                       `json:"backup"`
+	Kind           string                     `json:"kind"`
+	Environment    string                     `json:"environment"`
+	Inventory      string                     `json:"inventory,omitempty"`
+	SSH            sshSettings                `json:"ssh"`
+	Targets        []target                   `json:"targets"`
+	Topology       []topologyObservation      `json:"topology,omitempty"`
+	Snapshot       string                     `json:"snapshot,omitempty"`
+	SavePolicy     int                        `json:"save_policy,omitempty"`
+	SaveProcedures map[string]evidence.Digest `json:"save_procedures,omitempty"`
+	Baselines      map[string]evidence.Digest `json:"configuration_baselines,omitempty"`
+	Parallel       int                        `json:"parallel"`
+	Timeout        time.Duration              `json:"timeout"`
+	StopAfter      int                        `json:"stop_after_failures"`
+	Policy         string                     `json:"success_policy"`
+	Save           bool                       `json:"save"`
+	Backup         bool                       `json:"backup"`
 }
 
 type scriptReview struct {
@@ -117,7 +120,7 @@ func loadPlan(ctx context.Context, root, ref string) (reviewedPlan, error) {
 	if err = json.Unmarshal(b, &p); err != nil {
 		return p, err
 	}
-	if p.Schema != 1 || (p.Kind != "topology" && p.Kind != "deploy") || len(p.devices()) == 0 {
+	if p.Schema != 1 || (p.Kind != "topology" && p.Kind != "deploy" && p.Kind != "save") || len(p.devices()) == 0 {
 		return p, errors.New("计划内容无效")
 	}
 	return p, nil
@@ -154,13 +157,14 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	ctx := c.Context()
 	r.quiet = o.quiet
 	r.Out = c.OutOrStdout()
-	o.canonical = "netops.change.plan." + kind
+	action := planAction(c, kind)
+	o.canonical = "netops.change." + action
 	s, credentials, scripts, err := r.prepareCommand(ctx, kind, "plan", &o)
 	if err != nil {
 		return err
 	}
 	r.profile = s.profile
-	ds, rows, err := r.selectTargets(ctx, kind, s, credentials, o)
+	ds, rows, err := r.selectTargets(ctx, kind, "plan", s, credentials, o)
 	if err != nil {
 		return err
 	}
@@ -172,24 +176,17 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if len(ds) == 0 {
 		return fmt.Errorf("%w: 所选范围暂无设备", ncli.ErrNoData)
 	}
-	p := reviewedPlan{Schema: 1, Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH, Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy, Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot}
-	if kind == "deploy" {
-		p.Scripts = scripts
-		if p.Snapshot != "" {
-			p.Baselines, err = configurationBaselines(ctx, s, p)
-			if err != nil {
-				return err
-			}
+	p := reviewedPlan{
+		Schema: 1, Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH,
+		Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy,
+		Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot,
+	}
+	if kind == "deploy" || kind == "save" {
+		if err := prepareScripts(ctx, &p, s, ds, scripts); err != nil {
+			return err
 		}
 	} else {
-		env, err := o.prepareAccess(kind, "plan", ds, s, credentials)
-		if err != nil {
-			return err
-		}
-		d, err := r.operationDialer(ctx, kind, o, s, env)
-		if err != nil {
-			return err
-		}
+		d := r.operationDialer(kind, o, s, credentials)
 		err = r.topology(ctx, "plan", ds, d, s, o, &result)
 		if err != nil || !result.Success {
 			return errors.Join(err, r.render(result, o), &exitError{term.ExitError})
@@ -224,7 +221,46 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if err := environment.IndexChange(ctx, r.env().DataRoot(), s.Environment, "netops", string(id), "", ""); err != nil {
 		return err
 	}
-	return printReview(c, "plan."+kind, p.review(id))
+	return printReview(c, action, p.review(id))
+}
+
+// Bump when approval or dispatch semantics change, even if the vendor
+// procedure remains byte-for-byte identical.
+const savePolicyVersion = 1
+
+func prepareScripts(ctx context.Context, p *reviewedPlan, s settings, ds []device.Device, scripts map[string][]string) error {
+	if p.Kind == "save" {
+		p.Save = true
+	} else {
+		p.Scripts = scripts
+	}
+	if p.Save {
+		if !evidence.Digest(p.Snapshot).Valid() {
+			return fmt.Errorf("%w: 保存配置必须指定 --snapshot", ncli.ErrUsage)
+		}
+		p.SavePolicy = savePolicyVersion
+		p.SaveProcedures = make(map[string]evidence.Digest, len(ds))
+		registry := vendors.Builtin()
+		for _, dev := range ds {
+			drv, err := registry.Lookup(dev.Platform)
+			if err != nil {
+				return err
+			}
+			digest, err := connector.SaveDigest(drv)
+			if err != nil {
+				return err
+			}
+			p.SaveProcedures[dev.ID] = digest
+		}
+	}
+	if p.Snapshot != "" {
+		baselines, err := configurationBaselines(ctx, s, *p)
+		if err != nil {
+			return err
+		}
+		p.Baselines = baselines
+	}
+	return nil
 }
 
 func reviewTopologyTargets(result *runResult) (int, bool) {
@@ -262,6 +298,9 @@ func printReview(c *cobra.Command, action string, v review) error {
 			script = v.Scripts[""]
 		}
 		label := ""
+		if proc := v.SaveProcedures[row.Device.ID]; proc.Valid() {
+			label = fmt.Sprintf("  基线 %s  保存规程 %s", v.Baselines[row.Device.ID], proc)
+		}
 		if script.Count > 0 {
 			label = fmt.Sprintf("  脚本 %d 条 %s", script.Count, script.Digest)
 		}
@@ -414,12 +453,8 @@ func (p reviewedPlan) managedReview(ctx context.Context, environment, ref string
 	if p.Environment != environment {
 		return errors.New("netops: managed plan environment mismatch")
 	}
-	if p.Kind == "deploy" {
-		for _, dev := range p.devices() {
-			if !p.Baselines[dev.ID].Valid() {
-				return errors.New("netops: managed script requires a reviewed configuration snapshot for every target")
-			}
-		}
+	if err := p.validateBaselines(); err != nil {
+		return err
 	}
 	p.Targets = p.participants()
 	ds := make([]device.Device, 0, len(p.Targets))

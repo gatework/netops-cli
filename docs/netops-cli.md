@@ -8,6 +8,12 @@ Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
 套件从 `bam-cli/operator` 读取操作声明。使用 `netops describe bam.host.add --json` 和 `netops describe bam.host.resume --json` 可查看参数。两项操作均为人工交接，保留域名、网段、视图、执行 ID 及用户显式传入的选项。套件不会自动申请地址、写 DNS 或部署。运维人员在原环境使用 `bam host` 预览，显式选择 `--apply` 写入并核验回执。部署另需 `--deploy`，可能一并发布其他待部署的 DNS 变更。
 
+## 交换机运行证据
+
+先使用 `netops evidence swtele.collections --environment lab --json` 选择批次，再用 `swtele.members` 携带 `--collection-id` 确认设备键。查询模型时指定 `--device-key` 和 `--table`。批次号与 SWTele 台账的 `batch` 分开保存。
+
+经授权后，`netops evidence swtele.refresh --environment lab --select id=leaf-a --json` 可补采指定设备。此入口强制原生采集，不能用 `--all`。诊断建议保留选择和排除条件。已固定历史批次时不建议改采当前数据。整网采集和定期巡检由运维人员用 `swtele collect`、`swtele watch` 执行。
+
 ## 定位、巡检与变更审阅
 
 `netops locate` 按 IP 或 MAC 查询同一环境中的设备观测与 BAM 登记。`netops check` 按设备、规则和采集 ID 返回检查结果。两者默认读取本地数据库，缺证据时在 `issues` 说明原因。`--collection` 固定一次采集，适合复核当时的结论。BAM 登记带有独立的查询 ID、服务来源和配置 ID。定位与巡检每页默认返回 100 条，可用 `--limit` 调整到 1 至 1000 条。JSON 的 `pagination.total` 是符合条件的总行数，下一页使用 `pagination.next_offset` 作为 `--offset`。固定采集 ID 可保持翻页时的数据范围一致。
@@ -20,7 +26,7 @@ netops change --show "$PLAN" --environment lab
 netops change --verify "$ATTEMPT" --environment lab
 ```
 
-`netops describe --json` 默认返回 25 项操作摘要。可用 `--module wireless` 或 `--task change` 缩小范围，再用 `--offset`、`--limit` 翻页。用 `netops describe netops.path --json` 读取一个操作的完整输入、输出和权限声明。分页和筛选返回 `netops.describe.v2`。具名详情及 `--full` 返回原有的完整 `netops.describe.v1`，供依赖旧结构的脚本使用。单项详情、完整目录、分页筛选分别调用。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
+`netops describe --json` 默认返回 25 项操作摘要。可用 `--module wireless` 或 `--task change` 缩小范围，再用 `--offset`、`--limit` 翻页。用 `netops describe netops.path --json` 读取一个操作的完整输入、输出和权限声明。以上查询都返回 `operation=netops.describe`。分页和筛选的 `result_version` 为 2，具名详情及 `--full` 为 1。单项详情、完整目录、分页筛选分别调用。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
 
 ### 固定证据查询网络路径
 
@@ -36,7 +42,7 @@ netops path 192.0.2.20 198.51.100.8 --environment lab --json \
 
 `netops check` 的退出码按整个查询范围确定。已确认偏离时返回 3，缺测设备仍列在 `issues`。只有缺测时返回 1。翻页不改变结论，补采操作在 `next_actions` 中保留环境和设备选择范围。stdio 使用操作 ID 和 `arguments`，固定环境 HTTP 服务使用同一条建议的 `http.endpoint`、`http.tool` 和 `http.arguments`。跨模块 `change --show` 和 `--verify` 根据所选环境中记录的所有者执行；需要专业 CLI 下发时，JSON 的 `result.cli` 给出完整参数数组，退出码为 4。
 
-## 环境配置、导出和历史迁移
+## 环境配置、导出和新目录
 
 在 `~/.gatework/netops.yml` 声明各工具共用的环境。清单和凭据路径相对于这份文件解析。旧布局的环境配置也可以继续读取。
 
@@ -49,21 +55,19 @@ environments:
     runtime_ttl: 2h
 ```
 
-环境数据库的默认位置为 `~/.local/share/gatework/v1/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
+环境数据库的默认位置为 `~/.local/share/gatework/v2/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
 
 ```sh
-netops migrate --dry-run --environment default
-netops migrate --environment default
 netops export --environment default -o observations.sqlite
 netops export --environment default --evidence "$OBSERVATION" -o observation.txt
 netops export --environment default --private -o private-backup.sqlite
 ```
 
-加 `--json` 可读取 `netops.export.v2` 回执。原有 `result.file` 仍指向导出文件。`kind` 区分 `public_sqlite`、`private_backup` 和 `observation_text`。`environment` 来自数据库，`source` 是数据库环境名或原始观测 ID。`bytes` 和 `sha256` 可用于逐字节核对交付文件。
+加 `--json` 可读取操作名为 `netops.export`、结果版本为 2 的回执。原有 `result.file` 仍指向导出文件。`kind` 区分 `public_sqlite`、`private_backup` 和 `observation_text`。`environment` 来自数据库，`source` 是数据库环境名或原始观测 ID。`bytes` 和 `sha256` 可用于逐字节核对交付文件。
 
-`netops.path.v2` 的 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
+操作 `netops.path` 的结果版本为 2。 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
 
-迁移在数据根目录下建立临时库，核对 SQLite 完整性、外键和源文件后发布。历史 `.output` 与同名 `.txt` 内容不同时会报告冲突。迁移中断后再次运行原命令以继续。`netops migrate --restore-names` 可核对并还原迁移登记的旧文件名，已发布的数据库仍可查询。重复迁移会发现源文件变动并报告具体文件。
+v2 只在新目录中重建缓存和数据库。停止旧版本写入，封存原目录，旧数据只用原工具只读查看。不要复制旧快照、审批或执行记录到新目录。`netops migrate` 仅提供提示。
 
 共享库用设备 ID、管理地址、平台和逻辑视图识别设备。Fabric 与 Wireless 的环境离线读优先回放库中对应设备的采集。Baseline 和 Firemon 的离线配置读取会比较环境库与旧配置归档的观测时间，选取较新的已验证配置。显式指定的快照或批次按其原有身份回放。
 
@@ -77,6 +81,7 @@ bin/netops settings show --json
 bin/netops settings defaults
 bin/netops settings init
 bin/netops settings validate
+bin/netops settings validate candidate.yml --all-environments --json
 bin/netops inventory list --offline --json
 bin/netops collect --select site=hq --parallel 16
 bin/netops collect --select 192.0.2.10 --command 'show version'
@@ -135,24 +140,41 @@ bin/netops cache status --exclude 'site=hq role=lab'
 `change --show ATTEMPT` 可离线查看原执行，`change --verify ATTEMPT` 只读回原设备。
 脚本复核比对执行结束时的运行配置摘要，可证明该配置是否保持一致。任意 CLI 脚本的业务效果仍需对应领域检查。
 
+### 受审部署附带保存
+
+`change --plan --kind deploy --save` 还须提供 `--snapshot ID`。检查 `change --show` 的目标、快照、保存策略版本和每台设备的规程摘要。规程变化时原计划作废，重新规划和审阅。写入前预检规程，持久化发送意图后才可保存。拓扑规划既要求每项采集身份匹配，也不支持附带保存。外部导入的回显只可用于分析。需要正向证明时先显式只读采集。
+
+## 独立保存
+
+普通备份只读设备。`backup save` 和传输时附带的 `--save` 只给出迁移提示。受审脚本部署仍可在规划时显式选择 `--save`。需要单独保存启动配置时，先生成绑定所有目标配置基线和厂商保存规程的计划。
+
+```sh
+netops change --plan --kind save --environment lab --snapshot "$SNAPSHOT_ID" --select id=edge --json
+netops change --show "$PLAN_ID" --environment lab --json
+```
+
+由运维人员核对设备、配置摘要和规程，再走上文的人工确认与执行流程。执行前重新检查基线并取得设备租约。若保存可能已经发送，先按执行 ID 复核，禁止自动重试。`running_verified` 仅表示运行配置回读一致。启动配置需要独立证据。
+
 ## 配置和凭据
 
 发现顺序为 `--settings`、`NETOPS_CONFIG`、启动目录 `netops.yml`、
 `~/.gatework/netops.yml`。只加载一个文件。公开设置按参数、进程环境、工具 YAML、环境配置、默认值的优先级解析。YAML 路径相对配置文件，参数路径相对启动目录。初始化不覆盖现有文件。
-设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework/v1`，可分别用
+设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework/v2`，可分别用
 `GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 覆盖。工具设置可只包含 `environment: operator-network`。
 它引用 `environments/operator-network.yml` 中的清单、SSH 设置和凭据文件。`--environment` 优先于
 `GATEWORK_ENVIRONMENT` 和工具设置的环境名。清单路径相对声明它的 YAML 解析。
 
 环境的 `cache/` 存可刷新证据，`snapshots/` 存固定证据集，`tools/netops/` 存本工具的采集批次和变更记录。
 `collect` 默认备份运行配置，`latest/backup` 链接到带持久回执的批次，`runs/` 保存逐台报告。
-指定 `--command` 后采集只读运行回显。`--collection-dir DIR` 将本次采集和批次写到 `DIR/v1`。自定义数据根也按版本隔离，旧记录留给旧版本查看。
+指定 `--command` 后采集只读运行回显。`--collection-dir DIR` 将本次采集和批次写到 `DIR/v2`。自定义数据根也按版本隔离，旧记录留给旧版本查看。
 
 
 凭据文件查找顺序为 `--env-file`、环境配置的 `env_file`、与设置同名的 `.env`（如
 `~/.gatework/netops.env`）、配置目录中的 `.env`。进程环境覆盖凭据文件。
 凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
-Netdisco 使用来源身份定位缓存。会话录像默认关闭，在凭据文件中设置 `EXPECT_RECORD=on` 可为支持录像的采集显式开启。
+使用 Netdisco 缓存时，按来源、账号及可见范围配置独立的 `netdisco.cache_namespace` 或 `ND_CACHE_NAMESPACE`。`prefer` 的 `fallback_max_age` 只用于允许历史回退的读取。401、403、坏页、取消不会回退。过期清单仅供历史展示。刷新发现空数组会保留合法空集。实时采集不使用历史结果代替本轮数据。会话录像默认关闭，在凭据文件中设置 `EXPECT_RECORD=on` 可为支持录像的采集显式开启。
+
+普通校验报告 `scope=selected`、当前环境和环境文件。若 `ignored_declarations=true`，候选声明没有实际生效。改用 `settings validate FILE --all-environments` 逐个静态检查，报告 `scope=declared` 与环境列表。文件内相对路径按声明文件真实目录解析，环境变量和命令行按启动目录解析。此规则也适用于本地 TFTP 校验目录，远端地址保持原值。
 
 `--settings FILE` 选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`settings validate` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
 并显示本次选中的目标。
@@ -178,7 +200,7 @@ NETOPS_REMOTE_PASSWORD=...
 ```
 
 `NETOPS_<平台键>_*` 逐字段覆盖 `NETOPS_DEVICE_*`。公开环境变量包括
-`NETOPS_DIRECTORY`、`NETOPS_INVENTORY`、`NETOPS_PROTOCOL`、`NETOPS_TIMEOUT`（如 2m）、
+`NETOPS_DIRECTORY`、`NETOPS_INVENTORY`、`NETOPS_PROTOCOL`、`NETOPS_TIMEOUT`（如 2m）、`NETOPS_LOGIN_TIMEOUT`、
 `NETOPS_PARALLEL`、`NETOPS_HOST_KEY_POLICY`、`NETOPS_KNOWN_HOSTS`、`NETOPS_JUMP_HOST`、
 `NETOPS_TFTP_SERVER`、`NETOPS_TFTP_ROOT`、`ND_URL`、`ND_CACHE_MODE`。
 其余 Netdisco 参数使用 `netdisco` YAML 节，直接采用 netops 的配置字段。
@@ -203,8 +225,8 @@ devices:
   - {name: sw1, mgmt: 192.0.2.1, role: access}
 ```
 
-默认 SSH strict；首次连接需预先准备 known_hosts 或显式选择 accept_new。
-replace 必须显式指定专用 known_hosts；旧算法仅可在配置中显式开启。
+SSH 默认为 strict。首次连接需预先准备 known_hosts 或显式选择 `accept-new`。
+受管入口拒绝 `replace`。旧算法仅可在配置中显式开启。
 仅认证前连接失败可重试，每个登录密码只发送一次。跳板机通过显式 jump_host 配置，
 不解释系统 ssh 配置或 ProxyCommand。
 
@@ -213,7 +235,8 @@ replace 必须显式指定专用 known_hosts；旧算法仅可在配置中显式
 `collect`、普通 CLI 备份和只读回显采集在 stderr 显示完成数、成功、失败、进行中数量和耗时。备份中已跳过和待核实的设备分别计数。成功时 stdout 打印一次采集目录；部分失败时显示逐设备报告路径。`--details` 展开逐设备结果。
 `collect --details` 的交互终端面板还会列出登录、采集及落盘阶段、并发和耗时最长的设备；重定向时显示逐设备进度。
 `--quiet` 隐藏进度，结果及报告路径仍写 stdout。`--format json` 与 `--json` 选择相同的结果格式。自动化可用 `netops --json --quiet collect`，这两个选项也支持写在子命令之后。
-JSON 的 schema 由命令路径和版本组成，例如 `netops.collect.v1`。批次 report.json 与终端 JSON 使用相同模型。
+机器输出使用 `schema=gatework.operation.v2`，一次写一份 JSON。先核对 `operation`、`result_version` 和 `request_id`，再读 `status`、`result`、`issues`、`evidence` 和 `next_actions`。领域生命周期另看 `state`。批次 report.json 是持久化记录，结构独立于终端输出。
+成功退出 0，部分成功、失败或拒绝退出 1，参数错误退出 2，检查发现问题退出 3，待复核或需人工处理退出 4，中断退出 130。可能已发出设备命令时优先退出 4，按原执行 ID 复核。
 每个目标都有状态、稳定 failure.Code 与原因；没有把设备回显作为错误文本。
 部分结果、退出失败、取消与文件持久化状态会保留。输出失败使批次不完整。
 
@@ -242,8 +265,16 @@ SSH 目标使用配套的 v3 worker，路径由 `tftp.worker` 设置。
 
 旧 netman 用户可用 `settings defaults` 查看新配置结构，将原有设备与归档
 设置映射到 `ssh`、`netdisco` 和 `tftp`，按上文重命名凭据环境变量后
-运行 `settings validate`。自动化可按命令对应的 `netops.<命令路径>.v1` schema 读取报告。
+运行 `settings validate`。自动化按 `gatework.operation.v2` 读取结果。
 
 拓扑描述的读写能力由 NetOps SDK 的设备平台配置决定。H3C、Cisco 和 Hillstone 有描述
 变更支持，Huawei、Junos 可读取，PAN-OS 仅发现邻居。无相应能力的目标
 显示 `unsupported`。实际平台能力以命令预览和逐台报告为准。
+
+### 自动化调用的参数边界
+
+`--json` 可以显式传入 Go 布尔值，例如 `--json=1` 或 `--json=TRUE`。同一选项重复时取最后一次有效设置，因此 `--json --json=false` 在参数错误时仍走文本输出。`--json` 和 `--format` 的最终设置冲突时返回用法错误，只要任一选项请求 JSON，错误也用 JSON 表示。`--` 之后的参数以及 `-o`、`--settings` 等选项的值不参与格式判断。例如 `netops export -o --json` 中的 `--json` 是输出路径。
+
+选择设备的条件仅在创建计划时生效。调用 `netops change --show`、`netops change --verify` 或对应 MCP 工具时不得再传 `select`、`exclude`。前者接受 64 位计划摘要或 32 位执行 ID，后者只接受 32 位执行 ID，均使用小写十六进制。原执行范围和调用者当前权限仍会受到检查。环境名为 1 至 64 个 ASCII 字符，以字母或数字开头，其余字符可包含字母、数字、下划线和连字符。批次 ID 使用单独的约束。
+
+日志按 `request_id` 匹配 stdout 文档，`status` 为操作结果，`delivery_failed` 表示输出是否失败。机器输出短写可能使 JSON 无法解析，普通命令报告安全诊断 `operation_failed`。若变更已送达，应按回执提示先核查原执行。

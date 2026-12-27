@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/gatework/netops-cli/suite"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 )
 
 func TestEndpointEnvironment(t *testing.T) {

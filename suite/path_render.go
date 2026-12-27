@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 func (r *pathReport) render(cmd *cobra.Command, doc input) error {

@@ -12,22 +12,25 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/store/journal"
-	leasefile "github.com/gatework/netops/store/lease"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/net-connector/connector"
+	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/describe"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/journal"
+	leasefile "github.com/gatework/netops/v2/store/lease"
+	"github.com/gatework/netops/v2/term"
 )
 
 func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool) (resultErr error) {
@@ -72,15 +75,12 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	}
 	credentials := sync.OnceValues(func() (map[string]string, error) { return r.loadCredentials(ctx, path, o.envFile) })
 	s.Netdisco.CacheMode = string(inventory.CacheOnly)
-	inv, err := r.readInventory(ctx, s, credentials, false)
+	inv, err := r.readInventory(ctx, s, credentials, changeTargets)
 	if err != nil {
 		return err
 	}
-	for _, dev := range p.devices() {
-		cur, ok := inv.Lookup(dev.ID)
-		if !ok || !matchesDevice(dev, cur) {
-			return fmt.Errorf("%w: 已审设备身份变更 %s", bootstrap.ErrConfig, term.SingleLine(dev.ID))
-		}
+	if err := p.checkInventory(ctx, inv); err != nil {
+		return err
 	}
 	d := r.Dialer
 	if d == nil {
@@ -100,19 +100,81 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	return r.applyChange(c, p, root, ref, d)
 }
 
+func (p reviewedPlan) checkInventory(ctx context.Context, inv *device.Inventory) error {
+	authorize := p.authorize(ctx)
+	for _, dev := range p.devices() {
+		if err := authorize(dev); err != nil {
+			return err
+		}
+		cur, ok := inv.Lookup(dev.ID)
+		if !ok || !matchesDevice(dev, cur) {
+			return fmt.Errorf("%w: 已审设备身份变更 %s", bootstrap.ErrConfig, term.SingleLine(dev.ID))
+		}
+	}
+	return nil
+}
+
 func closeAttempt(j *journal.Attempt, result *error) {
 	if err := j.Close(); err != nil {
 		*result = errors.Join(*result, err)
 	}
 }
 
+// authorize binds each callback to a reviewed participant and the live scope.
+func (p reviewedPlan) authorize(ctx context.Context) func(device.Device) error {
+	targets := make(map[string]device.Device, len(p.Targets))
+	for _, d := range p.devices() {
+		targets[d.ID] = d
+	}
+	allow := operator.DeviceAuthorization(ctx)
+	return func(d device.Device) error {
+		expected, ok := targets[d.ID]
+		if !ok || !matchesDevice(expected, d) || allow != nil && !allow("netops", d) {
+			return operator.ErrDenied
+		}
+		return ctx.Err()
+	}
+}
+
 func (p reviewedPlan) validateBaselines() error {
-	if p.Kind != "deploy" {
+	if p.Kind == "save" && (!p.Save || p.Backup || len(p.Scripts) > 0) {
+		return bootstrap.ErrConfig
+	}
+	if p.Save {
+		if err := p.validateSave(); err != nil {
+			return err
+		}
+	} else if p.SavePolicy != 0 || len(p.SaveProcedures) != 0 {
+		return bootstrap.ErrConfig
+	}
+	if p.Kind != "deploy" && p.Kind != "save" {
 		return nil
 	}
 	for _, dev := range p.devices() {
 		if !p.Baselines[dev.ID].Valid() {
 			return fmt.Errorf("%w: 脚本执行需要带有全部目标配置基线的 --snapshot 计划", bootstrap.ErrConfig)
+		}
+	}
+	return nil
+}
+
+func (p reviewedPlan) validateSave() error {
+	ds := p.devices()
+	if p.SavePolicy != savePolicyVersion || (p.Kind != "save" && p.Kind != "deploy") || !evidence.Digest(p.Snapshot).Valid() || len(p.SaveProcedures) != len(ds) {
+		return bootstrap.ErrConfig
+	}
+	registry := vendors.Builtin()
+	for _, dev := range ds {
+		drv, err := registry.Lookup(dev.Platform)
+		if err != nil {
+			return err
+		}
+		digest, err := connector.SaveDigest(drv)
+		if err != nil {
+			return err
+		}
+		if digest != p.SaveProcedures[dev.ID] {
+			return fmt.Errorf("%w: 保存规程已变更，请重新规划", bootstrap.ErrConfig)
 		}
 	}
 	return nil
@@ -238,6 +300,9 @@ func (r Runtime) verifyChange(c *cobra.Command, p reviewedPlan, j *journal.Attem
 		if err := errors.Join(op, closeErr); err != nil {
 			return "failed", err
 		}
+		if p.Kind == "save" {
+			return "running_verified", nil
+		}
 		return "verified", nil
 	}})
 	for _, row := range rep.Results {
@@ -251,6 +316,9 @@ func (r Runtime) verifyChange(c *cobra.Command, p reviewedPlan, j *journal.Attem
 	result.Batch = rep.Summary()
 	result.Success = code == 0 && err == nil
 	result.State = "verified"
+	if p.Kind == "save" && result.Success {
+		result.State = "running_verified"
+	}
 	if !result.Success {
 		result.State = "unverified"
 	}
@@ -292,6 +360,11 @@ func reviewedReadback(ctx context.Context, p reviewedPlan, dev device.Device, j 
 	}
 	if rec.Plan != j.Plan || rec.Attempt != j.ID || !matchesDevice(rec.Device, dev) || !rec.Observed.Valid() || rec.Accepted != len(scriptsFor(p.Scripts, dev.Platform)) || rec.Pending != nil || rec.Saved != p.Save || rec.Code != "" {
 		return nil, errors.New("脚本执行回执不完整")
+	}
+	if p.Kind == "save" {
+		if len(record.Steps) != 1 || record.Steps[0].Stage != apply.StageSave || !record.Steps[0].Acked || record.Steps[0].Name != string(p.SaveProcedures[dev.ID]) || rec.Persistence == nil || !rec.Persistence.Sent || !rec.Persistence.Confirmed || rec.Persistence.Uncertain || rec.Observed != p.Baselines[dev.ID] {
+			return nil, change.ErrUnverified
+		}
 	}
 	if p.Backup {
 		body, _, identity, err := readArtifact(ctx, st.Root(), dev.ID)

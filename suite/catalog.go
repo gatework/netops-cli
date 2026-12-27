@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,13 +18,20 @@ import (
 	firemon "github.com/gatework/firemon/operator"
 	domain "github.com/gatework/netops-cli/internal/netops"
 	network "github.com/gatework/netops-cli/operator"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
 	swtele "github.com/gatework/swtele/operator"
 	wireless "github.com/gatework/wireless/operator"
 )
 
-func domainOperations() []operator.Operation {
-	return slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wireless.Operations())
+func domainOperations(wirelessOps []operator.Operation) []operator.Operation {
+	ops := slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wirelessOps)
+	for i, op := range ops {
+		if op.ID == "swtele.refresh" {
+			ops[i] = op.WithSelectorRoute("netops", "evidence", op.ID)
+		}
+	}
+	return ops
 }
 
 // Operations lists individually routable operations for this build. Each
@@ -42,7 +50,11 @@ func cloneOperations(ops []operator.Operation) []operator.Operation {
 
 // buildCatalog keeps the descriptors captured by the handlers private.
 func buildCatalog() []operator.Operation {
-	ops := domainOperations()
+	return buildWithWireless(wireless.Operations())
+}
+
+func buildWithWireless(wirelessOps []operator.Operation) []operator.Operation {
+	ops := domainOperations(wirelessOps)
 	for i, op := range ops {
 		if evidenceRoute(op) {
 			ops[i].Route = []string{"netops", "evidence", op.ID}
@@ -50,7 +62,7 @@ func buildCatalog() []operator.Operation {
 		}
 	}
 	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
-	ops = append(ops, diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"), network.CLIHandoff("migrate", "检查或迁移旧数据"))
+	ops = append(ops, diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
 	routeChangeOperations(ops)
 	slices.SortFunc(ops, func(a, b operator.Operation) int { return cmp.Compare(a.ID, b.ID) })
 	return ops
@@ -65,9 +77,13 @@ func routedChange(source operator.Operation, ops []operator.Operation) operator.
 			variants = append(variants, candidate.OutputSchema)
 		}
 	}
+	validate := operator.InputValidator(source.InputSchema)
 	routed := source
 	routed.OutputSchema = domain.ResultVariants(variants...)
 	routed.Invoke = func(ctx context.Context, in input) (input, error) {
+		if err := validate(in); err != nil {
+			return nil, err
+		}
 		op, name, found, err := ownerOperation(ctx, property(in, "environment"), property(in, "reference"), action, ops)
 		if err != nil {
 			return nil, err
@@ -78,7 +94,14 @@ func routedChange(source operator.Operation, ops []operator.Operation) operator.
 		if op.Effect != source.Effect {
 			return nil, fmt.Errorf("%s requires a different grant", op.ID)
 		}
-		return op.Invoke(ctx, input{"reference": in["reference"], "environment": name})
+		// A provider may narrow the public contract. Reject unsupported input
+		// instead of silently dropping a constraint before calling the owner.
+		args := maps.Clone(in)
+		args["environment"] = name
+		if err := operator.InputValidator(op.InputSchema)(args); err != nil {
+			return nil, err
+		}
+		return op.Invoke(ctx, args)
 	}
 	return routed
 }
@@ -93,18 +116,24 @@ func routeChangeOperations(ops []operator.Operation) {
 
 type input = map[string]any
 
+func environmentInput() input {
+	return input{"type": "string", "pattern": bootstrap.EnvironmentNamePattern}
+}
+
 func queryOperation(action, description string, run func(context.Context, input) (input, error)) operator.Operation {
 	properties := input{
 		"limit":  input{"type": "integer", "minimum": 1, "maximum": maxQueryRows, "default": defaultQueryRows},
 		"offset": input{"type": "integer", "minimum": 0, "maximum": maxQueryOffset, "default": 0},
 	}
-	for _, field := range []string{"environment", "collection"} {
-		properties[field] = input{"type": "string", "minLength": 1}
-	}
+	properties["environment"] = environmentInput()
+	properties["collection"] = input{"type": "string", "minLength": 1}
 	required := []string{}
 	if action == "locate" {
 		properties["target"] = input{"type": "string", "minLength": 1}
 		required = append(required, "target")
+		properties["region"] = input{"type": "string", "minLength": 1}
+		properties["vrf"] = input{"type": "string", "minLength": 1}
+		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": 16777215}
 	} else {
 		for _, key := range []string{"select", "exclude"} {
 			properties[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}}
@@ -128,10 +157,11 @@ func queryResultSchema(action string) input {
 	required := []string{"module"}
 	keys := "module collection_id device_id rule severity status observation_id failure"
 	if action == "locate" {
-		keys = "module collection_id device_key view site subject kind location observed_at observation_id lookup_id server network_cidr ip mac port vrf remote coverage"
+		keys = "module collection_id device_key view site region subject kind location observed_at observation_id lookup_id server network_cidr ip mac port vrf remote coverage"
 		required = append(required, "subject", "kind", "observed_at", "stale")
 		row["configuration_id"] = input{"type": "integer"}
 		row["vlan"] = input{"type": "integer"}
+		row["vni"] = input{"type": "integer"}
 		row["stale"] = input{"type": "boolean"}
 		row["incomplete"] = input{"type": "boolean"}
 		address := input{}
@@ -221,17 +251,18 @@ func (d *taskResult) gapAt(code, collectionID, deviceKey string) {
 }
 
 // CLI follow-ups use the same bindings as direct calls to the owning provider.
-var followUpOperations = sync.OnceValue(domainOperations)
+var followUpOperations = sync.OnceValue(func() []operator.Operation { return domainOperations(wireless.Operations()) })
 
 func (d *taskResult) suggest(operation, env string, scope input) {
+	if operation == "swtele.collect" {
+		operation = "swtele.refresh"
+	}
 	target, err := lookup(followUpOperations(), operation)
 	if err != nil {
 		return
 	}
 	args := input{"environment": env}
-	if operation == "swtele.collect" && scope["native-only"] == true {
-		args["native-only"] = true
-	}
+
 	for _, key := range []string{"select", "exclude"} {
 		values, err := conditions(scope[key])
 		if err != nil {

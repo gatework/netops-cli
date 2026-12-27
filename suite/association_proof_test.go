@@ -1,14 +1,15 @@
 package suite
 
 import (
+	"errors"
 	"net/netip"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/device"
+	store "github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele"
 	access "github.com/gatework/swtele/locate"
 	telemetry "github.com/gatework/swtele/operator"
@@ -36,6 +37,14 @@ func TestStationPathNeedsCompleteUniqueProof(t *testing.T) {
 			switch id {
 			case "missing":
 				m.Receipt.Dimensions = nil
+				invalid := store.Collection{Module: "wireless", ID: id, Started: now, Finished: now, Devices: []store.Member{m}}
+				if err := store.Publish(t.Context(), root, "lab", invalid); !errors.Is(err, store.ErrUnattestedCommand) {
+					t.Fatalf("missing command proof admitted: %v", err)
+				}
+				// A witnessed command without client coverage must still not
+				// establish the wireless junction.
+				m.Receipt = seed.Receipt.Clone()
+				m.Receipt.Dimensions[0].Dimension = "other"
 			case "failed":
 				other := device.Device{ID: "ac2", Platform: "h3c_wireless", Mgmt: netip.MustParseAddr("192.0.2.3")}
 				failed := store.Member{Device: other}

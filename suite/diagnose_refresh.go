@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
 )
 
 func (d *Diagnosis) refreshDomains() []string {
@@ -121,6 +121,9 @@ func collectEvidence(ctx context.Context, req DiagnoseRequest, module string) (s
 }
 
 func diagnosticAction(module string) string {
+	if module == "swtele" {
+		return "swtele.refresh"
+	}
 	if module == "baseline" {
 		return "baseline.check.collect"
 	}
@@ -134,7 +137,7 @@ func (req DiagnoseRequest) collectionArguments(module string) input {
 		args["exclude"] = req.Exclude
 	}
 	if module == "swtele" {
-		args["native-only"] = true
+		delete(args, "max-age")
 	}
 	return args
 }

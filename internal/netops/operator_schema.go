@@ -8,14 +8,15 @@ import (
 	"strings"
 	"sync"
 
-	settingscli "github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/snapshot"
+	settingscli "github.com/gatework/netops/v2/cli/settings"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type settingsResult struct {
 	settingscli.Locations
-	Settings settings `json:"settings"`
+	PathSources map[string]string `json:"path_sources,omitempty"`
+	Settings    settings          `json:"settings"`
 }
 
 type memberIntegrity struct {
@@ -38,13 +39,11 @@ var resultTypes = sync.OnceValue(func() map[string]map[string]any {
 		"netops.inventory.list.live": run, "netops.topology.discover.live": run, "netops.topology.discover.collect": run, "netops.inventory.list": run, "netops.topology.discover": run, "netops.collect": run,
 		"netops.cache.status":  operator.ResultSchemaFor[collectionObservations](),
 		"netops.settings.show": settings, "netops.settings.defaults": settings,
-		"netops.settings.validate": operator.ResultSchemaFor[struct {
-			Valid bool   `json:"valid"`
-			Path  string `json:"path"`
-		}](),
-		"netops.snapshot.list": operator.ResultSchemaFor[[]string](), "netops.snapshot.show": operator.ResultSchemaFor[snapshotResult](),
+		"netops.settings.validate": operator.ResultSchemaFor[validationResult](),
+		"netops.snapshot.list":     operator.ResultSchemaFor[[]string](), "netops.snapshot.show": operator.ResultSchemaFor[snapshotResult](),
 		"netops.backup.plan": run, "netops.change.plan.collect": planResult, "netops.change.plan.live": planResult, "netops.change.plan": planResult, "netops.change.verify": attempt,
-		"netops.change.show": ResultVariants(plan, attempt),
+		"netops.change.plan.save": plan,
+		"netops.change.show":      ResultVariants(plan, attempt),
 	}
 })
 

@@ -10,21 +10,21 @@ import (
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 // backupDialer augments the port, leaving backup parsing, versioning and batch
@@ -32,18 +32,18 @@ import (
 type backupDialer struct {
 	ops.Dialer
 
-	shared   *archive.Archive
-	save     bool
-	st       *store.Store
-	now      func() time.Time
+	shared *archive.Archive
+	st     *store.Store
+
 	mu       sync.Mutex
 	receipts []backup.FileReceipt
 	progress *backupProgress
 }
 type backupSession struct {
 	ops.Session
-	dev  device.Device
-	text string
+	dev      device.Device
+	text     string
+	observed time.Time
 }
 
 func (s *backupSession) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
@@ -52,22 +52,12 @@ func (s *backupSession) ConfigCapture(ctx context.Context) (string, capture.Capt
 	if err != nil {
 		return "", raw, err
 	}
-	s.text = text
+	s.text, s.observed = text, raw.RecordedAt()
 	return text, raw, nil
 }
 func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	var wrapped *backupSession
 	op, closeErr := d.Dialer.Open(ctx, dev, func(ctx context.Context, s ops.Session) error {
-		if d.save {
-			d.progress.stage(dev, backupSave, time.Now())
-			saver, ok := s.(ops.Saver)
-			if !ok {
-				return failure.New(failure.CodeUnsupported, "save")
-			}
-			if err := saver.Save(ctx); err != nil {
-				return err
-			}
-		}
 		_, ok := s.(ops.ConfigCapturer)
 		if !ok {
 			return failure.New(failure.CodeUnsupported, "backup: config reader")
@@ -78,10 +68,10 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 	})
 	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	at := d.now()
+	var at time.Time
 	var text string
 	if wrapped != nil {
-		text = wrapped.text
+		text, at = wrapped.text, wrapped.observed
 	}
 	if d.shared != nil {
 		_, storeErr := d.shared.ObserveSession(pc, dev, dev.Labels["view"], cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
@@ -130,14 +120,14 @@ func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s
 	if reused := len(ds) - len(live); reused > 0 {
 		r.emit("有效期内复用配置备份 %d 台\n", reused)
 	}
-	adapted := &backupDialer{Dialer: d, save: o.save, st: st, now: r.Now}
+	adapted := &backupDialer{Dialer: d, st: st}
 	if s.profile != nil {
 		adapted.shared, err = archive.Open(filepath.Join(s.profile.CacheDir, "configurations"))
 		if err != nil {
 			return err
 		}
 	}
-	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details || o.save)
+	display := r.backupDisplay(ctx, len(live), len(result.Targets)-len(ds), s.Parallel, o.details)
 	adapted.progress = display.stages
 	rep, err := ops.Backup(ctx, ops.BackupRequest{Devices: live, Dialer: adapted, Archive: ar, Workers: s.Parallel, Timeout: s.Timeout, Events: display.events, Dialect: dialect, Now: r.Now})
 	if display.close != nil {
@@ -257,7 +247,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 			break
 		}
 		dev := byHost[c.Host]
-		a, saveErr := writeRuntimeArtifact(ctx, st, dev, c, o.directory != "")
+		a, saveErr := writeRuntimeArtifact(ctx, st, dev, c, r.env().EnvironmentName(s.profile), o.directory != "")
 		if a.Path != "" {
 			result.Artifacts = append(result.Artifacts, a)
 		}
@@ -285,11 +275,16 @@ func (r Runtime) runtimeStore(ds []device.Device) (ops.Snapshots, error) {
 	if err != nil {
 		return nil, err
 	}
-	return snapshot.Open(dir)
+	inv, report := device.New(ds)
+	if len(report.Rejected) > 0 {
+		return nil, failure.New(failure.CodeInvalid, "runtime inventory")
+	}
+	return snapshot.NewFleet(dir, inv), nil
 }
 
-func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Device, c capture.Capture, exportText bool) (artifact, error) {
-	if err := snapshot.WriteDir(ctx, filepath.Join(st.Root(), dev.Mgmt.String()), c); err != nil {
+func writeRuntimeArtifact(ctx context.Context, st *store.Store, dev device.Device, c capture.Capture, environment string, exportText bool) (artifact, error) {
+	dir := filepath.Join(st.Root(), dev.Mgmt.String())
+	if err := snapshot.WriteExport(ctx, dir, environment, dev, c); err != nil {
 		return artifact{}, err
 	}
 	if !exportText {

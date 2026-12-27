@@ -7,25 +7,25 @@ import (
 	"io"
 	"io/fs"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 type coverageRow struct {
@@ -61,17 +61,22 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 			return err
 		}
 		r.profile = s.profile
-		status, err := r.observations(ctx, s.Directory, sel)
+		s.Netdisco.CacheMode = string(inventory.CacheOnly)
+		inv, err := r.readInventory(ctx, s, func() (map[string]string, error) { return r.loadCredentials(ctx, path, base.envFile) }, historyOnly)
+		if s.profile == nil && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
+			// A historical receipt cannot grant present-day access to a
+			// device when the caller needs inventory-based authorization.
+			if allow := operator.DeviceAuthorization(ctx); allow != nil && !allow("netops", device.Device{}) {
+				return operator.ErrDenied
+			}
+			inv, err = snapshot.Discover(ctx, r.topologySnapshot())
+		}
 		if err != nil {
 			return err
 		}
-		s.Netdisco.CacheMode = string(inventory.CacheOnly)
-		inv, err := r.readInventory(ctx, s, func() (map[string]string, error) { return r.loadCredentials(ctx, path, base.envFile) }, false)
-		switch {
-		case err == nil:
+		status, err := r.observations(ctx, s.Directory, inv, sel)
+		if err == nil && inv.Len() > 0 {
 			err = status.coverage(ctx, inv, sel, s.profile)
-		case errors.Is(err, errMissingInventory), errors.Is(err, inventory.ErrCacheEmpty):
-			err = nil // Standalone backups retain their own durable selection manifest.
 		}
 		if err != nil {
 			return err
@@ -94,23 +99,19 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 }
 
 func (s *collectionObservations) coverage(ctx context.Context, inv *device.Inventory, sel device.Selector, profile *bootstrap.Environment) error {
-	var fleet *snapshot.Fleet
+	root := filepath.Join(s.Directory, "runtime")
 	var configs *archive.Archive
 	if profile != nil {
 		s.Environment = profile.Name
-		fleet = snapshot.NewFleet(profile.CacheDir, inv)
+		root = profile.CacheDir
 		var err error
 		configs, err = archive.OpenExisting(filepath.Join(profile.CacheDir, "configurations"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
+	fleet := snapshot.NewFleet(root, inv)
 	covered := make(map[string]bool)
-	for _, rec := range s.Runtime {
-		if d, ok := inv.ByAddr(rec.Device.Mgmt); ok && matchesDevice(rec.Device, d) && receiptFailure(rec) == "" {
-			covered[d.ID] = true
-		}
-	}
 	if s.Backup != nil {
 		for _, rec := range s.Backup.Records {
 			if d, ok := inv.ByAddr(rec.Host); ok && rec.Matches(d) && rec.Status == backup.StatusAvailable {
@@ -119,15 +120,29 @@ func (s *collectionObservations) coverage(ctx context.Context, inv *device.Inven
 		}
 	}
 	s.Devices = []coverageRow{}
-	for _, d := range inv.Select(sel) {
-		row := coverageRow{Device: d.ID, Covered: covered[d.ID]}
-		if fleet != nil {
-			if err := row.sharedCoverage(ctx, d, fleet, configs); err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				row.Failure = failure.CodeStorage
+	allow := operator.DeviceAuthorization(ctx)
+	for _, d := range inv.All() {
+		if allow != nil && !allow("netops", d.Clone()) {
+			continue
+		}
+		dev, match, err := selectedDevice(ctx, sel, d, root, nil)
+		if err != nil {
+			return err
+		}
+		if !match {
+			continue
+		}
+		row := coverageRow{Device: dev.ID, Covered: covered[dev.ID]}
+		if profile != nil {
+			err = row.sharedCoverage(ctx, dev, fleet, configs)
+		} else {
+			err = s.runtimeCoverage(ctx, dev, fleet, &row)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			row.Failure = failure.CodeStorage
 		}
 		s.Devices = append(s.Devices, row)
 	}
@@ -163,7 +178,7 @@ func (row *coverageRow) sharedCoverage(ctx context.Context, d device.Device, fle
 	return nil
 }
 
-func (r Runtime) observations(ctx context.Context, runs string, sel device.Selector) (collectionObservations, error) {
+func (r Runtime) observations(ctx context.Context, runs string, inv *device.Inventory, sel device.Selector) (collectionObservations, error) {
 	status := collectionObservations{Directory: r.latest()}
 	if r.collectionRoot != "" {
 		runs = filepath.Join(r.collectionRoot, "runs")
@@ -173,7 +188,7 @@ func (r Runtime) observations(ctx context.Context, runs string, sel device.Selec
 		return status, err
 	}
 	if dir != nil {
-		available, err := selectedBackups(ctx, dir, sel)
+		available, err := selectedBackups(ctx, dir, inv, sel)
 		if err != nil {
 			return status, err
 		}
@@ -181,44 +196,23 @@ func (r Runtime) observations(ctx context.Context, runs string, sel device.Selec
 			status.Backup = &available
 		}
 	}
-	path := filepath.Join(status.Directory, "runtime")
-	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
-		return status, nil
-	} else if err != nil {
-		return status, err
-	}
-	snap, err := snapshot.Open(path)
-	if err != nil {
-		return status, err
-	}
-	hosts, err := snap.StatusHosts()
-	if err != nil {
-		return status, err
-	}
-	for _, addr := range hosts {
-		if !sel.MayMatchAddress(addr) {
-			continue
-		}
-		rec, ok, err := runtimeReceipt(ctx, snap, addr)
-		if err != nil {
-			return status, err
-		}
-		if ok {
-			dev, match, err := selectedDevice(ctx, sel, rec.Device, path, nil)
-			if err != nil {
-				return status, err
-			}
-			if match {
-				rec.Device = dev
-				rec.Device.Labels = nil
-				status.Runtime = append(status.Runtime, rec)
-			}
-		}
-	}
 	return status, ctx.Err()
 }
 
-func selectedBackups(ctx context.Context, dir *backup.Directory, sel device.Selector) (backup.Observations, error) {
+func selectedBackups(ctx context.Context, dir *backup.Directory, inv *device.Inventory, sel device.Selector) (backup.Observations, error) {
+	if allow := operator.DeviceAuthorization(ctx); allow != nil {
+		// Check both the current grant and the recorded identity before
+		// verification opens a body. Reassigned addresses cannot inherit
+		// an old device's evidence or contribute to coverage totals.
+		return dir.VerifiedObservations(ctx, func(row backup.Record) bool {
+			current, ok := inv.ByAddr(row.Host)
+			recorded := row.Device()
+			if !ok || recorded.Platform == "" || !row.Matches(current) || !allow("netops", current.Clone()) || !allow("netops", recorded) {
+				return false
+			}
+			return sel.MatchNames(current, row.Name)
+		})
+	}
 	if sel.Empty() {
 		return dir.VerifiedObservations(ctx, nil)
 	}
@@ -250,19 +244,33 @@ func openBackupAttempt(ctx context.Context, runs, latest string) (*backup.Direct
 	return backup.Open(ctx, path)
 }
 
-func runtimeReceipt(ctx context.Context, snap *snapshot.Store, addr netip.Addr) (cache.Receipt, bool, error) {
-	st, _, err := snap.Status(ctx, addr)
+func (s *collectionObservations) runtimeCoverage(ctx context.Context, d device.Device, fleet *snapshot.Fleet, row *coverageRow) error {
+	rec, ok, err := runtimeReceipt(ctx, fleet, d)
+	if err != nil || !ok {
+		return err
+	}
+	if rec.DeviceKey() != cache.DeviceKey(d, d.Labels["view"]) {
+		return snapshot.ErrCorrupt
+	}
+	row.Covered = row.Covered || receiptFailure(rec) == ""
+	rec.Device = d
+	rec.Device.Labels = nil
+	s.Runtime = append(s.Runtime, rec)
+	return nil
+}
+
+func runtimeReceipt(ctx context.Context, snap *snapshot.Fleet, dev device.Device) (cache.Receipt, bool, error) {
+	st, _, err := snap.Status(ctx, dev.Mgmt)
 	if err != nil {
 		return cache.Receipt{}, false, err
 	}
 	if st.Receipt != nil {
 		return *st.Receipt, true, nil
 	}
-	dev := device.Device{ID: addr.String(), Mgmt: addr}
 	if st.Failed() {
 		return cache.Receipt{Device: dev, Source: cache.SourceUnavailable, Failure: st.Failure}, true, nil
 	}
-	c, ok, err := snap.Load(ctx, addr)
+	c, ok, err := snap.Load(ctx, dev.Mgmt)
 	if err != nil || !ok {
 		return cache.Receipt{}, false, err
 	}

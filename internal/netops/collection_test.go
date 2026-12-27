@@ -6,10 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestBackupAndExecCollectionLocation(t *testing.T) {
@@ -32,7 +32,7 @@ func TestBackupAndExecCollectionLocation(t *testing.T) {
 			if mode == "override" {
 				shared := t.TempDir()
 				r.Environ["GATEWORK_COLLECTIONS_DIR"] = shared
-				want = filepath.Join(shared, "v1", "netops", "latest")
+				want = filepath.Join(shared, "v2", "netops", "latest")
 			}
 			for _, args := range [][]string{{"collect", "--quiet"}, {"collect", "--command", "show version", "--quiet"}} {
 				if code := r.Run(t.Context(), args); code != 0 {
@@ -51,7 +51,7 @@ func TestBackupAndExecCollectionLocation(t *testing.T) {
 			if err != nil || body != config {
 				t.Fatal("stored configuration differs", err)
 			}
-			snap, err := snapshot.Open(filepath.Join(want, "runtime"))
+			snap, err := snapshot.OpenDevice(filepath.Join(want, "runtime"), testDevice("1"))
 			if err != nil {
 				t.Fatal(err)
 			}

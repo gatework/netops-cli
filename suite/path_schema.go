@@ -4,7 +4,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/swtele"
 )
 

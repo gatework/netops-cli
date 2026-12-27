@@ -20,12 +20,12 @@ import (
 	sshtransport "github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/vendors"
 	archiveclient "github.com/gatework/netops-cli/internal/archive"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store"
 )
 
 type exporter interface {
@@ -178,15 +178,6 @@ func (r Runtime) transferOne(ctx context.Context, dev device.Device, d ops.Diale
 	}
 	perform := func(ctx context.Context) error {
 		op, ce := d.Open(ctx, dev, func(ctx context.Context, session ops.Session) error {
-			if o.save {
-				saver, ok := session.(ops.Saver)
-				if !ok {
-					return failure.New(failure.CodeUnsupported, "save")
-				}
-				if err := saver.Save(ctx); err != nil {
-					return err
-				}
-			}
 			ex, ok := session.(exporter)
 			if !ok {
 				return failure.New(failure.CodeUnsupported, "export: session")

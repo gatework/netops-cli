@@ -2,6 +2,7 @@
 """Build nine sibling commands against temporary modfiles, without publishing."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,13 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def verify(directory, check):
+    env = os.environ.copy()
+    env.setdefault("GATEWORK_CONSUMERS_DIR", str(ROOT))
     subprocess.run(
         ["sh", "scripts/build-local.sh", "go", "suite", directory / "bin"],
-        cwd=ROOT / "net-mcp", check=True,
+        cwd=ROOT / "net-mcp", check=True, env=env,
     )
     if check:
         subprocess.run(["./scripts/check-consumers.sh", "isolated"],
-                       cwd=ROOT / "netops", check=True)
+                       cwd=ROOT / "netops", check=True, env=env)
 
 
 if __name__ == "__main__":

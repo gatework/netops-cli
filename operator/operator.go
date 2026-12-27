@@ -3,7 +3,7 @@ package operator
 
 import (
 	domain "github.com/gatework/netops-cli/internal/netops"
-	op "github.com/gatework/netops/operator"
+	op "github.com/gatework/netops/v2/operator"
 )
 
 // Operations returns the executable tasks and human-operated routes.
@@ -18,6 +18,7 @@ func Operations() []op.Operation {
 		{Path: "cache.status", Effect: "read"},
 		{Path: "backup.plan", Effect: "plan"},
 		{Path: "collect", Effect: "collect", Flags: "max-age parallel"},
+		{Path: "change", Effect: "plan", Action: "plan.save", Flags: "snapshot", Required: "snapshot", Fixed: []string{"--plan", "--kind=save"}},
 		{Path: "change", Effect: "plan", Action: "plan", Flags: "snapshot", Fixed: []string{"--kind=topology", "--offline"}},
 		{Path: "change", Action: "plan.collect", Effect: "collect+plan", Flags: "max-age", Fixed: []string{"--plan", "--kind=topology", "--collect"}},
 		{Path: "change", Action: "plan.live", Effect: "collect+plan", Fixed: []string{"--plan", "--kind=topology", "--live"}},
@@ -27,10 +28,12 @@ func Operations() []op.Operation {
 		{Path: "snapshot.show", Effect: "read", Operands: "target"},
 		{Path: "change", Effect: "read", Action: "show"},
 		{Path: "change", Effect: "operator_cli", Action: "apply"},
-		{Path: "change", Effect: "verify", Action: "verify"},
+		{Path: "change", Effect: "verify", Action: "verify", ExecutionIDOnly: true},
 	})
 	for i := range ops {
 		switch ops[i].ID {
+		case "netops.change.plan.save":
+			ops[i].Route = []string{"netops", "change", "--plan", "--kind=save"}
 		case "netops.change.plan":
 			ops[i].Route = []string{"netops", "change", "--plan", "--kind=topology", "--offline"}
 		case "netops.change.plan.live":
@@ -38,7 +41,9 @@ func Operations() []op.Operation {
 		case "netops.change.plan.collect":
 			ops[i].Route = []string{"netops", "change", "--plan", "--kind=topology", "--collect"}
 		}
-		if ops[i].Effect == "operator_cli" {
+		if ops[i].ID == "netops.settings.defaults" {
+			ops[i] = domain.DefaultsOperation(ops[i])
+		} else if ops[i].Effect == "operator_cli" {
 			ops[i] = manualTask(ops[i])
 		} else {
 			ops[i].OutputSchema = domain.OperationResultSchema(ops[i].ID)

@@ -5,31 +5,32 @@ import (
 	"errors"
 	"sync/atomic"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 type scriptResult struct {
-	Device   device.Device       `json:"device"`
-	Plan     string              `json:"plan"`
-	Attempt  string              `json:"attempt"`
-	Accepted int                 `json:"accepted"`
-	Pending  *int                `json:"pending,omitempty"`
-	Saved    bool                `json:"saved"`
-	Observed evidence.Digest     `json:"configuration_sha256,omitempty"`
-	Code     failure.Code        `json:"code,omitempty"`
-	Backup   *backup.FileReceipt `json:"backup,omitempty"`
+	Device      device.Device       `json:"device"`
+	Plan        string              `json:"plan"`
+	Attempt     string              `json:"attempt"`
+	Accepted    int                 `json:"accepted"`
+	Pending     *int                `json:"pending,omitempty"`
+	Persistence *ops.SaveReceipt    `json:"persistence,omitempty"`
+	Saved       bool                `json:"saved"`
+	Observed    evidence.Digest     `json:"configuration_sha256,omitempty"`
+	Code        failure.Code        `json:"code,omitempty"`
+	Backup      *backup.FileReceipt `json:"backup,omitempty"`
 }
 
 func scriptPath(d device.Device) string { return "scripts/" + store.Name(d.ID) + ".json" }
@@ -74,7 +75,7 @@ func (r Runtime) deploy(ctx context.Context, p reviewedPlan, d ops.Dialer, j *jo
 	defer cancel()
 	for _, item := range rep.Results {
 		v := item.Value
-		if v.Pending != nil || v.Accepted > 0 || v.Saved {
+		if v.Pending != nil || v.Accepted > 0 || v.Persistence != nil || v.Saved {
 			r.delivery.Sent(j.ID)
 		}
 		if v.Device.ID != "" {
@@ -83,7 +84,7 @@ func (r Runtime) deploy(ctx context.Context, p reviewedPlan, d ops.Dialer, j *jo
 		status, reason := string(item.State), string(failure.Primary(item.Err))
 		if item.State == batch.StateSkipped {
 			reason = "not_started"
-		} else if item.Err != nil && (v.Pending != nil || v.Accepted > 0) {
+		} else if item.Err != nil && (v.Pending != nil || v.Accepted > 0 || v.Persistence != nil) {
 			status = "uncertain"
 		}
 		updateTarget(result, item.Device.ID, status, reason)
@@ -113,20 +114,26 @@ func (r Runtime) deployDevice(ctx context.Context, dev device.Device, p reviewed
 		err = errors.Join(err, locks.Release(cleanup, set))
 	}()
 	plan := reviewedScript{dev: dev, baseline: p.Baselines[dev.ID], digest: evidence.Digest(j.Plan), commands: scriptCommands(p, dev)}
-	a, err := apply.Begin(ctx, apply.Request[string]{Plan: plan, Journal: j.Execution(j.Plan, dev.ID), Mode: apply.ModeExecute, Now: r.Now})
+	// apply treats a procedure on the plan as a save-only operation.
+	if p.Kind == "save" {
+		plan.procedure = p.SaveProcedures[dev.ID]
+	}
+	a, err := apply.Begin(ctx, apply.Request[string]{Plan: plan, Journal: j.Execution(j.Plan, dev.ID), Mode: apply.ModeExecute, Now: r.Now, Reauthorize: p.authorize(ctx)})
 	if err != nil {
 		return err
 	}
 	stage := apply.StageOpen
 	op, closeErr := d.Open(ctx, dev, func(ctx context.Context, s ops.Session) error {
 		stage = apply.StagePrecheck
-		sess := &scriptSession{Session: s, dev: dev, save: p.Save}
+		sess := &scriptSession{Session: s, dev: dev, save: p.Save, approved: p.SaveProcedures[dev.ID], result: v}
 		if _, err := a.Execute(ctx, sess); err != nil {
 			return err
 		}
-		if p.Save {
+		if p.Save && p.Kind != "save" {
 			stage = apply.StageSave
-			if err := a.Save(ctx, sess.saver.Save); err != nil {
+			if err := a.SaveWithReceipt(ctx, func(ctx context.Context) (ops.SaveReceipt, error) {
+				return sess.SaveReviewedWithReceipt(ctx, sess.approved)
+			}); err != nil {
 				return err
 			}
 			v.Saved = true
@@ -149,11 +156,13 @@ func (r Runtime) deployDevice(ctx context.Context, dev device.Device, p reviewed
 // reviewedScript executes an opaque, digest-bound command list. Verification
 // records the observed running configuration for subsequent exact comparison.
 type reviewedScript struct {
+	procedure        evidence.Digest
 	dev              device.Device
 	baseline, digest evidence.Digest
 	commands         []change.Command
 }
 
+func (p reviewedScript) SaveProcedure() evidence.Digest   { return p.procedure }
 func (p reviewedScript) Meta() change.Meta                { return change.Meta{ID: string(p.digest)} }
 func (p reviewedScript) Target() device.Device            { return p.dev.Clone() }
 func (p reviewedScript) Baseline() evidence.Digest        { return p.baseline }
@@ -182,11 +191,24 @@ func scriptCommands(p reviewedPlan, dev device.Device) []change.Command {
 
 type scriptSession struct {
 	ops.Session
-	dev    device.Device
-	save   bool
-	saver  ops.Saver
-	writer ops.Writer
-	body   string
+	dev      device.Device
+	save     bool
+	approved evidence.Digest
+	result   *scriptResult
+	writer   ops.Writer
+	body     string
+}
+
+func (s *scriptSession) SaveReviewedWithReceipt(ctx context.Context, digest evidence.Digest) (ops.SaveReceipt, error) {
+	saver, ok := s.Session.(ops.ReviewedSaver)
+	if !ok {
+		return ops.SaveReceipt{}, failure.New(failure.CodeUnsupported, "reviewed save")
+	}
+	// apply has already durably recorded this step's intent.
+	receipt, err := ops.ConfirmSave(ctx, saver, digest)
+	s.result.Persistence = &receipt
+	s.result.Saved = err == nil
+	return receipt, err
 }
 
 func (s *scriptSession) Read(ctx context.Context) (string, error) {
@@ -205,9 +227,11 @@ func (s *scriptSession) PrepareWrites(ctx context.Context, commands []change.Com
 		return failure.New(failure.CodeUnsupported, "write")
 	}
 	if s.save {
-		if s.saver, ok = s.Session.(ops.Saver); !ok {
-			return failure.New(failure.CodeUnsupported, "save")
+		saver, ok := s.Session.(ops.ReviewedSaver)
+		if !ok {
+			return failure.New(failure.CodeUnsupported, "reviewed save")
 		}
+		return saver.CheckSave(ctx, s.approved)
 	}
 	return nil
 }

@@ -3,8 +3,8 @@ package netops
 import (
 	"path/filepath"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/store"
 )
 
 func (r Runtime) latest() string {

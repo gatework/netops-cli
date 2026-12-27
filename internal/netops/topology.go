@@ -8,21 +8,23 @@ import (
 	"strings"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/neighbor"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/rollout"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/describe"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/neighbor"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/rollout"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 type topologyResult struct {
@@ -36,7 +38,7 @@ func readTopology(ctx context.Context, s ops.Session, platform string) (describe
 	if e != nil {
 		return describe.Model{}, failure.New(failure.CodeUnsupported, "topology: profile")
 	}
-	c, e := s.Collect(ctx, p.Commands())
+	c, e := s.Collect(ctx, p.Commands(), budget.FromContext(ctx))
 	if e != nil {
 		return describe.Model{}, e
 	}
@@ -110,10 +112,17 @@ func (r Runtime) topology(ctx context.Context, action string, ds []device.Device
 		return err
 	}
 	acquisitionErr := err
+	confirmed := make(map[string]bool, len(result.Receipts))
+	for _, rc := range result.Receipts {
+		confirmed[rc.Device.ID] = rc.Identity == cache.IdentityMatched
+	}
 	rep, err := batch.Run(ctx, ds, batch.Options[topologyResult]{Workers: s.Parallel, Timeout: s.Timeout, Task: func(ctx context.Context, dev device.Device) (v topologyResult, err error) {
 		if action == "discover" {
 			v.Neighbors, err = neighborsFrom(ctx, captures[dev.Mgmt], dev.Platform)
 			return v, err
+		}
+		if !confirmed[dev.ID] {
+			return v, failure.New(failure.CodeIncomplete, "topology: unverified device identity")
 		}
 		model, err := topologyModel(ctx, dev, captures[dev.Mgmt])
 		if err != nil {
@@ -200,9 +209,11 @@ func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan
 		ps = append(ps, plan)
 	}
 	deployed, e := ops.Deploy(ctx, ops.DeployRequest[describe.Model]{
-		Mode:   apply.ModeExecute,
-		Plans:  ps,
-		Dialer: d,
+		Mode:      apply.ModeExecute,
+		Authorize: p.authorize(ctx), Reauthorize: p.authorize(ctx),
+		Governance: &ops.Governance{Request: governance.Request{Class: governance.ClassNormal}, Policy: governance.Policy{MaxDevices: map[governance.Class]int{governance.ClassNormal: len(ps)}}},
+		Plans:      ps,
+		Dialer:     d,
 		Read: func(ctx context.Context, session ops.Session, p *change.Plan[describe.Model]) (describe.Model, error) {
 			model, err := readTopology(ctx, session, p.Target().Platform)
 			if err == nil && neighbors[p.Target().ID] != describe.NeighborFingerprint(model.Neighbors) {
@@ -215,7 +226,6 @@ func (r Runtime) applyTopology(ctx context.Context, d ops.Dialer, p reviewedPlan
 		},
 		Strategy: rollout.Strategy{WaveSize: p.Parallel},
 		Events:   batchEvents[ops.Outcome](r),
-		Save:     p.Save,
 		Leases:   locks, Holder: lease.Holder{Tool: "netops", Actor: operator.ManagedActor(ctx), Purpose: j.ID},
 	})
 	for _, wave := range deployed.Waves {

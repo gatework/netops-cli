@@ -11,11 +11,12 @@ import (
 	"time"
 
 	policy "github.com/gatework/baseline/operator"
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/cache"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/net-connector/profiles"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/cache"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 	telemetry "github.com/gatework/swtele/operator"
 	"github.com/gatework/wireless"
 	"github.com/gatework/wireless/diagnose"
@@ -155,7 +156,10 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 	if err := d.inspect(ctx, path, q, refs); err != nil {
 		return Diagnosis{}, err
 	}
-	for _, step := range d.Steps {
+	for i, step := range d.Steps {
+		if isAssistant(ctx) && step.AP != "" {
+			d.Steps[i].AP = ac.APKey(step.DeviceKey, step.AP)
+		}
 		d.addRef(step.ObservationID)
 		if !cutoff.IsZero() && !step.ObservedAt.IsZero() && step.ObservedAt.Before(cutoff) {
 			d.gap(step.Module + ".stale_evidence")
@@ -224,7 +228,7 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 
 func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice) {
 	station := result.Associations
-	stationConfirmed := len(result.Reports) > 0
+	stationConfirmed := len(result.Reports) == 1 && completeControllers(station)
 	for _, reason := range result.Reasons {
 		d.gap("wireless." + reason)
 	}
@@ -386,12 +390,15 @@ func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Ru
 		return err
 	}
 	found := map[string]bool{}
+	applicable := map[string]bool{}
 	for _, o := range rows {
 		when, ok := targets[o.DeviceKey]
-		if !ok || verified[o.DeviceKey].IsZero() {
+		if !ok || verified[o.DeviceKey].IsZero() || !relevantPolicy(o, when.port) {
 			continue
 		}
-		if !relevantPolicy(o, when.port) {
+		excluded := o.Status == "disabled" || o.Status == "unsupported" || o.Status == "not_applicable" || o.Status == "waived"
+		applicable[o.DeviceKey] = applicable[o.DeviceKey] || !excluded
+		if excluded {
 			continue
 		}
 		if !contemporaneous(when.at, o.ObservedAt) {
@@ -408,10 +415,23 @@ func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Ru
 			d.Status = "findings"
 		}
 	}
-	if len(found) < len(targets) {
+	d.notePolicyCoverage(keys, found, applicable)
+	return nil
+}
+
+func (d *Diagnosis) notePolicyCoverage(keys []string, found, applicable map[string]bool) {
+	for _, key := range keys {
+		if found[key] {
+			continue
+		}
+		// Report exclusions separately. Collecting again cannot enable
+		// a rule, lift a waiver or add platform support.
+		if active, seen := applicable[key]; seen && !active {
+			d.gap("baseline.policy_excluded")
+			continue
+		}
 		d.gap("baseline.coverage_incomplete")
 	}
-	return nil
 }
 
 func (d *Diagnosis) verifiedConfigurations(ctx context.Context, path, id string, rows []assess.Observation, q pathRequest) (map[string]time.Time, error) {
@@ -458,14 +478,41 @@ func relevantPolicy(o assess.Observation, port string) bool {
 	if !strings.HasPrefix(o.Rule, "nac.") && !strings.HasPrefix(o.Rule, "aaa.") {
 		return false
 	}
-	if o.Rule == "nac.ports" || o.Subject != "device" {
-		if port == "" {
+	if o.Subject == "device" {
+		return o.Rule != "nac.ports"
+	}
+	var subject assess.Subject
+	if err := subject.UnmarshalText([]byte(o.Subject)); err != nil {
+		return false
+	}
+	parts := subject.Parts()
+	if len(parts) == 0 || parts[0].Key == "" {
+		return false
+	}
+	base := parts[0]
+	match := func(name string) bool { return port != "" && profiles.Interfaces().Equal(name, port) }
+	switch base.Kind {
+	case "interface":
+		return match(base.Key)
+	case "binding":
+		if o.Rule != "nac.domain" {
 			return false
 		}
-		name, _ := assess.NewSubject("interface", port).MarshalText()
-		return string(name) == o.Subject
+		method, name, _ := strings.Cut(base.Key, " ")
+		if base.Key == "global" {
+			return true
+		}
+		if method != "mac" && method != "dot1x" {
+			return false
+		}
+		// A WLAN template cannot be attributed to a particular wired port.
+		return name == "global" || match(name)
+	case "aaa", "aaa-group", "line":
+		return strings.HasPrefix(o.Rule, "aaa.")
+	case "nac":
+		return strings.HasPrefix(o.Rule, "nac.") && o.Rule != "nac.ports"
 	}
-	return true
+	return false
 }
 
 func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection) error {

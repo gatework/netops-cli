@@ -14,11 +14,11 @@ import (
 	"github.com/spf13/cobra"
 
 	fabric "github.com/gatework/fabric/operator"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 	switchdata "github.com/gatework/swtele"
 	swtele "github.com/gatework/swtele/operator"
 	"github.com/gatework/wireless"
@@ -63,8 +63,8 @@ type pathJunction struct {
 }
 
 func pathOperation() operator.Operation {
-	props := input{}
-	for _, k := range []string{"source", "destination", "src-vrf", "dst-vrf", "environment"} {
+	props := input{"environment": environmentInput()}
+	for _, k := range []string{"source", "destination", "src-vrf", "dst-vrf"} {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
 	for _, k := range []string{"select", "exclude", "collection"} {
@@ -227,6 +227,9 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if r.SWTele == nil && r.Fabric == nil && len(r.Wireless) > 0 {
 		doc.suggest("swtele.collect", name, in)
 		doc.suggest("fabric.collect", name, in)
+	}
+	if isAssistant(ctx) {
+		r.projectWireless()
 	}
 	r.Segments = r.segments()
 	if len(q.Pins) == 0 {

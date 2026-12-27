@@ -4,6 +4,10 @@
 和拓扑流程。`tftp-archive` 提供配套的 TFTP 文件核验与归档服务。设备连接与
 厂商命令交互由 `net-connector` 提供，批处理、存储和拓扑能力复用 `netops`。
 
+## 迁移到 NetOps v2
+
+v0.12.0 与六个业务模块一起升级。数据从全新的 `gatework/v2` 目录开始，旧库只用原工具查看。常用命令保留人读输出，`--json` 使用 `gatework.operation.v2`。单独保存启动配置须先用 `change --plan --kind save --snapshot ID` 生成计划，再由人工确认。见[运维说明](docs/netops-cli.md)。
+
 ## 常用查询
 
 ```sh
@@ -23,7 +27,7 @@ netops export -o observations.sqlite
 
 用 `netops change --show PLAN_DIGEST --environment lab --json` 查阅已登记的计划。Firemon 方案申请执行时，套件只返回 `requires_operator` 和所属环境，退出码为 4。运维人员应核对原始审批与设备现状，再在 Firemon CLI 填写 `CONFIRM_DIGEST`。分段审批另行填写 `--confirm-scope`。未知的操作状态按执行失败处理。
 
-netops-cli v0.11.0 使用 Firemon v0.30.0。查询、变更和工单复核升级到 v5。切换前保留原库和回执，使用原版本核实在途执行。重新导入或采集配置，并按模型 20 重建待审批计划。详见 [Firemon 接口迁移](https://github.com/gatework/firemon/blob/v0.30.0/docs/cli-json-v2.md)。
+netops-cli v0.12.0 使用 Firemon v0.31.0。查询、变更和工单复核升级到 v5。切换前保留原库和回执，使用原版本核实在途执行。重新导入或采集配置，并按模型 20 重建待审批计划。详见 [Firemon 接口迁移](https://github.com/gatework/firemon/blob/v0.31.0/docs/cli-json-v2.md)。
 
 ## 按批次查看证据
 
@@ -47,9 +51,9 @@ netops evidence wireless.reproject --environment lab --collection-id ID --device
 
 先从相应领域的成员页取得同一批次的键。Fabric 支持 `segments`、`bindings`、`peers`，无线支持 `bindings`、`aps`。每组首项为默认表。保留 `result.parser_version`、`result.observations`、`issues` 与查询参数。继续翻页时仍用 `.reproject` 和同一批次。重建只读原始回执，不覆盖旧投影，也不会自动补采。
 
-### 显式启用服务限额
+### 默认资源上限和可选总期限
 
-例如 `GATEWORK_SERVICE_LIMITS=1 netops evidence fabric.refresh --environment lab --select id=leaf-a`。命令和嵌套操作共用 5 分钟时限、总计 16 个连接、每地址 2 个连接。采集原文每地址 128 MiB、单次请求 256 MiB，操作注册表的编码结果累计 32 MiB。直接向终端写出的普通 CLI 文本不经过注册表。命令默认沿用原有的设备超时和单条输出限制。
+例如 `GATEWORK_SERVICE_LIMITS=1 netops evidence fabric.refresh --environment lab --select id=leaf-a`。命令和嵌套操作共用 5 分钟时限、总计 16 个连接、每地址 2 个连接。采集原文每地址 128 MiB、单次请求 256 MiB，操作注册表的编码结果累计 32 MiB。直接向终端写出的普通 CLI 文本不经过注册表。普通 CLI 同样使用上述连接和字节限额。`GATEWORK_SERVICE_LIMITS=1` 额外启用 5 分钟总期限。
 
 ## 固定批次诊断
 
@@ -82,7 +86,7 @@ make build
 ./bin/netops change --plan --kind deploy --snapshot "$SNAPSHOT_ID" --script ntp.txt
 ```
 
-构建默认关闭工作区。正式依赖未对齐时，在包含 netparse 的并列仓库中运行 `python3 scripts/verify-modules.py`。使用 `--output 新目录` 保留九个二进制，`--check` 追加各仓候选的构建、vet 和竞态测试。临时依赖图仅用于联调。旧的 `--stage`、`--tidy`、`--jobs` 和单独指定连接器路径已移除，请把候选放在同级目录。正式依赖使用 `../netops/scripts/check-consumers.sh release` 独立验证。
+构建默认关闭工作区。正式依赖未对齐时，在包含 netparse 的并列仓库中运行 `python3 scripts/verify-modules.py`。使用 `--output 新目录` 保留九个二进制，`--check` 追加各仓候选的构建、vet 和竞态测试。临时依赖图仅用于联调。旧的 `--stage`、`--tidy`、`--jobs` 和单独指定连接器路径已移除，四库和两个入口放在同级目录。用 `GATEWORK_CONSUMERS_DIR` 指定含六个业务仓的父目录。正式验证时将它指向已迁移的真实业务仓并运行 `../netops/scripts/check-consumers.sh release`。
 
 `netops evidence` 和 `diagnose` 使用相同的套件环境。未传 `--environment` 时先取 `GATEWORK_ENVIRONMENT`，再读 `netops.yml`，最后使用 `default`。独立专业 CLI 保留自己的默认环境。跨域核查请始终携带环境和批次。没有正向设备范围的诊断不生成可执行的补采建议。
 

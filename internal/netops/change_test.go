@@ -13,11 +13,11 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/capture"
-	settingcli "github.com/gatework/netops/cli/settings"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	settingcli "github.com/gatework/netops/v2/cli/settings"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func issueTestPlan(t *testing.T, r Runtime, out *bytes.Buffer, kind string, args ...string) string {
@@ -28,10 +28,19 @@ func issueTestPlan(t *testing.T, r Runtime, out *bytes.Buffer, kind string, args
 		t.Fatalf("%v: %d: %s %v", args, code, out, r.Err)
 	}
 	var doc struct {
-		Schema string
-		Result review
+		Schema, Operation string
+		Result            review
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.change.plan."+kind+".v1" || !doc.Result.Digest.Valid() {
+	want := "netops.change.plan." + kind
+	if kind == "topology" {
+		want = "netops.change.plan"
+		if slices.Contains(args, "--live") {
+			want += ".live"
+		} else if slices.Contains(args, "--collect") {
+			want += ".collect"
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != want || !doc.Result.Digest.Valid() {
 		t.Fatalf("invalid plan: %s, %v", out, err)
 	}
 	out.Reset()
@@ -127,10 +136,10 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 		t.Fatalf("offline review: exit %d, opens %d: %s", code, d.opened, diag)
 	}
 	var reviewed struct {
-		Schema string
-		Result review
+		Schema, Operation string
+		Result            review
 	}
-	if err := json.Unmarshal(out.Bytes(), &reviewed); err != nil || reviewed.Schema != "netops.change.show.v1" ||
+	if err := json.Unmarshal(out.Bytes(), &reviewed); err != nil || reviewed.Schema != "gatework.operation.v2" || reviewed.Operation != "netops.change.show" ||
 		string(reviewed.Result.Digest) != id || reviewed.Result.Scripts[""].Count != 1 || strings.Contains(out.String(), original) {
 		t.Fatalf("incorrect offline review: %s", out)
 	}
@@ -155,10 +164,10 @@ func TestReviewedScriptAndAttemptReadback(t *testing.T) {
 			t.Fatal("sensitive script in output")
 		}
 		var doc struct {
-			Schema string
-			Result attemptSummary
+			Schema, Operation string
+			Result            attemptSummary
 		}
-		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.change."+strings.TrimPrefix(args[1], "--")+".v1" {
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.change."+strings.TrimPrefix(args[1], "--") {
 			t.Fatalf("incorrect action result: %s", out)
 		}
 		return doc.Result
@@ -219,7 +228,16 @@ func TestEnvironmentCacheAccountsForUnobservedMembersAndPins(t *testing.T) {
 		{Command: "show cdp neighbors detail", Raw: "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n", RecordedAt: at},
 		{Command: "show running-config", Raw: "interface GigabitEthernet1/0/1\n!\n", RecordedAt: at},
 	}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, first.Mgmt.String()), recorded); err != nil {
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(root, first.Mgmt.String()), "operator-network", first, recorded); err != nil {
+		t.Fatal(err)
+	}
+	// A partial import creates a pinned record of the missing member but
+	// leaves the active cache alone. Seed its prior, complete selection.
+	active, err := snapshot.OpenDevice(filepath.Join(r.env().EnvironmentDir("operator-network"), "cache"), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := active.Save(t.Context(), recorded); err != nil {
 		t.Fatal(err)
 	}
 	id := importTestSnapshot(t, &r, out, root, first, second)
@@ -291,9 +309,11 @@ func TestEnvironmentCacheAccountsForUnobservedMembersAndPins(t *testing.T) {
 	if err := json.Unmarshal(run(0, "topology", "discover", "--select", "id=1"), &stored); err != nil || len(stored.Result.Topology) != 1 || len(stored.Freshness) != 1 || !stored.Freshness[0].Oldest.Equal(at) || len(stored.Freshness[0].Stale) != 1 {
 		t.Fatalf("pinned evidence: %+v, %v", stored, err)
 	}
-	issued := issueTestPlan(t, r, out, "topology", "--select", "id=1")
-	if !evidence.Digest(issued).Valid() || d.opened != 0 {
-		t.Fatal("offline plan opened a device")
+	// An imported transcript can inform discovery, but cannot prove the
+	// identity of the session that produced it.
+	run(1, "change", "--plan", "--kind", "topology", "--select", "id=1")
+	if d.opened != 0 {
+		t.Fatal("unverified import opened a device")
 	}
 	run(1, "change", "--plan", "--kind", "topology", "--select", "id=2")
 	run(0, "collect", "--select", "id=2")

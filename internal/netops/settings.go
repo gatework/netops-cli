@@ -15,15 +15,16 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 type settings struct {
 	Environments map[string]bootstrap.Environment `yaml:"environments,omitempty" json:"environments,omitempty"`
 	profile      *bootstrap.Environment
+	sources      map[string]string
 	Environment  string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
 	Snapshot     string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
 	Inventory    string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
@@ -35,13 +36,14 @@ type settings struct {
 	TFTP         transferSettings         `yaml:"tftp" json:"tftp"`
 }
 type sshSettings struct {
-	Protocol   string `yaml:"protocol" json:"protocol"`
-	Port       int    `yaml:"port" json:"port"`
-	KnownHosts string `yaml:"known_hosts,omitempty" json:"known_hosts,omitempty"`
-	Policy     string `yaml:"host_key_policy" json:"host_key_policy"`
-	Jump       string `yaml:"jump_host,omitempty" json:"jump_host,omitempty"`
-	Retries    int    `yaml:"connect_retries" json:"connect_retries"`
-	Legacy     bool   `yaml:"legacy_algorithms" json:"legacy_algorithms"`
+	LoginTimeout time.Duration `yaml:"login_timeout" json:"login_timeout"`
+	Protocol     string        `yaml:"protocol" json:"protocol"`
+	Port         int           `yaml:"port" json:"port"`
+	KnownHosts   string        `yaml:"known_hosts,omitempty" json:"known_hosts,omitempty"`
+	Policy       string        `yaml:"host_key_policy" json:"host_key_policy"`
+	Jump         string        `yaml:"jump_host,omitempty" json:"jump_host,omitempty"`
+	Retries      int           `yaml:"connect_retries" json:"connect_retries"`
+	Legacy       bool          `yaml:"legacy_algorithms" json:"legacy_algorithms"`
 }
 type transferSettings struct {
 	Server          string `yaml:"server,omitempty" json:"server,omitempty"`
@@ -61,6 +63,9 @@ func (s settings) validate() error {
 	if s.Snapshot != "" && !evidence.Digest(s.Snapshot).Valid() {
 		return bootstrap.FieldError("snapshot")
 	}
+	if strings.Contains(s.TFTP.Root, "://") && !strings.HasPrefix(s.TFTP.Root, "ssh://") {
+		return bootstrap.FieldError("tftp.verification_root")
+	}
 	for _, raw := range []string{s.Netdisco.URL, s.TFTP.Root} {
 		if strings.Contains(raw, "://") {
 			u, e := url.Parse(raw)
@@ -75,19 +80,13 @@ func (s settings) validate() error {
 		}
 	}
 
-	if s.Parallel < 1 || s.Parallel > 500 || s.Timeout <= 0 || s.Directory == "" || s.SSH.Retries < 0 || s.SSH.Retries > 5 || s.SSH.Port < 0 || s.SSH.Port > 65535 {
+	if s.Parallel < 1 || s.Parallel > 500 || s.Timeout <= 0 || s.Directory == "" || s.SSH.Policy == "" {
 		return bootstrap.ErrConfig
 	}
 	if s.SSH.Protocol != "ssh" && s.SSH.Protocol != "telnet" {
 		return bootstrap.ErrConfig
 	}
-	if s.SSH.Policy != "strict" && s.SSH.Policy != "accept_new" && s.SSH.Policy != "replace" {
-		return bootstrap.ErrConfig
-	}
-	if s.SSH.Policy == "replace" && s.SSH.KnownHosts == "" {
-		return bootstrap.ErrConfig
-	}
-	return nil
+	return (bootstrap.SSHSettings{HostKeyPolicy: s.SSH.Policy, KnownHosts: s.SSH.KnownHosts, Port: s.SSH.Port, LoginTimeout: s.SSH.LoginTimeout, CommandTimeout: s.Timeout, ConnectRetries: s.SSH.Retries}).Validate()
 }
 func (r Runtime) env() bootstrap.Env {
 	return bootstrap.Env{App: "netops", Home: r.Home, Environ: r.Environ}
@@ -100,13 +99,19 @@ func (r Runtime) load(ctx context.Context, o options) (settings, string, error) 
 	}
 	return r.loadDocument(ctx, o, document)
 }
-func (r Runtime) readProfile(ctx context.Context, explicit, configured string) (*bootstrap.Environment, error) {
+func (r Runtime) readProfile(ctx context.Context, o options, configured string, doc bootstrap.SettingsFile) (*bootstrap.Environment, error) {
+	if r.operatorEnvironment != nil && o.environment != "" && o.environment != cmp.Or(*r.operatorEnvironment, "default") {
+		return nil, bootstrap.ErrConfig
+	}
+	if o.noSettings && o.environment == "" && r.operatorEnvironment == nil {
+		return nil, ctx.Err()
+	}
 	env := r.env()
 	standalone := r.operatorEnvironment != nil && *r.operatorEnvironment == ""
 	if standalone && env.ConfigDir() == "" {
 		return nil, ctx.Err()
 	}
-	profile, err := env.ReadEnvironment(ctx, explicit, configured)
+	profile, err := env.ReadEnvironmentFrom(ctx, o.environment, configured, doc)
 	if standalone && errors.Is(err, fs.ErrNotExist) {
 		// The standalone endpoint still pins the default namespace when the
 		// shared settings document selects a different environment later.
@@ -118,34 +123,53 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	e := r.env()
 	s := defaults(e)
 	path := document.Path
-	var configured struct {
-		Environment string `yaml:"environment"`
-	}
-	if err := yaml.Unmarshal(document.Body, &configured); err != nil {
+	// Reject the entire local document before resolving external profiles.
+	// Apply it over the selected profile below, preserving explicit zero values.
+	var configured settings
+	if err := bootstrap.DecodeYAML(document.Body, &configured); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
-	profile, err := r.readProfile(ctx, o.environment, configured.Environment)
+	profile, err := r.readProfile(ctx, o, configured.Environment, document)
 	if err != nil {
 		return s, path, err
 	}
+	return r.resolveDocument(o, document, configured, profile)
+}
+
+func (r Runtime) resolveDocument(o options, document bootstrap.SettingsFile, configured settings, profile *bootstrap.Environment) (settings, string, error) {
+	e := r.env()
+	s := defaults(e)
+	path := document.Path
+	var err error
 	if profile != nil {
 		tool := e.ToolDir(profile.Name)
 		s.Directory, s.Netdisco.CacheDirectory = filepath.Join(tool, "runs"), filepath.Join(tool, "inventory")
+		s.SSH.LoginTimeout = profile.SSH.LoginTimeout
 		s.SSH.Port, s.SSH.KnownHosts, s.SSH.Jump = profile.SSH.Port, profile.SSH.KnownHosts, profile.SSH.Jump
 		s.SSH.Policy = cmp.Or(profile.SSH.HostKeyPolicy, s.SSH.Policy)
 		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
 		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
 	}
-	defaultRuns, defaultInventory := s.Directory, s.Netdisco.CacheDirectory
+	s.sources = pathSources(configured, profile)
 	if err := bootstrap.DecodeYAML(document.Body, &s); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
 	if r.operatorEnvironment != nil {
 		s.Environment = r.Environ["GATEWORK_ENVIRONMENT"]
 	}
-	for key, dst := range map[string]*string{"NETOPS_DIRECTORY": &s.Directory, "NETOPS_INVENTORY": &s.Inventory, "NETOPS_PROTOCOL": &s.SSH.Protocol, "NETOPS_HOST_KEY_POLICY": &s.SSH.Policy, "NETOPS_KNOWN_HOSTS": &s.SSH.KnownHosts, "NETOPS_JUMP_HOST": &s.SSH.Jump, "ND_URL": &s.Netdisco.URL, "ND_CACHE_MODE": &s.Netdisco.CacheMode, "NETOPS_TFTP_SERVER": &s.TFTP.Server, "NETOPS_TFTP_ROOT": &s.TFTP.Root} {
+	for key, dst := range map[string]*string{"NETOPS_DIRECTORY": &s.Directory, "NETOPS_INVENTORY": &s.Inventory, "NETOPS_PROTOCOL": &s.SSH.Protocol, "NETOPS_HOST_KEY_POLICY": &s.SSH.Policy, "NETOPS_KNOWN_HOSTS": &s.SSH.KnownHosts, "NETOPS_JUMP_HOST": &s.SSH.Jump, "ND_URL": &s.Netdisco.URL, "ND_CACHE_NAMESPACE": &s.Netdisco.CacheNamespace, "ND_CACHE_MODE": &s.Netdisco.CacheMode, "NETOPS_TFTP_SERVER": &s.TFTP.Server, "NETOPS_TFTP_ROOT": &s.TFTP.Root} {
 		if v, ok := r.Environ[key]; ok {
 			*dst = v
+			switch key {
+			case "NETOPS_TFTP_ROOT":
+				s.sources["tftp.verification_root"] = key
+			case "NETOPS_DIRECTORY":
+				s.sources["directory"] = key
+			case "NETOPS_KNOWN_HOSTS":
+				s.sources["ssh.known_hosts"] = key
+			case "NETOPS_INVENTORY":
+				s.sources["inventory"] = key
+			}
 		}
 	}
 	if o.parallel != 0 {
@@ -156,13 +180,19 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 			return s, path, bootstrap.ErrConfig
 		}
 	}
+	if v, ok := r.Environ["NETOPS_LOGIN_TIMEOUT"]; ok {
+		s.SSH.LoginTimeout, err = time.ParseDuration(v)
+		if err != nil {
+			return s, path, bootstrap.ErrConfig
+		}
+	}
 	if v, ok := r.Environ["NETOPS_TIMEOUT"]; ok {
 		s.Timeout, err = time.ParseDuration(v)
 		if err != nil {
 			return s, path, bootstrap.ErrConfig
 		}
 	}
-	resolveSettingsPaths(&s, o, r.Home, path, defaultRuns, defaultInventory)
+	resolveSettingsPaths(&s, o, r.Home, path)
 	if profile != nil {
 		if s.Inventory != "" && filepath.Clean(s.Inventory) != filepath.Clean(profile.Inventory) {
 			return s, path, fmt.Errorf("%w: inventory 与所选环境不一致", bootstrap.ErrConfig)
@@ -171,28 +201,40 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 			return s, path, bootstrap.ErrConfig
 		}
 		s.Inventory, s.Environment, s.profile = profile.Inventory, profile.Name, profile
+		s.sources["inventory"] = "environment"
 	}
 	return s, path, s.validate()
 }
 
-func resolveSettingsPaths(s *settings, o options, home, path, defaultRuns, defaultInventory string) {
+func resolveSettingsPaths(s *settings, o options, home, path string) {
 	base := "."
 	if path != "" {
 		base = filepath.Dir(path)
 	}
-	for _, p := range []*string{&s.Directory, &s.Inventory, &s.SSH.KnownHosts, &s.Netdisco.CacheDirectory} {
-		*p = bootstrap.ResolvePath(*p, base, home)
+	resolve := func(value, field string) string {
+		switch s.sources[field] {
+		case "NETOPS_INVENTORY", "NETOPS_DIRECTORY", "NETOPS_KNOWN_HOSTS", "NETOPS_TFTP_ROOT", "flag":
+			return bootstrap.ResolvePath(value, ".", home)
+		case "default", "environment":
+			return value
+		default:
+			return bootstrap.ResolvePath(value, base, home)
+		}
 	}
-	if s.Directory != defaultRuns {
-		s.Directory = bootstrap.VersionedDir(s.Directory)
+	s.SSH.KnownHosts = resolve(s.SSH.KnownHosts, "ssh.known_hosts")
+	s.Inventory = resolve(s.Inventory, "inventory")
+	if s.sources["directory"] != "default" {
+		s.Directory = bootstrap.VersionedDir(resolve(s.Directory, "directory"))
 	}
-	if s.Netdisco.CacheDirectory != defaultInventory {
-		s.Netdisco.CacheDirectory = bootstrap.VersionedDir(s.Netdisco.CacheDirectory)
+	if s.sources["netdisco.cache_directory"] != "default" {
+		s.Netdisco.CacheDirectory = bootstrap.VersionedDir(resolve(s.Netdisco.CacheDirectory, "netdisco.cache_directory"))
 	}
 	if o.directory != "" {
+		s.sources["directory"] = "flag"
 		s.Directory = filepath.Join(bootstrap.VersionedDir(bootstrap.ResolvePath(o.directory, ".", home)), "runs")
 	}
 	if o.inventory != "" {
+		s.sources["inventory"] = "flag"
 		s.Inventory = bootstrap.ResolvePath(o.inventory, ".", home)
 	}
 	if o.server != "" {
@@ -200,6 +242,10 @@ func resolveSettingsPaths(s *settings, o options, home, path, defaultRuns, defau
 	}
 	if o.root != "" {
 		s.TFTP.Root = o.root
+		s.sources["tftp.verification_root"] = "flag"
+	}
+	if !strings.Contains(s.TFTP.Root, "://") {
+		s.TFTP.Root = resolve(s.TFTP.Root, "tftp.verification_root")
 	}
 }
 
@@ -243,4 +289,27 @@ func initialize(ctx context.Context, e bootstrap.Env) (string, error) {
 		return "", fmt.Errorf("initialize: %w", err)
 	}
 	return path, ctx.Err()
+}
+
+func pathSources(configured settings, profile *bootstrap.Environment) map[string]string {
+	sources := map[string]string{"directory": "default", "netdisco.cache_directory": "default", "ssh.known_hosts": "default"}
+	if profile != nil && profile.SSH.KnownHosts != "" {
+		sources["ssh.known_hosts"] = "environment"
+	}
+	if configured.TFTP.Root != "" {
+		sources["tftp.verification_root"] = "settings"
+	}
+	if configured.Inventory != "" {
+		sources["inventory"] = "settings"
+	}
+	if configured.Directory != "" {
+		sources["directory"] = "settings"
+	}
+	if configured.Netdisco.CacheDirectory != "" {
+		sources["netdisco.cache_directory"] = "settings"
+	}
+	if configured.SSH.KnownHosts != "" {
+		sources["ssh.known_hosts"] = "settings"
+	}
+	return sources
 }

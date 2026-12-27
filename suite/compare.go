@@ -2,17 +2,17 @@ package suite
 
 import (
 	"context"
-	"encoding/json"
+
 	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/assess"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/assess"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Comparison retains the IDs of both evaluations even for an empty diff.
@@ -76,7 +76,7 @@ func compareCommand() *cobra.Command {
 		}
 		doc := result.document()
 		if machine(c) {
-			if err := json.NewEncoder(c.OutOrStdout()).Encode(doc); err != nil {
+			if err := writeOperation(c, doc); err != nil {
 				return err
 			}
 		} else {

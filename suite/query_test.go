@@ -8,11 +8,11 @@ import (
 
 	"github.com/gatework/bam-cli/registration"
 	"github.com/gatework/netops-cli/suite"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 )
 
 func TestPinnedCollectionAndIPAM(t *testing.T) {
@@ -24,7 +24,7 @@ func TestPinnedCollectionAndIPAM(t *testing.T) {
 	now := time.Now().UTC()
 	dev := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.8"), Site: "hq", Platform: "h3c"}
 	key := cache.DeviceKey(dev, "")
-	obs := store.Collection{ID: "first", Module: "wireless", Started: now, Finished: now, Devices: []store.Member{{Device: dev}}, Locations: []store.Location{{DeviceKey: key, Subject: "00:11:22:33:44:55", Location: "ap1", Kind: "wireless_client", ObservedAt: now}}, Findings: []store.Finding{{DeviceKey: key, Rule: "rf.test", Status: "fail", Severity: "high"}}}
+	obs := store.Collection{ID: "first", Module: "wireless", Started: now, Finished: now, Devices: []store.Member{indexMember(dev)}, Locations: []store.Location{{DeviceKey: key, Subject: "00:11:22:33:44:55", Location: "ap1", Kind: "wireless_client", ObservedAt: now}}, Findings: []store.Finding{{DeviceKey: key, Rule: "rf.test", Status: "fail", Severity: "high"}}}
 	if err := store.Publish(t.Context(), root, "lab", obs); err != nil {
 		t.Fatal(err)
 	}
@@ -33,10 +33,11 @@ func TestPinnedCollectionAndIPAM(t *testing.T) {
 	if _, err := registration.Save(t.Context(), path, "lab", registration.Lookup{Subject: ip, Server: "bam", ConfigurationID: 7, ObservedAt: now, Addresses: []registration.Address{{Address: ip, MAC: "00:11:22:33:44:55"}}}); err != nil {
 		t.Fatal(err)
 	}
+	catalog := suite.Operations()
 	ctx := t.Context()
 	invoke := func(id string, params map[string]any) map[string]any {
 		t.Helper()
-		for _, op := range suite.Operations() {
+		for _, op := range catalog {
 			if op.ID == id {
 				result, err := op.Invoke(ctx, params)
 				if err != nil {

@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 type afterSessionDialer struct {

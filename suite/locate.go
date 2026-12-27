@@ -13,13 +13,35 @@ import (
 	"time"
 
 	"github.com/gatework/bam-cli/registration"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/iface"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele"
+	ac "github.com/gatework/wireless/operator"
 )
 
+type locationScope struct {
+	region, vrf string
+	vni         int
+}
+
+type bindingProof struct {
+	locationScope
+	collection, device string
+}
+
+type bindingEvidence struct {
+	observation string
+	forwarded   bool
+}
+
 type locationQuery struct {
+	filter             locationScope
+	proofs             map[string]map[bindingProof]*bindingEvidence
+	domains            map[locationScope]bool
+	scoped             bool
 	target, collection string
 	cutoff             time.Time
 	doc                *taskResult
@@ -35,6 +57,15 @@ func locate(ctx context.Context, in input) (input, error) {
 		return nil, err
 	}
 	q := locationQuery{target: property(in, "target"), collection: property(in, "collection"), doc: doc, staleDevices: map[string][]string{}}
+	q.filter = locationScope{region: property(in, "region"), vrf: property(in, "vrf")}
+	if _, ok := in["vni"]; ok {
+		q.filter.vni, err = pageNumber(in, "vni", 0, 1, 16777215)
+		if err != nil {
+			return nil, err
+		}
+	}
+	q.domains = map[locationScope]bool{}
+	q.proofs = map[string]map[bindingProof]*bindingEvidence{}
 	q.target, err = endpointAddress("target", q.target)
 	if err != nil {
 		return nil, err
@@ -80,39 +111,44 @@ func locate(ctx context.Context, in input) (input, error) {
 }
 
 func (q *locationQuery) read(ctx context.Context, db *sql.DB) error {
-	if q.collection == "" && authorizedObservation(ctx, "bam", nil) {
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v2_locations')").Scan(&q.scoped); err != nil {
+		return fmt.Errorf("locate: read scope support: %w", err)
+	}
+	if q.collection == "" && q.filter == (locationScope{}) && authorizedObservation(ctx, "bam", nil) {
 		if err := q.registrations(ctx, db); err != nil {
 			return err
 		}
 	}
-	var history bool
-	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='v1_swtele_addresses')").Scan(&history); err != nil {
-		return fmt.Errorf("locate: inspect address history: %w", err)
+	if err := q.locations(ctx, db, q.target); err != nil {
+		return err
 	}
-	lookup := func(subject string) error {
-		if err := q.locations(ctx, db, subject); err != nil {
-			return err
-		}
-		if history {
-			return q.addresses(ctx, db, subject)
-		}
+	if len(q.domains) > 1 {
+		q.doc.gap("scope_ambiguous")
 		return nil
 	}
-	if err := lookup(q.target); err != nil {
-		return err
+	if len(q.proofs) > 1 {
+		q.doc.gap("mac_binding_conflict")
+		return nil
 	}
 	slices.Sort(q.macs)
 	for _, mac := range slices.Compact(q.macs) {
-		if mac != q.target {
-			if err := lookup(mac); err != nil {
-				return err
+		if mac == q.target {
+			continue
+		}
+		if err := q.locations(ctx, db, mac); err != nil {
+			return err
+		}
+		for _, proof := range q.proofs[mac] {
+			if !proof.forwarded {
+				q.doc.gap("forwarding_evidence_missing")
+				break
 			}
 		}
 	}
 	return nil
 }
 
-func (q *locationQuery) add(row input, ref string, at time.Time, owner netip.Addr) bool {
+func (q *locationQuery) add(row input, ref string, at time.Time, owner netip.Addr, binding ...string) bool {
 	stale := !q.cutoff.IsZero() && at.Before(q.cutoff)
 	if stale {
 		q.stale = true
@@ -123,7 +159,7 @@ func (q *locationQuery) add(row input, ref string, at time.Time, owner netip.Add
 		}
 	}
 	row["stale"] = stale
-	q.doc.addRow(row, ref, property(row, "observation_id"))
+	q.doc.addRow(row, append([]string{ref, property(row, "observation_id")}, binding...)...)
 	return !stale
 }
 
@@ -152,77 +188,146 @@ func (q *locationQuery) rememberMAC(text string) {
 	}
 }
 
+type locationFact struct {
+	module, id, key, kind, location, at, obs, view, site string
+	pinned                                               []byte
+	scope                                                locationScope
+	complete                                             bool
+	sequence                                             int
+}
+
 func (q *locationQuery) locations(ctx context.Context, db *sql.DB, subject string) error {
-	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.module,l.collection_id,l.kind,l.location,l.observed_at,coalesce(l.observation_id,''),r.device_key,d.view,d.site,p.device_json
- FROM ranked r JOIN v1_locations l USING(collection_id,device_key) JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) WHERE r.rank=1 AND l.subject=?2 COLLATE NOCASE ORDER BY l.observed_at DESC,r.module,l.location,r.device_key,l.kind,l.observation_id`, q.collection, subject)
+	view := "v2_locations"
+	if !q.scoped {
+		view = "(SELECT *, NULL AS region, NULL AS vrf, NULL AS vni FROM v1_locations)"
+	}
+	// The suite normalizes MACs to colon notation. Fabric stores dotted MACs.
+	// Match both on disk without rewriting an immutable collection.
+	alternate := subject
+	if mac, ok := iface.ParseMAC(subject); ok {
+		alternate = mac.Dotted()
+	}
+	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.module,l.collection_id,l.kind,l.location,l.observed_at,coalesce(l.observation_id,''),r.device_key,d.view,d.site,p.device_json,
+ coalesce(l.region,''),coalesce(l.vrf,''),coalesce(l.vni,0),
+ coalesce(o.status='complete' AND o.observed_at=l.observed_at,0),coalesce(o.sequence,-1)
+ FROM ranked r JOIN `+view+` l USING(collection_id,device_key) JOIN v1_devices d USING(device_key)
+ LEFT JOIN private_members p USING(collection_id,device_key)
+ LEFT JOIN v1_observations o ON o.collection_id=l.collection_id AND o.device_key=l.device_key AND o.observation_id=l.observation_id
+ WHERE r.rank=1 AND l.subject COLLATE NOCASE IN (?2,?3)
+ ORDER BY l.observed_at DESC,r.module,l.location,r.device_key,l.kind,l.observation_id,l.region,l.vrf,l.vni`, q.collection, subject, alternate)
 	if err != nil {
 		return fmt.Errorf("locate: read observations: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var module, id, key, kind, location, at, obs, view, site string
-		var pinned []byte
-		if err := rows.Scan(&module, &id, &kind, &location, &at, &obs, &key, &view, &site, &pinned); err != nil {
+		var f locationFact
+		if err := rows.Scan(&f.module, &f.id, &f.kind, &f.location, &f.at, &f.obs, &f.key, &f.view, &f.site, &f.pinned, &f.scope.region, &f.scope.vrf, &f.scope.vni, &f.complete, &f.sequence); err != nil {
 			return fmt.Errorf("locate: decode observation: %w", err)
 		}
-		d, ok := historicalDevice(pinned)
-		if !ok || !authorizedDevice(ctx, module, d) {
-			continue
-		}
-		if d.ID != "" {
-			site = d.Site
-		}
-		q.located = true
-		t, _ := time.Parse(time.RFC3339Nano, at)
-		fresh := q.add(input{"module": module, "collection_id": id, "device_key": key, "view": view, "site": site, "subject": subject, "kind": kind, "location": location, "observed_at": at, "observation_id": obs}, id, t, d.Mgmt)
-		if subject == q.target && fresh {
-			q.rememberMAC(location)
-		}
+		q.recordLocation(ctx, subject, f)
 	}
 	return errors.Join(rows.Err())
 }
 
-func (q *locationQuery) addresses(ctx context.Context, db *sql.DB, subject string) error {
-	field := "mac"
+func (q *locationQuery) recordLocation(ctx context.Context, subject string, f locationFact) {
+	d, ok := historicalDevice(f.pinned)
+	if !ok || !authorizedDevice(ctx, f.module, d) || !q.filter.matches(f.scope) {
+		return
+	}
+	if d.ID != "" {
+		f.site, f.view = d.Site, d.Labels["view"]
+	}
+	if f.module == "wireless" && isAssistant(ctx) {
+		f.location = ac.APKey(f.key, f.location)
+	}
+	proof := bindingProof{f.scope, f.id, f.key}
+	var binding *bindingEvidence
+	if subject != q.target && (f.module == "fabric" || len(q.proofs[subject]) > 0) {
+		// Do not use the same MAC on a different device, collection, or
+		// routing domain as a forwarding witness for the queried IP.
+		binding = q.proofs[subject][proof]
+		if f.module != "fabric" || binding == nil {
+			return
+		}
+	}
+	t, err := time.Parse(time.RFC3339Nano, f.at)
+	if err != nil || t.IsZero() {
+		q.doc.gapAt("invalid_observed_at", f.id, f.key)
+		return
+	}
+	if f.module == "fabric" && !f.verified(d, subject) {
+		q.doc.gapAt("observation_unverified", f.id, f.key)
+		return
+	}
+	if binding != nil && f.obs == binding.observation {
+		return
+	}
+	q.located = true
+	row := f.row(subject)
+	if binding != nil {
+		if q.add(row, f.id, t, d.Mgmt, binding.observation) {
+			binding.forwarded = true
+		}
+		return
+	}
+	if !q.add(row, f.id, t, d.Mgmt) || subject != q.target {
+		return
+	}
+	if f.module == "fabric" {
+		q.bindLocation(f, proof)
+		return
+	}
+	q.rememberMAC(f.location)
+}
+
+func (f locationFact) row(subject string) input {
+	row := input{"module": f.module, "collection_id": f.id, "device_key": f.key, "view": f.view, "site": f.site, "subject": subject, "kind": f.kind, "location": f.location, "observed_at": f.at, "observation_id": f.obs}
+	if f.scope.region != "" {
+		row["region"] = f.scope.region
+	}
+	if f.scope.vrf != "" {
+		row["vrf"] = f.scope.vrf
+	}
+	if f.scope.vni != 0 {
+		row["vni"] = f.scope.vni
+	}
+	return row
+}
+
+func (f locationFact) verified(d device.Device, subject string) bool {
+	if !d.Mgmt.IsValid() || cache.DeviceKey(d, f.view) != f.key || !f.complete || f.sequence < 0 || f.obs != store.ObservationID(f.id, f.key, f.sequence) {
+		return false
+	}
 	if _, err := netip.ParseAddr(subject); err == nil {
-		field = "ip"
+		return f.kind == "evpn_mac_ip"
 	}
-	rows, err := db.QueryContext(ctx, currentMembers+`SELECT a.collection_id,a.device_key,a.dimension,a.coverage,a.sampled,coalesce(a.ip,''),coalesce(a.mac,''),coalesce(a.port,''),coalesce(a.vlan,0),coalesce(a.vrf,''),coalesce(a.remote,''),coalesce(a.incomplete,0),d.view,p.device_json
- FROM v1_swtele_addresses a JOIN ranked r USING(collection_id,device_key) JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) WHERE r.rank=1 AND a.`+field+`=?2 ORDER BY a.sampled DESC,a.device_key,a.port,a.dimension,a.ip,a.mac,a.vlan,a.vrf,a.remote,a.incomplete`, q.collection, subject)
-	if err != nil {
-		return fmt.Errorf("locate: read historical addresses: %w", err)
+	return f.location != "" && (f.kind == "mac_forwarding_port" || f.kind == "evpn_remote_vtep" || f.kind == "vpc_peer_port")
+}
+
+func (q *locationQuery) bindLocation(f locationFact, proof bindingProof) {
+	if f.scope.region == "" || f.scope.vni == 0 || (f.kind == "evpn_mac_ip" && f.scope.vrf == "") {
+		q.doc.gapAt("routing_scope_incomplete", f.id, f.key)
+		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, key, dimension, coverage, ip, mac, port, vrf, remote, view string
-		var pinned []byte
-		var sampled sql.NullInt64
-		var vlan int
-		var incomplete bool
-		if err := rows.Scan(&id, &key, &dimension, &coverage, &sampled, &ip, &mac, &port, &vlan, &vrf, &remote, &incomplete, &view, &pinned); err != nil {
-			return fmt.Errorf("locate: decode address: %w", err)
-		}
-		d, ok := historicalDevice(pinned)
-		if !ok || !authorizedDevice(ctx, "swtele", d) {
-			continue
-		}
-		var at time.Time
-		if sampled.Valid {
-			at = time.Unix(0, sampled.Int64).UTC()
-		}
-		where := port
-		if dimension == "arp" {
-			where = mac
-		}
-		if where != "" && !incomplete {
-			q.located = true
-		}
-		fresh := q.add(input{"module": "swtele", "collection_id": id, "device_key": key, "subject": subject, "kind": dimension, "view": view, "location": where, "ip": ip, "mac": mac, "port": port, "vlan": vlan, "vrf": vrf, "remote": remote, "observed_at": at, "coverage": coverage, "incomplete": incomplete}, id, at, d.Mgmt)
-		if subject == q.target && fresh && !incomplete {
-			q.rememberMAC(mac)
-		}
+	q.domains[f.scope] = true
+	if f.kind != "evpn_mac_ip" {
+		return
 	}
-	return errors.Join(rows.Err())
+	mac, err := swtele.ParseMAC(f.location)
+	if err != nil || mac.IsZero() {
+		q.doc.gapAt("invalid_mac_binding", f.id, f.key)
+		return
+	}
+	key := mac.String()
+	if q.proofs[key] == nil {
+		q.proofs[key] = make(map[bindingProof]*bindingEvidence)
+	}
+	q.proofs[key][proof] = &bindingEvidence{observation: f.obs}
+	q.macs = append(q.macs, key)
+}
+
+func (s locationScope) matches(got locationScope) bool {
+	return (s.region == "" || s.region == got.region) && (s.vrf == "" || s.vrf == got.vrf) && (s.vni == 0 || s.vni == got.vni)
 }
 
 // Missing historical identities can only be disclosed under whole-module grants.
