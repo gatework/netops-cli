@@ -2,7 +2,7 @@ package suite
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"io"
 	"strings"
@@ -10,14 +10,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
 )
 
 func diagnoseOperation() operator.Operation {
-	props := input{}
-	for _, key := range []string{"target", "to", "environment", "src-vrf", "dst-vrf"} {
+	props := input{"environment": environmentInput()}
+	for _, key := range []string{"target", "to", "src-vrf", "dst-vrf"} {
 		props[key] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
 	for _, key := range []string{"select", "exclude", "collection"} {
@@ -109,7 +109,7 @@ func diagnoseCommand() *cobra.Command {
 				doc["previous_result"] = prior
 			}
 			if machine(c) {
-				err = json.NewEncoder(c.OutOrStdout()).Encode(doc)
+				err = writeOperation(c, doc)
 			} else {
 				if refresh {
 					c.Println("补采前的批次")
@@ -208,6 +208,8 @@ func explainGap(gap string) string {
 		return "配置与接入观测时间无法在 30 分钟内对齐"
 	case "invalid_configuration":
 		return "配置为空或编码无效，无法核实基线结论"
+	case "policy_excluded":
+		return "相关检查均已停用、豁免、不适用或平台不支持，请核对策略和平台能力"
 	case "assessment_unavailable", "coverage_incomplete":
 		return "缺少同设备、同对象的基线评估明细"
 	case "port_unverified", "attachment_unverified", "endpoint_unconfirmed":

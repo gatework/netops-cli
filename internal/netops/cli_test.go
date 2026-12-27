@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestSharedSettingsAndFormat(t *testing.T) {
@@ -25,7 +25,7 @@ func TestSharedSettingsAndFormat(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"explicit", []string{"--settings", path, "settings", "show", "--format", "json"}, filepath.Join(home, "chosen", "v1")},
+		{"explicit", []string{"--settings", path, "settings", "show", "--format", "json"}, filepath.Join(home, "chosen", "v2")},
 		{"discovery disabled", []string{"settings", "show", "--no-settings", "--json"}, filepath.Join((bootstrap.Env{Home: home, App: "netops"}).ToolDir("default"), "runs")},
 		{"global JSON", []string{"--json", "settings", "show", "--no-settings"}, filepath.Join((bootstrap.Env{Home: home, App: "netops"}).ToolDir("default"), "runs")},
 	} {
@@ -38,14 +38,14 @@ func TestSharedSettingsAndFormat(t *testing.T) {
 				t.Fatalf("exit %d: %s", exit, diag.String())
 			}
 			var doc struct {
-				Schema string
-				Result struct {
+				Schema, Operation string
+				Result            struct {
 					Settings        settings
 					InventorySource string `json:"inventory_source"`
 					Inventory       string
 				}
 			}
-			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.settings.show.v1" || doc.Result.Settings.Directory != tc.want {
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.settings.show" || doc.Result.Settings.Directory != tc.want {
 				t.Fatalf("directory %q, schema %q, error %v", doc.Result.Settings.Directory, doc.Schema, err)
 			}
 			if doc.Result.Inventory != inventory || doc.Result.Settings.Inventory != inventory || doc.Result.InventorySource != "NETOPS_INVENTORY" {
@@ -114,7 +114,7 @@ func TestMissingInventoryHasActionableDiagnostic(t *testing.T) {
 
 func TestNetdiscoConfigCheckAcceptsHTTPDefaults(t *testing.T) {
 	var out, diag bytes.Buffer
-	r := Runtime{Home: t.TempDir(), Environ: map[string]string{"ND_URL": "https://example.invalid", "ND_CACHE_MODE": "only"}, Out: &out, Err: &diag}
+	r := Runtime{Home: t.TempDir(), Environ: map[string]string{"ND_URL": "https://example.invalid", "ND_CACHE_MODE": "only", "ND_CACHE_NAMESPACE": "test-only"}, Out: &out, Err: &diag}
 	if code := r.Run(t.Context(), []string{"settings", "validate"}); code != 0 {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, &out, &diag)
 	}
@@ -216,5 +216,33 @@ func TestRecorderUsesEffectiveCredentialsEnvironment(t *testing.T) {
 	r.Environ["EXPECT_RECORD"] = "off"
 	if err := dial(false); err != nil {
 		t.Fatalf("explicit environment override: %v", err)
+	}
+}
+
+func TestSettingsUseOneSnapshot(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	r := Runtime{Home: dir, Environ: map[string]string{"GATEWORK_CONFIG_HOME": dir}}
+	path := filepath.Join(dir, "netops.yml")
+	before := []byte("environment: lab\nenvironments:\n  lab:\n    inventory: known.yml\n    ssh: {connect_retries: 4, login_timeout: 30s}\nssh: {connect_retries: 0}\n")
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := r.env().ReadSettings(t.Context(), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("invalid_field: private-value"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := r.loadDocument(t.Context(), options{}, doc)
+	if err != nil || got.SSH.Retries != 0 || got.Inventory != filepath.Join(dir, "known.yml") || got.SSH.LoginTimeout.String() != "30s" {
+		t.Fatalf("profile changed: %+v, %v", got, err)
+	}
+	if _, _, err := r.load(t.Context(), options{}); !errors.Is(err, bootstrap.ErrConfig) || strings.Contains(err.Error(), "private-value") {
+		t.Fatalf("invalid profile: %v", err)
+	}
+	if _, _, err := r.load(t.Context(), options{noSettings: true}); err != nil {
+		t.Fatal(err)
 	}
 }

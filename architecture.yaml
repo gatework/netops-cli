@@ -5,7 +5,6 @@ declared:
   - ./internal/netops
   - ./internal/archive
   - ./suite
-  - ./migration
 
 rules:
   - name: operator command only calls the CLI

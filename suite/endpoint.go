@@ -10,14 +10,14 @@ import (
 	"strings"
 
 	"github.com/gatework/netops-cli/internal/netops"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // ForEnvironment lists NetOps tasks for one HTTP deployment. All environment
 // resolution is owned by the server. File operations return a CLI handoff.
 func ForEnvironment(environment, _ string) []operator.Operation {
 	var ops []operator.Operation
-	for _, op := range buildCatalog() {
+	for _, op := range assistantCatalog() {
 		if !strings.HasPrefix(op.ID, "netops.") {
 			continue
 		}

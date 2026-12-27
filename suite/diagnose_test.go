@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 )
 
 func diagnosisRoot(t *testing.T) string {
@@ -181,7 +181,7 @@ func TestDiagnosisRefreshContracts(t *testing.T) {
 		}
 		args := input{"environment": "lab", "select": []string{"site=hq"}, "exclude": []string{"role=lab"}, "max-age": "0s"}
 		if mod == "swtele" {
-			args["native-only"] = true
+			delete(args, "max-age")
 		}
 		if _, err := operator.NextAction(op, args); err != nil {
 			t.Fatal(id, err)
@@ -254,13 +254,20 @@ func TestDiagnosisCrossDomainReplay(t *testing.T) {
 	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	publishStation(t.Context(), t, root, "w1", "AP-1", at)
 	d := device.Device{ID: "sw1", Name: "leaf", Platform: "cisco_nxos", Mgmt: netip.MustParseAddr("192.0.2.8")}
-	for _, source := range []struct{ module, command, raw string }{
-		{"swtele", "show mac address-table", "* 100 0200.5e10.0001 dynamic 0 F F Eth1/7\n"},
-		{"fabric", "show running-config", "hostname leaf\ninterface Ethernet1/7\n  switchport\n"},
-		{"baseline", "running-config", "sanitized"},
+	for _, source := range []struct {
+		module, command, raw string
+		dimension            evidence.Dimension
+	}{
+		{"swtele", "show mac address-table", "* 100 0200.5e10.0001 dynamic 0 F F Eth1/7\n", "mac"},
+		{"fabric", "show running-config", "hostname leaf\ninterface Ethernet1/7\n  switchport\n", "configuration"},
+		{"baseline", "running-config", "sanitized", "configuration"},
 	} {
 		rc := cache.Receipt{Device: d, Source: cache.SourceStored, Stored: true}
 		o := capture.Output{Command: source.command, Raw: source.raw, RecordedAt: at}
+		rc.Dimensions = []cache.DimensionReceipt{{
+			Dimension: source.dimension, Status: evidence.StatusComplete, Source: rc.Source, ObservedAt: at,
+			Commands: []cache.CommandReceipt{{Command: o.Command, Digest: o.Digest(), ObservedAt: at, Source: rc.Source}},
+		}}
 		m := store.Member{Device: d, Receipt: rc, Capture: capture.Capture{Host: d.Mgmt, DeviceKey: rc.DeviceKey(), Outputs: []capture.Output{o}}}
 		if err := store.Publish(t.Context(), root, "lab", store.Collection{ID: source.module + "1", Module: source.module, Started: at, Finished: at, Devices: []store.Member{m}}); err != nil {
 			t.Fatal(err)
@@ -392,9 +399,82 @@ func TestScopedDiagnosticActions(t *testing.T) {
 		}
 		for _, a := range actions {
 			args := a["arguments"].(input)
-			if args["environment"] != "lab" || args["max-age"] != "0s" || args["native-only"] != true || !slices.Equal(args["select"].([]string), tc.req.Select) {
+			if !slices.Contains(a["cli"].([]string), "--select=site=hq") || args["environment"] != "lab" || a["operation"] != "swtele.refresh" || args["max-age"] != nil || args["native-only"] != nil || !slices.Equal(args["select"].([]string), tc.req.Select) {
 				t.Fatal("inconsistent collection", args)
 			}
+		}
+	}
+}
+
+func TestObjectPolicyScope(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		rule, kind, key string
+		want            bool
+	}{
+		{"nac.ports", "interface", "Ethernet1/2", true},
+		{"nac.ports", "interface", "Ethernet1/20", false},
+		{"nac.domain", "binding", "dot1x Ethernet1/2", true},
+		{"nac.domain", "binding", "mac Eth1/3", false},
+		{"nac.domain", "binding", "mac global", true},
+		{"nac.domain", "binding", "dot1x wlan service-template staff", false},
+		{"aaa.login", "aaa", "default", true},
+		{"aaa.login", "unknown", "default", false},
+		{"ntp.servers", "aaa", "default", false},
+	} {
+		name, err := assess.NewSubject(tc.kind, tc.key).MarshalText()
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := assess.Observation{Rule: tc.rule, Subject: string(name)}
+		if relevantPolicy(o, "Eth1/2") != tc.want {
+			t.Errorf("wrong scope for %s %s", tc.rule, name)
+		}
+	}
+}
+
+func TestAssessmentFollowUp(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"unsupported", "not_applicable", "waived", "disabled", "pass", "fail"} {
+		if needsAssessment(s) {
+			t.Errorf("unexpected collection for %s", s)
+		}
+	}
+	for _, s := range []string{"", "incomplete", "insufficient_evidence", "unverified", "failed"} {
+		if !needsAssessment(s) {
+			t.Errorf("missing evidence ignored for %s", s)
+		}
+	}
+}
+
+func TestExplicitPolicyStatesDoNotTriggerDiagnosisCollection(t *testing.T) {
+	root := diagnosisRoot(t)
+	at := time.Now().UTC()
+	m := publishStation(t.Context(), t, root, "policy-source", "AP-HQ", at)
+	m.Locations = nil
+	output := capture.Output{Command: "running-config", Raw: "sanitized fixture", RecordedAt: at}
+	m.Capture.Outputs = []capture.Output{output}
+	m.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at, Commands: []cache.CommandReceipt{{Command: output.Command, Digest: output.Digest(), ObservedAt: at, Source: cache.SourceCollected}}}}
+	key := m.Receipt.DeviceKey()
+	for _, status := range []string{"unsupported", "disabled", "not_applicable", "waived", "incomplete", "pass", "fail"} {
+		c := store.Collection{ID: "policy-" + status, Module: "baseline", Started: at, Finished: at, Devices: []store.Member{m}}
+		if err := store.Publish(t.Context(), root, "lab", c); err != nil {
+			t.Fatal(err)
+		}
+		o := assess.Observation{DeviceKey: key, Subject: "device", ObservationID: store.ObservationID(c.ID, key, 0), ObservedAt: at, Policy: "formal", Rule: "nac.domain", Status: status}
+		if err := store.PublishEvaluation(t.Context(), root, "lab", c.ID, nil, []assess.Observation{o}); err != nil {
+			t.Fatal(err)
+		}
+		d := Diagnosis{Environment: "lab", Status: "ok"}
+		ref := store.Run{Module: c.Module, ID: c.ID}
+		if err := d.checkBaseline(t.Context(), filepath.Join(root, "lab.sqlite"), ref, map[string]endpointDevice{key: {at: at}}, pathRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(d.refreshDomains(), "baseline") != (status == "incomplete") {
+			t.Errorf("status %s: unexpected refresh domains %v for %v", status, d.refreshDomains(), d.Gaps)
+		}
+		if status != "pass" && status != "fail" && (d.Status != "partial" || len(d.Steps) != 0) {
+			t.Errorf("status %s counted as applicable: %+v", status, d)
 		}
 	}
 }

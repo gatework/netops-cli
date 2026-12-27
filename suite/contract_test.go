@@ -13,12 +13,19 @@ import (
 
 	native "github.com/gatework/netops-cli/internal/netops"
 	"github.com/gatework/netops-cli/suite"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
+	wireless "github.com/gatework/wireless/operator"
 )
+
+// indexMember binds a metadata-only fixture to its inventory identity without
+// claiming raw command coverage.
+func indexMember(d device.Device) store.Member {
+	return store.Member{Device: d, Receipt: cache.Receipt{Device: d, Source: cache.SourceStored}}
+}
 
 func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	home := t.TempDir()
@@ -39,7 +46,7 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	a := device.Device{ID: "edge", Mgmt: netip.MustParseAddr("192.0.2.1"), Site: "hq"}
 	b := device.Device{ID: "missing", Mgmt: netip.MustParseAddr("192.0.2.2"), Site: "hq"}
 	outside := device.Device{ID: "lab", Mgmt: netip.MustParseAddr("192.0.2.3"), Site: "hq", Role: "lab"}
-	c := store.Collection{Module: "baseline", ID: "base", Started: now, Finished: now, Devices: []store.Member{{Device: a}, {Device: b}, {Device: outside}}, Findings: []store.Finding{{DeviceKey: cache.DeviceKey(a, ""), Status: "fail", Rule: "ntp", Severity: "high"}}}
+	c := store.Collection{Module: "baseline", ID: "base", Started: now, Finished: now, Devices: []store.Member{indexMember(a), indexMember(b), indexMember(outside)}, Findings: []store.Finding{{DeviceKey: cache.DeviceKey(a, ""), Status: "fail", Rule: "ntp", Severity: "high"}}}
 	if err := store.Publish(t.Context(), root, "lab", c); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +87,11 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	if _, err := reg.Call(t.Context(), "netops.check", map[string]any{"environment": "wrong"}, read); !errors.Is(err, operator.ErrArguments) {
 		t.Fatalf("endpoint override: %v", err)
 	}
+	args["collection"] = c.ID
+	pinned, err := reg.Call(t.Context(), "netops.check", args, read)
+	if err != nil || pinned["status"] != "findings" || len(pinned["next_actions"].([]map[string]any)) != 0 {
+		t.Fatalf("historical gap offered a live refresh: %#v %v", pinned, err)
+	}
 	session, closeSession := suite.Session()
 	defer closeSession()
 	stdio, err := operator.NewRegistry(session)
@@ -112,7 +124,7 @@ func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
 	for i, id := range []string{"past", "now"} {
 		when := start.Add(time.Duration(i) * time.Minute)
 		ac.Site = id
-		c := store.Collection{Module: "wireless", ID: id, Started: when, Finished: when, Devices: []store.Member{{Device: ac}}, Locations: []store.Location{{DeviceKey: cache.DeviceKey(ac, ""), Kind: "wireless_association", Subject: "192.0.2.7", Location: "ap-" + id, ObservedAt: oldObservation}}}
+		c := store.Collection{Module: "wireless", ID: id, Started: when, Finished: when, Devices: []store.Member{indexMember(ac)}, Locations: []store.Location{{DeviceKey: cache.DeviceKey(ac, ""), Kind: "wireless_association", Subject: "192.0.2.7", Location: "ap-" + id, ObservedAt: oldObservation}}}
 		if err := store.Publish(t.Context(), root, "lab", c); err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +143,15 @@ func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "ap-past") || strings.Contains(string(b), "ap-now") {
+	// The managed projection exposes the AP key scoped to the controller.
+	// Check both the historical identity and the absence of plaintext aliases.
+	pinned := func(body []byte) bool {
+		key := cache.DeviceKey(ac, "")
+		return bytes.Contains(body, []byte(wireless.APKey(key, "ap-past"))) &&
+			!bytes.Contains(body, []byte(wireless.APKey(key, "ap-now"))) &&
+			!bytes.Contains(body, []byte("ap-past")) && !bytes.Contains(body, []byte("ap-now"))
+	}
+	if !pinned(b) {
 		t.Fatalf("historical evidence changed: %s", b)
 	}
 	delete(args, "collection")
@@ -141,7 +161,7 @@ func TestHistoricalPathStaysInPinnedDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, err = json.Marshal(doc["result"])
-	if err != nil || !strings.Contains(string(b), "ap-past") || strings.Contains(string(b), "ap-now") {
+	if err != nil || !pinned(b) {
 		t.Fatalf("newest matching scope: %v %s", err, b)
 	}
 	issues, _ := doc["issues"].([]map[string]any)

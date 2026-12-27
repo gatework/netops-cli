@@ -12,15 +12,16 @@ import (
 
 	native "github.com/gatework/netops-cli/internal/netops"
 	"github.com/gatework/netops-cli/suite"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestEvidenceCommandParity(t *testing.T) {
-	ctx := t.Context()
+	ctx := term.WithRequest(t.Context())
 	dir := t.TempDir()
 	t.Setenv("GATEWORK_DATA_HOME", dir)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
@@ -85,7 +86,7 @@ func TestEvidenceServiceAccountAndValidation(t *testing.T) {
 		t.Error("lost missing batch reason")
 	}
 	doc := run(2, "evidence", "fabric.model", "--device-key", "key", "--collection-id", "b", "--table", "private-value")
-	for _, v := range []string{"invalid_value", "table", "fabric.model.v1"} {
+	for _, v := range []string{"invalid_value", "table", term.OperationSchema, `"operation":"fabric.model"`} {
 		if !strings.Contains(doc, v) {
 			t.Errorf("missing public diagnostic %s", v)
 		}

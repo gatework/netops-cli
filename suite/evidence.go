@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/operator"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // The evidence command deliberately accepts only evidence provider operations.
@@ -42,7 +42,7 @@ func evidenceCommand() *cobra.Command {
 	f.String("before", "", "上一页返回的 next_before")
 	f.Int("limit", 50, "每页条数，1 到 100")
 	f.Int("offset", 0, "跳过的结果条数")
-	f.Bool("all", false, "显式选择整个环境，仅限刷新")
+	f.Bool("all", false, "显式选择整个环境，仅限支持整网刷新的模块，SWTele 不支持")
 	f.StringArray("select", nil, "刷新时必须显式选择设备，可重复")
 	f.StringArray("exclude", nil, "从刷新范围排除设备，可重复")
 	return c
@@ -78,7 +78,7 @@ func runEvidence(c *cobra.Command, args []string) error {
 		}
 	}
 	if all, _ := f.GetBool("all"); all {
-		if op.Effect != "collect" || f.Changed("select") {
+		if op.ID == "swtele.refresh" || op.Effect != "collect" || f.Changed("select") {
 			return ncli.WithIssue(ncli.ErrUsage, "all", "constraint")
 		}
 		fields["select"] = allManagementAddresses()
@@ -99,6 +99,12 @@ func runEvidence(c *cobra.Command, args []string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if machine(c) {
+		if err := writeOperation(c, doc); err != nil {
+			return err
+		}
+		return reportedStatus(doc)
 	}
 	enc := json.NewEncoder(c.OutOrStdout())
 	if !machine(c) {

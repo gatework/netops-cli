@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestManagedScriptUsesReviewedBaselineAndNativeReceipt(t *testing.T) {
@@ -153,7 +153,7 @@ func TestScopedVerificationProjectsHistoricalAttempts(t *testing.T) {
 	admit := func(module string, dev device.Device) bool { return module == "netops" && matchesDevice(wanted, dev) }
 	deny := func(string, device.Device) bool { return false }
 	before := d.opened
-	if got := verify(deny, 1); got != "" || d.opened != before {
+	if got := verify(deny, 1); !strings.Contains(got, `"status":"denied"`) || !strings.Contains(got, `"result":null`) || strings.Contains(got, a.ID) || d.opened != before {
 		t.Fatalf("denied readback %s; dial count %d", got, d.opened)
 	}
 	got := verify(admit, 0)

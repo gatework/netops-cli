@@ -14,11 +14,10 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops-cli/migration"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/term"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Register adds cross-domain tasks to the operator CLI.
@@ -47,7 +46,8 @@ func validateSuiteSettings(c *cobra.Command, _ []string) error {
 
 func registerQueries(root *cobra.Command) {
 	for _, action := range []string{"locate", "check"} {
-		var collection string
+		var collection, region, vrf string
+		var vni int
 		var limit, offset int
 		var selection, exclusion []string
 		op := queryOperation("check", "按设备查看巡检结果", check)
@@ -63,6 +63,15 @@ func registerQueries(root *cobra.Command) {
 			argsIn := input{"environment": env, "collection": collection, "limit": limit, "offset": offset}
 			if action == "locate" {
 				argsIn["target"] = args[0]
+				if region != "" {
+					argsIn["region"] = region
+				}
+				if vrf != "" {
+					argsIn["vrf"] = vrf
+				}
+				if c.Flags().Changed("vni") {
+					argsIn["vni"] = vni
+				}
 			} else {
 				argsIn["select"], argsIn["exclude"] = selection, exclusion
 			}
@@ -78,6 +87,11 @@ func registerQueries(root *cobra.Command) {
 		cmd.Flags().IntVar(&limit, "limit", defaultQueryRows, "每页行数（1 至 1000）")
 		cmd.Flags().IntVar(&offset, "offset", 0, "跳过的结果行数")
 		cmd.Flags().StringVar(&collection, "collection", "", "固定采集 ID")
+		if action == "locate" {
+			cmd.Flags().StringVar(&region, "region", "", "Fabric 区域")
+			cmd.Flags().StringVar(&vrf, "vrf", "", "Fabric VRF")
+			cmd.Flags().IntVar(&vni, "vni", 0, "Fabric VNI")
+		}
 		if action == "check" {
 			cmd.Flags().StringArrayVar(&selection, "select", nil, "纳入设备，可重复")
 			cmd.Flags().StringArrayVar(&exclusion, "exclude", nil, "排除设备，可重复")
@@ -125,10 +139,14 @@ func describeCommand() *cobra.Command {
 	return cmd
 }
 
+func writeOperation(c *cobra.Command, doc input) error {
+	return term.WriteOutcome(c.OutOrStdout(), term.OperationDocument("", term.RequestID(c.Context()), doc))
+}
+
 func renderCatalog(c *cobra.Command, doc input) error {
 	w := c.OutOrStdout()
 	if machine(c) {
-		return json.NewEncoder(w).Encode(doc)
+		return writeOperation(c, doc)
 	}
 	switch data := doc["result"].(type) {
 	case operator.Operation:
@@ -195,37 +213,9 @@ func exportCommand() *cobra.Command {
 }
 
 func migrationCommand() *cobra.Command {
-	var preview, rollback bool
-	mig := &cobra.Command{Use: "migrate", Short: "核对旧数据目录并迁入环境数据库", GroupID: "evidence", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-		explicit, _ := c.Flags().GetString("environment")
-		env, name, _, err := database(c.Context(), explicit)
-		if err != nil {
-			return err
-		}
-		var r migration.Report
-		if rollback {
-			r, err = migration.RollbackNames(c.Context(), env.DataRoot(), name)
-		} else {
-			r, err = migration.Run(c.Context(), env.DataRoot(), name, preview)
-		}
-		if err != nil {
-			r.Issues = append(r.Issues, err.Error())
-		}
-		if e := showMigration(c, r); e != nil {
-			return e
-		}
-		if err != nil {
-			return fmt.Errorf("迁移失败: %w", err)
-		}
-		if len(r.Issues) > 0 {
-			return ncli.ErrNoData
-		}
-		return nil
+	return &cobra.Command{Use: "migrate", Hidden: true, DisableFlagParsing: true, RunE: func(_ *cobra.Command, _ []string) error {
+		return ncli.WithIssue(fmt.Errorf("%w: v2 使用独立数据目录。请用原工具只读查看历史数据并重新采集", ncli.ErrUsage), "migrate", "rebuild_in_v2")
 	}}
-	mig.Flags().BoolVar(&preview, "dry-run", false, "只清点来源、容量和改名冲突")
-	mig.Flags().BoolVar(&rollback, "restore-names", false, "校验并还原本次迁移改名的文件")
-	mig.MarkFlagsMutuallyExclusive("restore-names", "dry-run")
-	return mig
 }
 
 func machine(c *cobra.Command) bool {
@@ -237,7 +227,7 @@ func machine(c *cobra.Command) bool {
 func render(c *cobra.Command, doc input) error {
 	w := c.OutOrStdout()
 	if machine(c) {
-		return json.NewEncoder(w).Encode(doc)
+		return writeOperation(c, doc)
 	}
 	rows, _ := doc["result"].([]input)
 	for _, r := range rows {
@@ -315,8 +305,8 @@ func showApplyHandoff(c *cobra.Command, op operator.Operation, name, ref string)
 	}
 	doc := operator.HandoffWithArguments(op, input{"reference": ref})
 	if machine(c) {
-		if err := json.NewEncoder(c.OutOrStdout()).Encode(doc); err != nil {
-			return fmt.Errorf("write handoff: %w", err)
+		if err := writeOperation(c, doc); err != nil {
+			return err
 		}
 	} else {
 		result, _ := doc["result"].(input)
@@ -328,7 +318,7 @@ func showApplyHandoff(c *cobra.Command, op operator.Operation, name, ref string)
 			return fmt.Errorf("write handoff: %w", err)
 		}
 	}
-	return reportedExitError(term.ExitUndecided)
+	return reportedExitError("requires_operator")
 }
 
 func changeOwner(ctx context.Context, path, ref string) (string, error) {
@@ -361,57 +351,23 @@ func ownerOperation(ctx context.Context, explicit, ref, action string, ops []ope
 	return op, name, err == nil, err
 }
 
-func showMigration(c *cobra.Command, r migration.Report) error {
-	if machine(c) {
-		return ncli.WriteResult(c.OutOrStdout(), "netops.migrate.v1", r, nil)
-	}
-	w := c.OutOrStdout()
-	if err := term.Printf(w, "环境 %s  数据库 %s\n", r.Environment, term.SingleLine(r.Database)); err != nil {
-		return err
-	}
-	for _, src := range r.Sources {
-		if err := term.Printf(w, "  %-12s %d 个文件，%d 字节\n", src.Module, src.Files, src.Bytes); err != nil {
-			return err
-		}
-	}
-	if err := term.Printf(w, "采集目录 %d，旧回显文件 %d，本次改名 %d\n", r.Captures, r.TextFiles, r.Renamed); err != nil {
-		return err
-	}
-	for _, issue := range r.Issues {
-		if err := term.Printf(w, "  %s\n", term.SingleLine(issue)); err != nil {
-			return err
-		}
+type reportedExitError string
+
+func (e reportedExitError) Error() string        { return string(e) }
+func (e reportedExitError) ExitStatus() int      { return term.ExitStatus(string(e)) }
+func (e reportedExitError) ResultStatus() string { return string(e) }
+
+func reportedStatus(doc input) error {
+	status, _ := doc["status"].(string)
+	if code := term.ExitStatus(status); code != term.ExitOK {
+		return reportedExitError(status)
 	}
 	return nil
 }
 
-type reportedExitError int
-
-func (e reportedExitError) Error() string   { return term.OutcomeStatus(int(e)) }
-func (e reportedExitError) ExitStatus() int { return int(e) }
-
-func reportedStatus(doc input) error {
-	switch doc["status"] {
-	case "partial", "incomplete", "error", "failed":
-		return reportedExitError(term.ExitError)
-	case "findings":
-		return reportedExitError(term.ExitFindings)
-	case "invalid":
-		return reportedExitError(term.ExitUsage)
-	case "needs_review", "requires_operator":
-		return reportedExitError(term.ExitUndecided)
-	case "interrupted":
-		return reportedExitError(term.ExitInterrupted)
-	case "ok":
-		return nil
-	default:
-		return reportedExitError(term.ExitError)
-	}
-}
-
 func showRouted(c *cobra.Command, doc input) error {
 	if machine(c) {
-		if err := json.NewEncoder(c.OutOrStdout()).Encode(doc); err != nil {
+		if err := writeOperation(c, doc); err != nil {
 			return fmt.Errorf("write change review: %w", err)
 		}
 	} else {

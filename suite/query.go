@@ -14,11 +14,11 @@ import (
 	"strings"
 
 	policy "github.com/gatework/baseline/operator"
-	"github.com/gatework/netops/bootstrap"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	store "github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 )
 
 // database resolves the same environment used by the professional CLIs.
@@ -76,6 +76,9 @@ func check(ctx context.Context, in input) (input, error) {
 	if doc.total == 0 && property(in, "collection") == "" {
 		doc.suggest("baseline.check.collect", env, in)
 		doc.suggest("wireless.health.collect", env, in)
+	}
+	if property(in, "collection") != "" {
+		return doc.document(), nil
 	}
 	for _, module := range slices.Sorted(maps.Keys(missing)) {
 		action := assessmentAction(module)
@@ -163,6 +166,16 @@ func conditions(value any) ([]string, error) {
 	}
 }
 
+// Ask for evidence only when a fresh collection could fill a gap.
+func needsAssessment(status string) bool {
+	switch status {
+	case "", "unassessed", "incomplete", "insufficient_evidence", "error", "partial", "failed", "not_requested", "skipped", "unknown", "unverified":
+		return true
+	default:
+		return false
+	}
+}
+
 func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing map[string][]string) error {
 	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.collection_id,r.module,r.failure,d.device_id,d.name,d.management_address,d.platform,d.site,d.role,d.vendor,d.model,d.labels,p.device_json,
  CASE WHEN ?2 AND p.device_json IS NULL THEN EXISTS (
@@ -201,7 +214,7 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 		if !sel.Match(d) {
 			continue
 		}
-		if !rule.Valid || failure != "" || slices.Contains([]string{"unassessed", "incomplete", "error", "partial", "unsupported", "failed", "not_requested", "skipped", "unknown", "unverified"}, status.String) {
+		if !rule.Valid || failure != "" || needsAssessment(status.String) {
 			missing[module] = append(missing[module], d.Mgmt.String())
 		}
 		if status.String == "fail" || status.String == "findings" {

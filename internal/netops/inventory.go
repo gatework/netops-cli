@@ -10,15 +10,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gatework/net-connector/vendors"
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/set/ipset"
-	"github.com/gatework/netops/store/disk"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/set/ipset"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 var errStaleInventory = errors.New("本次设备清单采集失败，只可读取此前保存的清单")
@@ -45,7 +46,15 @@ func batchTargets(ctx context.Context, root string) ([]target, error) {
 
 type credentialLoader func() (map[string]string, error)
 
-func (r Runtime) devices(ctx context.Context, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
+type inventoryUse uint8
+
+const (
+	currentTargets inventoryUse = iota // covers any operation that may open a session
+	historyOnly
+	changeTargets
+)
+
+func (r Runtime) devices(ctx context.Context, s settings, credentials credentialLoader, o options, purpose inventoryUse) ([]device.Device, []target, error) {
 	include, err := addressRanges(o.hosts)
 	if err != nil {
 		return nil, nil, errUsage
@@ -60,7 +69,7 @@ func (r Runtime) devices(ctx context.Context, s settings, credentials credential
 	if err := validatePatterns("model", o.modelMatch, o.models, o.excludeModels); err != nil {
 		return nil, nil, err
 	}
-	inv, err := r.readInventory(ctx, s, credentials, o.acquire)
+	inv, err := r.inventoryWithReports(ctx, s, credentials, purpose, o.reports)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -163,7 +172,7 @@ func (s settings) netdiscoSource() (inventory.Netdisco, error) {
 	if s.Netdisco.Source != inventory.NetdiscoPostgres && strings.TrimSpace(s.Netdisco.URL) == "" {
 		return inventory.Netdisco{}, errMissingInventory
 	}
-	return inventory.Netdisco{Config: s.Netdisco, Classifier: vendors.Builtin()}, nil
+	return inventory.Netdisco{Config: s.Netdisco, Environment: s.Environment, Classifier: vendors.Builtin()}, nil
 }
 
 func (r Runtime) validateSource(ctx context.Context, s settings) error {
@@ -181,7 +190,20 @@ func (r Runtime) validateSource(ctx context.Context, s settings) error {
 	return source.Validate()
 }
 
-func (r Runtime) readInventory(ctx context.Context, s settings, credentials credentialLoader, acquire bool) (*device.Inventory, error) {
+func (r Runtime) readInventory(ctx context.Context, s settings, credentials credentialLoader, purpose inventoryUse) (*device.Inventory, error) {
+	return r.inventoryWithReports(ctx, s, credentials, purpose, nil)
+}
+
+// Only expose cache provenance. Source paths, upstream row counts and
+// error text could disclose other devices or credentials to scoped callers.
+type inventoryStatus struct {
+	Status        inventory.CacheStatus `json:"status"`
+	FetchedAt     time.Time             `json:"fetched_at,omitzero"`
+	RefreshFailed bool                  `json:"refresh_failed,omitempty"`
+	WriteFailed   bool                  `json:"write_failed,omitempty"`
+}
+
+func (r Runtime) inventoryWithReports(ctx context.Context, s settings, credentials credentialLoader, purpose inventoryUse, dest *[]inventoryStatus) (*device.Inventory, error) {
 	source := r.Source
 	if source == nil {
 		if s.Inventory != "" {
@@ -191,13 +213,18 @@ func (r Runtime) readInventory(ctx context.Context, s settings, credentials cred
 		if err != nil {
 			return nil, err
 		}
-		env, err := credentials()
-		if err != nil {
-			return nil, err
+		if purpose != historyOnly {
+			n.Config.FallbackMaxAge = 0
 		}
-		n.Credentials = inventory.NetdiscoCredentials{
-			Username: env["ND_USERNAME"], Password: secret.New(env["ND_PASSWORD"]), APIKey: secret.New(env["ND_API_KEY"]),
-			DBHost: env["ND_DB_HOST"], DBName: env["ND_DB_NAME"], DBUser: env["ND_DB_USER"], DBPassword: secret.New(env["ND_DB_PASS"]),
+		n.LoadCredentials = func(context.Context) (inventory.NetdiscoCredentials, error) {
+			env, err := credentials()
+			if err != nil {
+				return inventory.NetdiscoCredentials{}, err
+			}
+			return inventory.NetdiscoCredentials{
+				Username: env["ND_USERNAME"], Password: secret.New(env["ND_PASSWORD"]), APIKey: secret.New(env["ND_API_KEY"]),
+				DBHost: env["ND_DB_HOST"], DBName: env["ND_DB_NAME"], DBUser: env["ND_DB_USER"], DBPassword: secret.New(env["ND_DB_PASS"]),
+			}, nil
 		}
 		source = n
 	}
@@ -205,7 +232,16 @@ func (r Runtime) readInventory(ctx context.Context, s settings, credentials cred
 	if err != nil {
 		return nil, err
 	}
-	if acquire && slices.ContainsFunc(reports, func(rep inventory.Report) bool { return rep.Stale }) {
+	if dest != nil {
+		for _, rep := range reports {
+			if rep.CacheStatus != "" {
+				*dest = append(*dest, inventoryStatus{Status: rep.CacheStatus, FetchedAt: rep.FetchedAt, RefreshFailed: rep.RefreshErr != nil, WriteFailed: rep.WriteErr != nil})
+			}
+		}
+	}
+	if purpose != historyOnly && slices.ContainsFunc(reports, func(rep inventory.Report) bool {
+		return rep.Stale || rep.CacheStatus == inventory.CacheStale || rep.RefreshErr != nil
+	}) {
 		return nil, errStaleInventory
 	}
 	if len(rejected.Rejected) > 0 {

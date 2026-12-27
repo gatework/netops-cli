@@ -4,7 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // CLIHandoff describes a task whose filesystem or device effects require the operator's CLI.
@@ -23,7 +24,7 @@ func manualTask(op operator.Operation) operator.Operation {
 		required = append(required, name)
 		op.Route = append(op.Route, "--", marker)
 	}
-	properties["environment"] = fields{"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$", "x-gatework-cli-flag": "environment"}
+	properties["environment"] = fields{"type": "string", "pattern": bootstrap.EnvironmentNamePattern, "x-gatework-cli-flag": "environment"}
 	switch op.ID {
 	case "netops.change.apply":
 		op.Route = []string{"netops", "change", "--apply", "PLAN_ID", "--confirm", "PLAN_ID"}
@@ -43,9 +44,6 @@ func manualTask(op operator.Operation) operator.Operation {
 		flag("evidence", "string")
 		flag("private", "boolean")
 		required = append(required, "output")
-	case "netops.migrate":
-		flag("dry-run", "boolean")
-		flag("restore-names", "boolean")
 	case "netops.backup.export":
 		operand("target", "DEVICE")
 		flag("batch", "string")
@@ -79,8 +77,7 @@ func handoffContract(op operator.Operation, properties fields, required []string
 		op.InputSchema["anyOf"] = []any{fields{"required": []string{"script"}}, fields{"required": []string{"script-for"}}}
 	case "netops.export":
 		op.InputSchema["not"] = fields{"required": []string{"private", "evidence"}}
-	case "netops.migrate":
-		op.InputSchema["not"] = fields{"required": []string{"restore-names", "dry-run"}}
+
 	}
 	if len(required) > 0 {
 		op.InputSchema["required"] = required

@@ -3,19 +3,20 @@ package netops
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestRetiredCommandsAndFlagsNeverOpenDevice(t *testing.T) {
@@ -80,7 +81,7 @@ func TestStoredTopologyRespectsScopeAndNeverOpensDevice(t *testing.T) {
 		{Command: "show cdp neighbors detail", Raw: "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n", RecordedAt: at},
 		{Command: "show running-config", Raw: "interface GigabitEthernet1/0/1\n description to-peer\n!\n", RecordedAt: at},
 	}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, first.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(root, first.Mgmt.String()), "operator-network", first, c); err != nil {
 		t.Fatal(err)
 	}
 	id := importTestSnapshot(t, &r, out, root, first, second)
@@ -97,10 +98,10 @@ func TestStoredTopologyRespectsScopeAndNeverOpensDevice(t *testing.T) {
 			t.Fatalf("%v: exit %d, opened %d, stderr %q", args, code, d.opened, stderr)
 		}
 		var doc struct {
-			Schema string
-			Result runResult
+			Schema, Operation string
+			Result            runResult
 		}
-		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.topology."+tc.action+".v1" || len(doc.Result.Receipts) != 1 {
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.topology."+tc.action || len(doc.Result.Receipts) != 1 {
 			t.Fatalf("%v: %s, %v", args, out, err)
 		}
 		rec := doc.Result.Receipts[0]
@@ -123,7 +124,7 @@ func TestCollectionStatusDistinguishesFailuresAndEmptySelection(t *testing.T) {
 	if code := r.Run(t.Context(), []string{"cache", "status", "--select", "sw2", "--quiet"}); code != 1 {
 		t.Fatalf("no evidence: exit %d, output %s", code, out)
 	}
-	store, err := snapshot.Open(filepath.Join(r.latest(), "runtime"))
+	store, err := snapshot.OpenDevice(filepath.Join(r.latest(), "runtime"), testDevice("1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +134,7 @@ func TestCollectionStatusDistinguishesFailuresAndEmptySelection(t *testing.T) {
 	}
 	out.Reset()
 	if code := r.Run(t.Context(), []string{"cache", "status", "--quiet"}); code != 1 || !strings.Contains(out.String(), "超时") {
-		t.Fatalf("legacy failure: exit %d, output %s", code, out)
+		t.Fatalf("runtime failure: exit %d, output %s", code, out)
 	}
 	if d.opened != 1 || stderr.Len() != 0 {
 		t.Fatalf("opened %d, stderr %q", d.opened, stderr)
@@ -152,7 +153,7 @@ func TestCancelledQuietQueryReturnsInterrupted(t *testing.T) {
 
 type interruptedCollection struct{ cancel context.CancelFunc }
 
-func (d interruptedCollection) CanConnect(context.Context, device.Device) bool { return true }
+func (d interruptedCollection) CheckCredentials(context.Context, device.Device) error { return nil }
 func (d interruptedCollection) Open(ctx context.Context, _ device.Device, _ func(context.Context, ops.Session) error) (error, error) {
 	d.cancel()
 	return ctx.Err(), nil
@@ -181,10 +182,10 @@ func TestInterruptedCollectionRetainsScopedReceipts(t *testing.T) {
 			continue
 		}
 		var doc struct {
-			Schema string
-			Result runResult
+			Schema, Operation string
+			Result            runResult
 		}
-		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || stderr.Len() != 0 || doc.Schema != "netops.collect.v1" || doc.Result.Success || len(doc.Result.Receipts) != 2 {
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || stderr.Len() != 0 || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.collect" || doc.Result.Success || len(doc.Result.Receipts) != 2 {
 			t.Fatalf("lost cancellation account: stdout %s, stderr %s, err %v", out, stderr, err)
 		}
 		for _, rec := range doc.Result.Receipts {
@@ -203,7 +204,7 @@ func TestStandaloneSnapshotCanSupplyDeviceIdentity(t *testing.T) {
 	dev := testDevice("1")
 	root := t.TempDir()
 	c := capture.Capture{Host: dev.Mgmt, Outputs: []capture.Output{{Command: "show cdp neighbors detail", Raw: "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n", RecordedAt: time.Now()}}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, dev.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(root, dev.Mgmt.String()), "operator-network", dev, c); err != nil {
 		t.Fatal(err)
 	}
 	id := importTestSnapshot(t, &r, out, root, dev)
@@ -219,7 +220,7 @@ func TestStandaloneSnapshotCanSupplyDeviceIdentity(t *testing.T) {
 
 type timeoutDialer struct{ opened []device.Device }
 
-func (d *timeoutDialer) CanConnect(context.Context, device.Device) bool { return true }
+func (d *timeoutDialer) CheckCredentials(context.Context, device.Device) error { return nil }
 func (d *timeoutDialer) Open(_ context.Context, dev device.Device, _ func(context.Context, ops.Session) error) (error, error) {
 	d.opened = append(d.opened, dev)
 	return failure.New(failure.CodeTimeout, "fixture"), nil
@@ -233,7 +234,11 @@ func TestFailedTopologyAcquisitionDoesNotReportStoredNeighbors(t *testing.T) {
 	first := testDevice("1")
 	r.Source = inventory.Static{Records: []device.Device{first, testDevice("2")}}
 	c := capture.Capture{Host: first.Mgmt, Outputs: []capture.Output{{Command: "show cdp neighbors detail", Raw: "Device ID: previous-peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n", RecordedAt: time.Now().Add(-24 * time.Hour)}}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(r.latest(), "runtime", first.Mgmt.String()), c); err != nil {
+	st, err := snapshot.OpenDevice(r.topologySnapshot(), first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
 	args := []string{"topology", "discover", "--live", "--select", "sw1", "--json", "--quiet"}
@@ -418,7 +423,7 @@ func TestSnapshotHostnameExclusionOverridesInventoryAlias(t *testing.T) {
 	r.Source = inventory.Static{Records: []device.Device{dev}}
 	root := t.TempDir()
 	c := capture.Capture{Host: dev.Mgmt, Prompt: "different-host#", Outputs: []capture.Output{{Command: "show cdp neighbors detail", Raw: "Device ID: peer\nInterface: Gi1/0/1, Port ID (outgoing port): Gi1/0/2\n", RecordedAt: time.Now()}}}
-	if err := snapshot.WriteDir(t.Context(), filepath.Join(root, dev.Mgmt.String()), c); err != nil {
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(root, dev.Mgmt.String()), "operator-network", dev, c); err != nil {
 		t.Fatal(err)
 	}
 	id := importTestSnapshot(t, &r, out, root, dev)
@@ -429,5 +434,53 @@ func TestSnapshotHostnameExclusionOverridesInventoryAlias(t *testing.T) {
 	var doc struct{ Result runResult }
 	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Result.Targets) != 0 || len(doc.Result.Topology) != 0 {
 		t.Fatalf("excluded previous hostname: %s %v", out, err)
+	}
+}
+
+func TestFreshReadSkipsCredentialDiscovery(t *testing.T) {
+	t.Parallel()
+	for _, extra := range [][]string{nil, {"--command", "show version"}} {
+		dialer := &fakeDialer{s: &fakeSession{text: "hostname sw1\n"}}
+		r, out, diag := testRuntime(t, dialer)
+		args := append([]string{"collect", "--quiet", "--json", "--max-age", "1h"}, extra...)
+		if code := r.Run(t.Context(), args); code != 0 || dialer.opened != 1 {
+			t.Fatalf("prime: %d %s", code, out)
+		}
+		r.Dialer = nil
+		out.Reset()
+		args = append(args, "--env-file", filepath.Join(t.TempDir(), "missing-private-file"))
+		if code := r.Run(t.Context(), args); code != 0 || strings.Contains(out.String()+diag.String(), "missing-private-file") {
+			t.Fatalf("replay: %d %s %s", code, out, diag)
+		}
+	}
+}
+
+func TestCollectedRuntimeImportScope(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"default", "operator-network"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := &fakeDialer{s: &fakeSession{text: "hostname sw1\n"}}
+			r, out, stderr := testRuntime(t, d)
+			dev := testDevice("1")
+			if name != "default" {
+				configureTestEnvironment(t, &r, dev)
+			}
+			if code := r.Run(t.Context(), []string{"collect", "--command", "show version", "--json", "--quiet"}); code != 0 {
+				t.Fatal(code, stderr)
+			}
+			var doc struct{ Result runResult }
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+				t.Fatal(err)
+			}
+			inv, _ := device.New([]device.Device{dev})
+			result, _, err := snapshot.ImportSet(t.Context(), t.TempDir(), name, inv, doc.Result.Directory, true)
+			if err != nil || result.Updated != 1 || d.opened != 1 {
+				t.Fatalf("runtime preview: %+v %v opens=%d", result, err, d.opened)
+			}
+			if _, _, err := snapshot.ImportSet(t.Context(), t.TempDir(), "another", inv, doc.Result.Directory, true); !errors.Is(err, snapshot.ErrCorrupt) {
+				t.Fatalf("wrong environment: %v", err)
+			}
+		})
 	}
 }

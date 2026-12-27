@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // scopedVerification reconstructs the readback from reviewed participants.

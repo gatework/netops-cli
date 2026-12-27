@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	domain "github.com/gatework/netops-cli/internal/netops"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 )
 
 func TestOperationResultSchemasArePrivate(t *testing.T) {

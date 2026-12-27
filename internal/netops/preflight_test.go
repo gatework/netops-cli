@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/ops"
 )
 
 type blockedScript struct {

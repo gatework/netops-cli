@@ -1,6 +1,6 @@
 package suite
 
-import native "github.com/gatework/netops/operator"
+import native "github.com/gatework/netops/v2/operator"
 
 // managedAccess records the reviewed side effects and supported resource bounds.
 func managedAccess(ops []native.Operation) []native.Operation {
@@ -8,8 +8,8 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "collect", Permission: "collect", Scope: "environment", Names: "collect topology.discover.collect topology.discover.live"},
 		{Effect: "collect", Permission: "online_read", Scope: "device_filter", Names: "inventory.list.live"},
 		{Effect: "collect+plan", Permission: "collect+plan", Scope: "environment", Names: "change.plan.collect change.plan.live"},
-		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "backup.diff backup.export backup.remote backup.save backup.tftp cache.import change.apply change.plan.deploy collect.commands exec.plan export migrate settings.import settings.init settings.validate.file"},
-		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "backup.plan change.plan"},
+		{Effect: "operator_cli", Permission: "operator_cli", Scope: "environment", Names: "backup.diff backup.export backup.remote backup.tftp cache.import change.apply change.plan.deploy collect.commands exec.plan export settings.import settings.init settings.validate.file"},
+		{Effect: "plan", Permission: "plan", Scope: "environment", Names: "backup.plan change.plan change.plan.save"},
 		{Effect: "read", Permission: "read", Scope: "device_filter", Names: "check locate inventory.list"},
 		{Effect: "read", Permission: "read", Scope: "catalog", Names: "describe"},
 		{Effect: "read", Permission: "read", Scope: "diagnostic_sources", Names: "diagnose"},

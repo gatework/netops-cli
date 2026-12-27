@@ -6,8 +6,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/evidence"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // changeAction selects one lifecycle stage. Planning consumes domain inputs;
@@ -26,8 +26,8 @@ func (r Runtime) changeCommand(base *options) *cobra.Command {
 	o := *base
 	cmd := &cobra.Command{
 		Use: "change", Short: "规划、审阅、执行及复核设备变更",
-		Long: "用 --plan 生成脚本下发或拓扑描述计划，--show 审阅计划及执行记录，--apply 执行已经确认的计划，--verify 只读复核指定的执行。",
-		Example: "  netops change --plan --kind deploy --script ntp.txt\n" +
+		Long: "用 --plan 生成独立保存、脚本下发或拓扑描述计划，--show 审阅计划及执行记录，--apply 执行已经确认的计划，--verify 只读复核指定的执行。",
+		Example: "  netops change --plan --kind save --snapshot SNAPSHOT_ID\n  netops change --plan --kind deploy --script ntp.txt\n" +
 			"  netops change --plan --kind topology --offline\n  netops change --show PLAN_ID\n" +
 			"  netops change --apply PLAN_ID --confirm PLAN_ID\n  netops change --verify EXECUTION_ID",
 		Args: a.validate,
@@ -56,7 +56,7 @@ func (r Runtime) changeCommand(base *options) *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.BoolVar(&a.plan, "plan", false, "生成并保存设备变更计划")
-	f.StringVar(&a.kind, "kind", "", "规划类型：deploy 脚本下发，topology 接口描述")
+	f.StringVar(&a.kind, "kind", "", "规划类型：save 保存配置，deploy 脚本下发，topology 接口描述")
 	f.StringVar(&a.show, "show", "", "离线审阅计划或执行记录 `REF`")
 	f.StringVar(&a.apply, "apply", "", "按已审 `PLAN_ID` 执行，并保存独立回执")
 	f.StringVar(&a.verify, "verify", "", "按 `EXECUTION_ID` 只读复核设备状态")
@@ -70,7 +70,37 @@ func (r Runtime) changeCommand(base *options) *cobra.Command {
 	return cmd
 }
 
+// Use declared IDs, never an untrusted kind or reference as an operation name.
+func planAction(c *cobra.Command, kind string) string {
+	switch kind {
+	case "save", "deploy":
+		return "plan." + kind
+	case "topology":
+		return readID(c, "plan")
+	default:
+		return "plan"
+	}
+}
+
+func (a *changeAction) actionID(c *cobra.Command) string {
+	switch {
+	case a.plan:
+		return planAction(c, a.kind)
+	case a.show != "":
+		return "show"
+	case a.apply != "":
+		return "apply"
+	case a.verify != "":
+		return "verify"
+	default:
+		return ""
+	}
+}
+
 func (a *changeAction) validate(c *cobra.Command, args []string) error {
+	if id := a.actionID(c); id != "" {
+		ncli.SetResultSchema(c, "netops.change."+id+".v1")
+	}
 	if err := cobra.NoArgs(c, args); err != nil {
 		return err
 	}
@@ -80,8 +110,17 @@ func (a *changeAction) validate(c *cobra.Command, args []string) error {
 	if !a.plan && a.show == "" && a.apply == "" && a.verify == "" {
 		return fmt.Errorf("%w: 请选择 --plan、--show、--apply 或 --verify", ncli.ErrUsage)
 	}
-	if a.plan && a.kind != "deploy" && a.kind != "topology" {
-		return fmt.Errorf("%w: --plan 须指定 --kind deploy 或 --kind topology", ncli.ErrUsage)
+	if a.plan && a.kind != "deploy" && a.kind != "save" && a.kind != "topology" {
+		return fmt.Errorf("%w: --plan 须指定 --kind deploy、save 或 topology", ncli.ErrUsage)
+	}
+	if a.kind == "topology" && c.Flags().Changed("save") {
+		return fmt.Errorf("%w: 拓扑变更后如需保存，请另行规划 --kind save", ncli.ErrUsage)
+	}
+	if a.kind == "save" {
+		ref, _ := c.Flags().GetString("snapshot")
+		if !evidence.Digest(ref).Valid() || c.Flags().Changed("save") {
+			return fmt.Errorf("%w: 独立保存需要 --snapshot，不能附加 --save", ncli.ErrUsage)
+		}
 	}
 	groups := []struct {
 		allowed bool

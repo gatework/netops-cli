@@ -5,20 +5,19 @@ import (
 	"errors"
 	"io/fs"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"slices"
 	"time"
 
 	"github.com/gatework/net-connector/profiles"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type topologyObservation struct {
@@ -37,35 +36,34 @@ func selectedDevice(ctx context.Context, sel device.Selector, d device.Device, r
 	if root == "" && fixed == nil {
 		return d, sel.Match(d), nil
 	}
-	var c capture.Capture
-	var err error
+	var prompt string
 	if fixed != nil {
-		c, err = fixed.ReadCommands(ctx, d.Mgmt, func(string) bool { return false })
+		c, err := fixed.ReadCommands(ctx, d.Mgmt, func(string) bool { return false })
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return d, false, err
 		}
+		if err == nil && matchesCapture(c, d) {
+			prompt = c.Prompt
+		}
 	} else {
-		first := true
-		c, err = snapshot.ReadDirSome(ctx, filepath.Join(root, d.Mgmt.String()), func(string) bool { keep := first; first = false; return keep })
+		var err error
+		prompt, err = snapshot.ReadPrompt(ctx, root, d)
+		if err != nil {
+			// An inventory match still enters analysis, which reports a
+			// damaged command against this device. Never trust its alias.
+			return d, sel.Match(d), ctx.Err()
+		}
 	}
-	if err != nil {
-		// A matching recorded identity still enters analysis, where missing or
-		// damaged command evidence is reported against that host.
-		return d, sel.Match(d), ctx.Err()
-	}
-	if !matchesCapture(c, d) {
-		return d, sel.Match(d), nil
-	}
-	alias := capture.PromptHostname(c.Prompt)
+	alias := capture.PromptHostname(prompt)
 	if d.Name == "" && fixed == nil {
 		d.Name = alias
 	}
 	return d, sel.MatchNames(d, alias), nil
 }
 
-// Portable legacy captures have no identity key.
+// Runtime stores and imported sets both require a view-bound identity.
 func matchesCapture(c capture.Capture, d device.Device) bool {
-	return c.DeviceKey == "" || c.DeviceKey == cache.DeviceKey(d, d.Labels["view"])
+	return c.Host.Unmap() == d.Mgmt.Unmap() && c.DeviceKey == cache.DeviceKey(d, d.Labels["view"])
 }
 
 func topologyCommands(d device.Device, dim evidence.Dimension) []string {
@@ -84,57 +82,20 @@ func topologyCommands(d device.Device, dim evidence.Dimension) []string {
 }
 
 func (r Runtime) topologySnapshot() string {
+	if r.profile != nil {
+		return r.profile.CacheDir
+	}
 	return filepath.Join(r.latest(), "runtime")
 }
 
-// Replays can recover device identity from the batch report or the local
-// acquisition receipts when the original inventory is unavailable.
+// Only standalone replays can recover an inventory from private receipts.
+// An environment always requires its configured inventory.
 func (r Runtime) snapshotInventory(ctx context.Context) (inventory.Static, error) {
-	root := r.topologySnapshot()
-	var source inventory.Static
-	targets, err := batchTargets(ctx, root)
-	if err == nil {
-		for _, row := range targets {
-			if row.Status != "filtered" && row.Status != "sample_limit" {
-				source.Records = append(source.Records, row.Device)
-			}
-		}
-		return source, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return source, err
-	}
-	if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
-		return source, nil
-	} else if err != nil {
-		return source, err
-	}
-	return managedSnapshotInventory(ctx, root)
-}
-
-// The managed store also knows about devices that failed before producing a command file.
-func managedSnapshotInventory(ctx context.Context, root string) (inventory.Static, error) {
-	var source inventory.Static
-	snap, err := snapshot.Open(root)
+	inv, err := snapshot.Discover(ctx, r.topologySnapshot())
 	if err != nil {
-		return source, err
+		return inventory.Static{}, err
 	}
-	hosts, err := snap.StatusHosts()
-	if err != nil {
-		return source, err
-	}
-	for _, addr := range hosts {
-		st, _, err := snap.Status(ctx, addr)
-		if err != nil {
-			return source, err
-		}
-		d := device.Device{Mgmt: addr}
-		if st.Receipt != nil {
-			d = st.Receipt.Device
-		}
-		source.Records = append(source.Records, d)
-	}
-	return source, ctx.Err()
+	return inventory.Static{Records: inv.All()}, nil
 }
 
 func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []device.Device, d ops.Dialer, s settings, o options, result *runResult) (map[netip.Addr]capture.Capture, error) {
@@ -176,15 +137,17 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 func (r Runtime) storedTopologyEvidence(ctx context.Context, ds []device.Device, s settings, o options, dims []evidence.Dimension, result *runResult) (map[netip.Addr]capture.Capture, error) {
 	chosen := make(map[netip.Addr]capture.Capture, len(ds))
 	probes := ops.ProbeCommands(topologyCommands)
-	root := r.topologySnapshot()
 	var fleet *snapshot.Fleet
-	if o.fixed == nil && s.profile != nil {
-		inv, _ := device.New(ds)
-		fleet = snapshot.NewFleet(s.profile.CacheDir, inv)
+	if o.fixed == nil {
+		inv, report := device.New(ds)
+		if len(report.Rejected) > 0 {
+			return nil, failure.New(failure.CodeInvalid, "topology: runtime inventory")
+		}
+		fleet = snapshot.NewFleet(r.topologySnapshot(), inv)
 	}
 	for _, dev := range ds {
 		commands := ops.Commands(probes, dev, dims)
-		c, err := readTopologyCapture(ctx, root, dev, commands, o.fixed, fleet)
+		c, err := readTopologyCapture(ctx, dev, commands, o.fixed, fleet)
 		if ctx.Err() != nil {
 			return chosen, ctx.Err()
 		}
@@ -225,17 +188,17 @@ func (r Runtime) storedTopologyEvidence(ctx context.Context, ds []device.Device,
 	return chosen, nil
 }
 
-func readTopologyCapture(ctx context.Context, root string, dev device.Device, commands []string, fixed *snapshot.Set, fleet *snapshot.Fleet) (capture.Capture, error) {
+func readTopologyCapture(ctx context.Context, dev device.Device, commands []string, fixed *snapshot.Set, fleet *snapshot.Fleet) (capture.Capture, error) {
 	keep := func(cmd string) bool { return slices.Contains(commands, cmd) }
 	if fixed != nil {
 		return fixed.ReadCommands(ctx, dev.Mgmt, keep)
 	}
-	if fleet != nil {
-		c, ok, err := fleet.LoadCommands(ctx, dev.Mgmt, commands)
-		if !ok && err == nil {
-			err = fs.ErrNotExist
-		}
-		return c, err
+	if err := fleet.ValidateDevice(dev); err != nil {
+		return capture.Capture{}, err
 	}
-	return snapshot.ReadDirSome(ctx, filepath.Join(root, dev.Mgmt.String()), keep)
+	c, ok, err := fleet.LoadCommands(ctx, dev.Mgmt, commands)
+	if !ok && err == nil {
+		err = fs.ErrNotExist
+	}
+	return c, err
 }

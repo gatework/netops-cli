@@ -12,18 +12,17 @@ import (
 
 	xterm "golang.org/x/term"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/term"
 )
 
 type backupStage uint8
 
 const (
 	backupLogin backupStage = iota
-	backupSave
 	backupCollect
 	backupStore
 )
@@ -194,7 +193,7 @@ func (p *backupProgress) lines(now time.Time) [5]string {
 	done := p.succeeded + p.failed + p.skipped + p.pending
 	total := p.selected + p.filtered
 	pct := 100 * float64(done+p.filtered) / float64(max(1, total))
-	var stages [4]int
+	var stages [3]int
 	var longest activeBackup
 	for _, task := range p.active {
 		stages[task.stage]++
@@ -203,12 +202,12 @@ func (p *backupProgress) lines(now time.Time) [5]string {
 		}
 	}
 	activity := fmt.Sprintf("登录 %d；配置采集 %d；排队 %d；并发 %d", stages[backupLogin], stages[backupCollect], max(0, p.selected-done-len(p.active)), p.parallel)
-	if stages[backupSave]+stages[backupStore] > 0 {
-		activity += fmt.Sprintf("；配置保存 %d；落盘 %d", stages[backupSave], stages[backupStore])
+	if stages[backupStore] > 0 {
+		activity += fmt.Sprintf("；落盘 %d", stages[backupStore])
 	}
 	elapsed := fmt.Sprintf("已用 %.1f 秒", now.Sub(p.started).Seconds())
 	if longest.host != "" {
-		labels := [...]string{"登录", "保存配置", "采集配置", "写入备份"}
+		labels := [...]string{"登录", "采集配置", "写入备份"}
 		elapsed += fmt.Sprintf("；最长阶段 %s %s %.0f 秒", longest.host, labels[longest.stage], max(0, now.Sub(longest.since).Seconds()))
 	}
 	title := "-- 当前进度 "

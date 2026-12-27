@@ -26,8 +26,8 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/gatework/bam v0.6.0 // indirect
-	github.com/gatework/expect v0.11.0 // indirect
-	github.com/gatework/netparse v0.3.0 // indirect
+	github.com/gatework/expect v0.12.0 // indirect
+	github.com/gatework/netparse v0.4.0 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/gofrs/flock v0.13.2 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
@@ -53,6 +53,7 @@ require (
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/richardlehane/mscfb v1.0.10 // indirect
 	github.com/richardlehane/msoleps v1.0.6 // indirect
+	github.com/robfig/cron/v3 v3.0.1 // indirect
 	github.com/saintfish/chardet v0.0.0-20230101081208-5e3ef4b5456d // indirect
 	github.com/sirikothe/gotextfsm v1.2.0 // indirect
 	github.com/skeema/knownhosts v1.3.3 // indirect
@@ -74,14 +75,14 @@ require (
 )
 
 require (
-	github.com/gatework/bam-cli v0.7.0
-	github.com/gatework/baseline v0.19.0
-	github.com/gatework/fabric v0.27.0
-	github.com/gatework/firemon v0.30.0
-	github.com/gatework/net-connector v0.28.0
-	github.com/gatework/netops v1.3.0
-	github.com/gatework/swtele v0.22.0
-	github.com/gatework/wireless v0.21.0
+	github.com/gatework/bam-cli v0.8.0
+	github.com/gatework/baseline v0.20.0
+	github.com/gatework/fabric v0.28.0
+	github.com/gatework/firemon v0.31.0
+	github.com/gatework/net-connector v0.30.0
+	github.com/gatework/netops/v2 v2.3.0
+	github.com/gatework/swtele v0.23.0
+	github.com/gatework/wireless v0.22.0
 	github.com/spf13/cobra v1.10.2
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/sys v0.50.0

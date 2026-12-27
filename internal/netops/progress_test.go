@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestBackupProgressTracksStagesAndRepaints(t *testing.T) {
@@ -73,10 +73,10 @@ func TestOrdinaryBackupProgressModes(t *testing.T) {
 				t.Fatalf("exit %d: %s", exit, diag.String())
 			}
 			var doc struct {
-				Schema string
-				Result runResult
+				Schema, Operation string
+				Result            runResult
 			}
-			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.collect.v1" || !doc.Result.Success {
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.collect" || !doc.Result.Success {
 				t.Fatalf("backup schema %q, success %t: %v", doc.Schema, doc.Result.Success, err)
 			}
 			if tc.want == "" && diag.Len() != 0 || tc.want != "" && !strings.Contains(diag.String(), tc.want) {

@@ -14,15 +14,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
 )
 
 type brokenProgress struct{}
@@ -55,10 +57,10 @@ func TestExecCollectionProgress(t *testing.T) {
 				t.Fatalf("exit %d: %s", code, diag.String())
 			}
 			var doc struct {
-				Schema string
-				Result runResult
+				Schema, Operation string
+				Result            runResult
 			}
-			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "netops.collect.v1" || doc.Result.Success == tc.broken {
+			if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "gatework.operation.v2" || doc.Operation != "netops.collect" || doc.Result.Success == tc.broken {
 				t.Fatalf("result success %t, schema %q: %v", doc.Result.Success, doc.Schema, err)
 			}
 			if !tc.broken && (tc.quiet && diag.Len() > 0 || !tc.quiet && !strings.Contains(diag.String(), "采集设备回显 1/1")) {
@@ -72,10 +74,12 @@ type fakeSession struct {
 	calls     []string
 	text      string
 	failWrite bool
+	saveDrift bool
 	reply     func(string) string
 }
 
-func (s *fakeSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+func (s *fakeSession) Identity() evidence.IdentityStatus { return evidence.IdentityMatched }
+func (s *fakeSession) Collect(_ context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	var c capture.Capture
 	for _, cmd := range commands {
 		answer := cmd + "\r\nanswer\r\nsw#"
@@ -93,7 +97,25 @@ func (s *fakeSession) Write(_ context.Context, c change.Command) error {
 	}
 	return nil
 }
-func (s *fakeSession) Save(context.Context) error { s.calls = append(s.calls, "save"); return nil }
+func (s *fakeSession) Save(context.Context) (ops.SaveReceipt, error) {
+	s.calls = append(s.calls, "save")
+	return ops.SaveReceipt{Attempted: true, Sent: true, Confirmed: true}, nil
+}
+func (s *fakeSession) CheckSave(ctx context.Context, digest evidence.Digest) error {
+	if !digest.Valid() || s.saveDrift {
+		return failure.New(failure.CodeDrifted, "save")
+	}
+	return ctx.Err()
+}
+func (s *fakeSession) SaveReviewed(ctx context.Context, digest evidence.Digest, before func(context.Context) error) (ops.SaveReceipt, error) {
+	if !digest.Valid() {
+		return ops.SaveReceipt{}, errors.New("missing procedure")
+	}
+	if err := before(ctx); err != nil {
+		return ops.SaveReceipt{}, err
+	}
+	return s.Save(ctx)
+}
 func (s *fakeSession) Config(context.Context) (string, error) {
 	s.calls = append(s.calls, "config")
 	return s.text, nil
@@ -109,7 +131,7 @@ type fakeDialer struct {
 	mu       sync.Mutex
 }
 
-func (d *fakeDialer) CanConnect(context.Context, device.Device) bool { return true }
+func (d *fakeDialer) CheckCredentials(context.Context, device.Device) error { return nil }
 func (d *fakeDialer) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	d.mu.Lock()
 	d.opened++
@@ -155,18 +177,18 @@ func TestBackupUsesCurrentBytesAndKeepsThemOnCloseFailure(t *testing.T) {
 			}
 			r, out, diag := testRuntime(t, d)
 			dir := t.TempDir()
-			code := r.Run(t.Context(), []string{"backup", "save", "--collection-dir", dir, "--json", "--quiet", "--yes"})
+			code := r.Run(t.Context(), []string{"collect", "--collection-dir", dir, "--json", "--quiet"})
 			if !closeFailure && code != 0 || closeFailure && code != 1 {
 				t.Fatalf("code=%d %s %s", code, out, diag)
 			}
-			if strings.Join(d.s.calls, ",") != "save,config" {
+			if strings.Join(d.s.calls, ",") != "config" {
 				t.Fatal(d.s.calls)
 			}
-			entries, e := os.ReadDir(filepath.Join(dir, "v1", "runs"))
+			entries, e := os.ReadDir(filepath.Join(dir, "v2", "runs"))
 			if e != nil || len(entries) != 1 {
 				t.Fatal(e, entries)
 			}
-			batch := filepath.Join(dir, "v1", "runs", entries[0].Name())
+			batch := filepath.Join(dir, "v2", "runs", entries[0].Name())
 			body, a, _, e := readArtifact(t.Context(), batch, "192.0.2.1")
 			if e != nil || string(body) != d.s.text || !a.Durable {
 				t.Fatalf("%q %+v %v", body, a, e)
@@ -372,11 +394,11 @@ func TestProgressOutputFailureLowersPersistedSuccess(t *testing.T) {
 	if code := r.Run(t.Context(), []string{"collect", "--collection-dir", dir}); code != 1 {
 		t.Fatalf("code=%d", code)
 	}
-	entries, e := os.ReadDir(filepath.Join(dir, "v1", "runs"))
+	entries, e := os.ReadDir(filepath.Join(dir, "v2", "runs"))
 	if e != nil || len(entries) != 1 {
 		t.Fatal(e)
 	}
-	body, e := os.ReadFile(filepath.Join(dir, "v1", "runs", entries[0].Name(), "report.json"))
+	body, e := os.ReadFile(filepath.Join(dir, "v2", "runs", entries[0].Name(), "report.json"))
 	if e != nil {
 		t.Fatal(e)
 	}

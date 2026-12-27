@@ -5,15 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	ncli "github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
+	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
@@ -21,21 +20,22 @@ import (
 	sshtransport "github.com/gatework/net-connector/transport/ssh"
 	"github.com/gatework/net-connector/transport/telnet"
 	"github.com/gatework/net-connector/vendors"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/recording"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/recording"
+	"github.com/gatework/netops/v2/term"
 )
 
 type runResult struct {
+	Inventory    []inventoryStatus     `json:"inventory,omitempty"`
 	CollectionID string                `json:"collection_id,omitempty"`
 	Scripts      []scriptResult        `json:"scripts,omitempty"`
 	Freshness    []cache.Freshness     `json:"-"`
@@ -87,8 +87,10 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 	if action == "run" && (group == "backup" || group == "exec") {
 		r.emit("正在读取采集目标…\n")
 	}
-	devices, rows, err := r.selectTargets(ctx, group, s, credentials, o)
-	result := runResult{Operation: strings.TrimPrefix(o.canonical, "netops."), Targets: rows, Success: err == nil}
+	var reports []inventoryStatus
+	o.reports = &reports
+	devices, rows, err := r.selectTargets(ctx, group, action, s, credentials, o)
+	result := runResult{Inventory: reports, Operation: strings.TrimPrefix(o.canonical, "netops."), Targets: rows, Success: err == nil}
 	if errors.Is(err, errStaleInventory) {
 		result.Reason = "inventory_refresh_failed"
 		result.Targets = []target{}
@@ -118,10 +120,7 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		_ = r.render(result, o)
 		return &exitError{term.ExitError}
 	}
-	dialer, err := r.operationDialer(ctx, group, o, s, env)
-	if err != nil {
-		return err
-	}
+	dialer := r.operationDialer(group, o, s, credentials)
 	batchStore, err := store.NewBatch(s.Directory, r.Now())
 	if err != nil {
 		return err
@@ -136,19 +135,20 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 	return r.finish(ctx, o, batchStore, &result, err)
 }
 
-// prepareAccess resolves credentials only for operations that consume them
-// and checks each selected platform's export procedure before the first dial.
+// Preflight definite network access before starting a batch. When reuse is
+// possible the lazy dialer resolves credentials only after the cache decision.
 func (o options) prepareAccess(group, action string, devices []device.Device, s settings, load credentialLoader) (map[string]string, error) {
 	var env map[string]string
-	plan := action == "plan" && group != "topology"
-	if len(devices) > 0 && !o.storedTopology(group) && (!plan || o.method == "remote") {
+	transfer := group == "backup" && (o.method == "tftp" || o.method == "remote")
+	live := action != "plan" && !o.storedTopology(group) && (transfer || o.maxAge <= 0)
+	if len(devices) > 0 && (live || transfer && o.method == "remote") {
 		var err error
 		env, err = load()
 		if err != nil {
 			return nil, err
 		}
 	}
-	if group == "backup" && (o.method == "tftp" || o.method == "remote") {
+	if transfer {
 		if err := validateExports(devices, s, env, o); err != nil {
 			return nil, err
 		}
@@ -160,25 +160,32 @@ func (o options) storedTopology(group string) bool {
 	return group == "topology" && !o.acquire
 }
 
-func (r Runtime) selectTargets(ctx context.Context, group string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
+func (r Runtime) selectTargets(ctx context.Context, group, action string, s settings, credentials credentialLoader, o options) ([]device.Device, []target, error) {
 	query := group == "inventory" || group == "topology"
-	if o.storedTopology(group) && s.profile == nil {
+	if o.storedTopology(group) {
 		o.selectionSnapshot = r.topologySnapshot()
 	}
-	if query {
+	purpose := currentTargets
+	if query && !o.acquire {
+		purpose = historyOnly
+	}
+	if action == "plan" {
+		purpose = changeTargets
+	}
+	if query || purpose == changeTargets {
 		s.Netdisco.CacheMode = string(inventory.CacheOnly)
 		if o.acquire {
 			s.Netdisco.CacheMode = string(inventory.CacheRefresh)
 		}
 	}
-	devices, rows, err := r.devices(ctx, s, credentials, o)
+	devices, rows, err := r.devices(ctx, s, credentials, o, purpose)
 	if o.storedTopology(group) && s.profile == nil && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
 		source, readErr := r.snapshotInventory(ctx)
 		if readErr != nil {
 			return nil, nil, readErr
 		}
 		r.Source = source
-		devices, rows, err = r.devices(ctx, s, credentials, o)
+		devices, rows, err = r.devices(ctx, s, credentials, o, purpose)
 	}
 	if query {
 		rows = slices.DeleteFunc(rows, func(t target) bool { return t.Status != "ready" })
@@ -186,19 +193,44 @@ func (r Runtime) selectTargets(ctx context.Context, group string, s settings, cr
 	return devices, rows, err
 }
 
-func (r Runtime) operationDialer(ctx context.Context, group string, o options, s settings, env map[string]string) (ops.Dialer, error) {
+func (r Runtime) operationDialer(group string, o options, s settings, credentials credentialLoader) ops.Dialer {
 	if o.storedTopology(group) {
-		return nil, nil //nolint:nilnil // stored analysis has no device session
-	}
-	if group == "backup" && o.save {
-		if err := r.confirm(ctx, o); err != nil {
-			return nil, err
-		}
+		return nil
 	}
 	if r.Dialer != nil {
-		return r.Dialer, nil
+		return r.Dialer
 	}
-	return r.dialer(s, env, false)
+	return lazyDialer(sync.OnceValues(func() (ops.Dialer, error) {
+		env, err := credentials()
+		if err != nil {
+			return nil, err
+		}
+		return r.dialer(s, env, false)
+	}))
+}
+
+type lazyDialer func() (ops.Dialer, error)
+
+func (load lazyDialer) CheckCredentials(ctx context.Context, d device.Device) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	port, err := load()
+	if err != nil {
+		return err
+	}
+	return port.CheckCredentials(ctx, d)
+}
+
+func (load lazyDialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if err := ctx.Err(); err != nil {
+		return err, nil
+	}
+	port, err := load()
+	if err != nil {
+		return err, nil
+	}
+	return port.Open(ctx, d, fn)
 }
 
 func (r Runtime) runOperation(ctx context.Context, group, action string, devices []device.Device, dialer ops.Dialer, s settings, env map[string]string, o options, scripts map[string][]string, batchStore *store.Store, result *runResult) (err error) {
@@ -266,6 +298,13 @@ func (o options) localCollection() bool { return o.canonical == "netops.collect"
 func (r Runtime) renderDocument(doc term.Document, result runResult, o options) error {
 	if o.json {
 		return term.WriteJSON(r.Out, doc)
+	}
+	for _, report := range result.Inventory {
+		if report.Status == inventory.CacheStale || report.WriteFailed {
+			if err := term.Printf(r.Out, "清单缓存 %s，采集时间 %s，写入失败 %t\n", report.Status, term.Time(report.FetchedAt), report.WriteFailed); err != nil {
+				return err
+			}
+		}
 	}
 	if result.Reason == "inventory_refresh_failed" {
 		return term.Printf(r.Out, "%s\n", errStaleInventory.Error())
@@ -344,16 +383,19 @@ func (r Runtime) renderObservationTimes(receipts []cache.Receipt) error {
 
 func (r Runtime) dialer(s settings, env map[string]string, disableRecording bool) (ops.Dialer, error) {
 	var tr transport.Dialer
+	if r.operatorEnvironment != nil && s.SSH.Policy == "replace" {
+		return nil, bootstrap.ErrConfig
+	}
 	if s.SSH.Protocol == "telnet" {
 		tr = telnet.New(telnet.Options{})
 	} else {
-		d, err := sshtransport.New(sshtransport.Options{KnownHosts: s.SSH.KnownHosts, HostKeys: sshtransport.Policy(s.SSH.Policy), Jump: s.SSH.Jump, Legacy: s.SSH.Legacy})
+		d, err := sshtransport.New(sshtransport.Options{Timeout: s.SSH.LoginTimeout, KnownHosts: s.SSH.KnownHosts, HostKeys: sshtransport.Policy(s.SSH.Policy), Jump: s.SSH.Jump, Legacy: s.SSH.Legacy})
 		if err != nil {
 			return nil, err
 		}
 		tr = d
 	}
-	opts := connector.Options{Registry: vendors.Builtin(), Credentials: credential.Env{Prefix: "NETOPS", Environ: env}, Transport: transport.Retrying{Dialer: tr, Retries: s.SSH.Retries}, Port: s.SSH.Port, Timeout: s.Timeout}
+	opts := connector.Options{LoginTimeout: s.SSH.LoginTimeout, Registry: vendors.Builtin(), Credentials: credential.Env{Prefix: "NETOPS", Environ: env}, Transport: transport.Retrying{Dialer: tr, Retries: s.SSH.Retries}, Port: s.SSH.Port, Timeout: s.Timeout}
 	if !disableRecording {
 		open, err := (recording.Target{Root: r.env().DataRoot(), Home: r.Home}).Recorder(env)
 		if err != nil {
@@ -520,15 +562,6 @@ func scriptsFor(scripts map[string][]string, platform string) []string {
 	}
 	return scripts[""]
 }
-func (r Runtime) confirm(ctx context.Context, o options) error {
-	interactive := false
-	if f, ok := r.In.(*os.File); ok {
-		info, e := f.Stat()
-		interactive = e == nil && info.Mode()&os.ModeCharDevice != 0
-	}
-	return (term.Prompt{In: r.In, Out: r.Err, Interactive: interactive}).ConfirmContext(ctx, "即将对选中的设备执行变更", "RUN", o.yes)
-}
-
 func (r Runtime) emit(format string, args ...any) {
 	if r.quiet {
 		return

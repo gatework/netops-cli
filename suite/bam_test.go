@@ -6,7 +6,7 @@ import (
 
 	bam "github.com/gatework/bam-cli/operator"
 	"github.com/gatework/netops-cli/suite"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/operator"
 )
 
 // Changes to the BAM catalog must propagate without a second list of writable

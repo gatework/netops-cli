@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/store/journal"
-	leasefile "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/store/journal"
+	leasefile "github.com/gatework/netops/v2/store/lease"
 )
 
 func TestDeployDeviceReleasesLeaseAfterCancellation(t *testing.T) {
