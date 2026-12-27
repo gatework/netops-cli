@@ -81,15 +81,16 @@ func TestDiagnosePinned(t *testing.T) {
 	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	m := publishStation(t.Context(), t, root, "w1", "AP-HQ", at)
 	m.Locations = nil
-	output := capture.Output{Command: "running-config", Raw: "sanitized fixture", RecordedAt: at}
+	configAt := at.Add(-10 * time.Minute)
+	output := capture.Output{Command: "running-config", Raw: "sanitized fixture", RecordedAt: configAt}
 	m.Capture.Outputs = []capture.Output{output}
-	m.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: at, Commands: []cache.CommandReceipt{{Command: output.Command, Digest: output.Digest(), ObservedAt: at, Source: cache.SourceCollected}}}}
-	c := store.Collection{ID: "b1", Module: "baseline", Started: at, Finished: at, Devices: []store.Member{m}}
+	m.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: cache.SourceCollected, ObservedAt: configAt, Commands: []cache.CommandReceipt{{Command: output.Command, Digest: output.Digest(), ObservedAt: configAt, Source: cache.SourceCollected}}}}
+	c := store.Collection{ID: "b1", Module: "baseline", Started: configAt, Finished: configAt, Devices: []store.Member{m}}
 	if err := store.Publish(t.Context(), root, "lab", c); err != nil {
 		t.Fatal(err)
 	}
 	key := m.Receipt.DeviceKey()
-	o := assess.Observation{DeviceKey: key, Subject: "device", ObservationID: store.ObservationID(c.ID, key, 0), ObservedAt: at, Policy: "v1", Rule: "nac.domain", Status: "fail"}
+	o := assess.Observation{DeviceKey: key, Subject: "device", ObservationID: store.ObservationID(c.ID, key, 0), ObservedAt: configAt, Policy: "v1", Rule: "nac.domain", Status: "fail"}
 	if err := store.PublishEvaluation(t.Context(), root, "lab", c.ID, nil, []assess.Observation{o}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +121,16 @@ func TestDiagnosePinned(t *testing.T) {
 	in["collect"] = true
 	if _, err := reg.Call(t.Context(), op.ID, in, operator.Grants{"collect": true}); err == nil {
 		t.Fatal("read operation accepted online I/O")
+	}
+	// Replay ignores wall-clock age, but the configuration must still
+	// describe the selected access event within the environment's TTL.
+	settings := filepath.Join(os.Getenv("GATEWORK_CONFIG_HOME"), "netops.yml")
+	if err := os.WriteFile(settings, []byte("environments:\n  lab: {inventory: lab.yml, config_ttl: 9m, runtime_ttl: 2h}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := Diagnose(t.Context(), q)
+	if err != nil || !slices.Contains(expired.Gaps, "baseline.time_unverified") || slices.Contains(expired.Evidence, o.ObservationID) {
+		t.Fatal(expired, err)
 	}
 	q.Collections = []string{"wireless=unknown"}
 	missing, err := Diagnose(t.Context(), q)
@@ -214,6 +225,19 @@ func TestCompareFrozenEvaluations(t *testing.T) {
 	}
 	if _, err := Compare(t.Context(), "lab", "baseline", "w1", "w2"); !errors.Is(err, store.ErrReplayUnavailable) {
 		t.Fatal(err)
+	}
+}
+
+func TestDiagnosticAgeByDomain(t *testing.T) {
+	t.Parallel()
+	profile := &bootstrap.Environment{ConfigTTL: time.Hour, RuntimeTTL: 5 * time.Minute}
+	current := newDiagnosisTiming(profile, false)
+	at := current.asOf.Add(-time.Hour)
+	if !current.stale("wireless", at) || current.stale("baseline", at) || !current.stale("baseline", at.Add(-time.Nanosecond)) {
+		t.Fatal("incorrect configuration or runtime expiration boundary")
+	}
+	if newDiagnosisTiming(profile, true).stale("wireless", at) {
+		t.Fatal("historical query applied wall-clock age")
 	}
 }
 
@@ -467,7 +491,7 @@ func TestExplicitPolicyStatesDoNotTriggerDiagnosisCollection(t *testing.T) {
 		}
 		d := Diagnosis{Environment: "lab", Status: "ok"}
 		ref := store.Run{Module: c.Module, ID: c.ID}
-		if err := d.checkBaseline(t.Context(), filepath.Join(root, "lab.sqlite"), ref, map[string]endpointDevice{key: {at: at}}, pathRequest{}); err != nil {
+		if err := d.checkBaseline(t.Context(), filepath.Join(root, "lab.sqlite"), ref, map[string]endpointDevice{key: {at: at}}, pathRequest{}, time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		if slices.Contains(d.refreshDomains(), "baseline") != (status == "incomplete") {

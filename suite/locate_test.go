@@ -12,6 +12,7 @@ import (
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/operator"
 	store "github.com/gatework/netops/v2/store/environment"
 	ac "github.com/gatework/wireless/operator"
@@ -264,4 +265,35 @@ func TestLocatePreservesAssistantPrivacy(t *testing.T) {
 			t.Fatalf("assistant=%t: unexpected AP projection", assistant)
 		}
 	}
+}
+
+func TestLocatePartialRefresh(t *testing.T) {
+	f := newLocationFixture(t)
+	ctx := t.Context()
+	publish := func(id, dim string, location bool) {
+		t.Helper()
+		m := f.member(t, id, "192.0.2.7", "", "", 0)
+		m.Receipt.Dimensions[0].Dimension = evidence.Dimension(dim)
+		if location {
+			m.Locations = m.Locations[1:]
+		} else {
+			m.Locations = nil
+		}
+		if err := store.Publish(ctx, f.root, "lab", store.Collection{ID: id, Module: "swtele", Started: f.at, Finished: f.at, Devices: []store.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+		f.at = f.at.Add(time.Millisecond)
+	}
+	in := input{"target": locateMAC}
+	publish("forwarding", "mac", true)
+	locateRows(ctx, t, in, "ok", 1)
+	publish("utilization", "cpu", false)
+	rows, _ := locateRows(ctx, t, in, "ok", 1)
+	if rows[0]["collection_id"] != "forwarding" {
+		t.Fatal(rows)
+	}
+	publish("empty-table", "mac", false)
+	locateRows(ctx, t, in, "partial", 0, "no_published_location")
+	in["collection"] = "forwarding"
+	locateRows(ctx, t, in, "ok", 1)
 }

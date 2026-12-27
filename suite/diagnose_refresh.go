@@ -16,6 +16,10 @@ func (d *Diagnosis) refreshDomains() []string {
 	var mods []string
 	for _, mod := range diagnosisDomains(d.To) {
 		for _, gap := range d.Gaps {
+			if gap == "runtime_time_skew" && mod != "baseline" && slices.ContainsFunc(d.Steps, func(step DiagnosticStep) bool { return step.Module == mod }) {
+				mods = append(mods, mod)
+				break
+			}
 			reason, ok := strings.CutPrefix(gap, mod+".")
 			if !ok {
 				continue
@@ -31,7 +35,7 @@ func (d *Diagnosis) refreshDomains() []string {
 
 func canRefresh(reason string) bool {
 	switch reason {
-	case "collection_unavailable", "incomplete_collection", "incomplete_controller_scope",
+	case "collection_unavailable", "incomplete_collection", "mixed_collection", "incomplete_controller_scope",
 		"receipt_unverified", "stale_evidence", "incomplete", "coverage_incomplete",
 		"authorization_time_unverified", "invalid_configuration", "assessment_unavailable", "authorization_unobserved", "authorization_unverified",
 		"incomplete_station_evidence", "unconfirmed_capture", "time_unverified",

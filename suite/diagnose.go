@@ -13,6 +13,7 @@ import (
 	policy "github.com/gatework/baseline/operator"
 	"github.com/gatework/net-connector/profiles"
 	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
@@ -102,6 +103,30 @@ func Diagnose(ctx context.Context, req DiagnoseRequest) (Diagnosis, error) {
 	return diagnoseEndpoint(ctx, req, len(req.Collections) > 0)
 }
 
+type diagnosisTiming struct {
+	asOf                  time.Time
+	configTTL, runtimeTTL time.Duration
+}
+
+func newDiagnosisTiming(profile *bootstrap.Environment, historical bool) diagnosisTiming {
+	t := diagnosisTiming{configTTL: 24 * time.Hour, runtimeTTL: 24 * time.Hour}
+	if profile != nil {
+		t.configTTL, t.runtimeTTL = profile.ConfigTTL, profile.RuntimeTTL
+	}
+	if !historical {
+		t.asOf = time.Now()
+	}
+	return t
+}
+
+func (t diagnosisTiming) stale(module string, at time.Time) bool {
+	ttl := t.runtimeTTL
+	if module == "baseline" {
+		ttl = t.configTTL
+	}
+	return !t.asOf.IsZero() && !at.IsZero() && t.asOf.Sub(at) > ttl
+}
+
 func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool) (Diagnosis, error) {
 	q, err := req.parse()
 	if err != nil {
@@ -124,18 +149,11 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 	if err != nil {
 		refs = nil
 	}
-	var cutoff time.Time
-	if !historical {
-		ttl := 24 * time.Hour
-		_, _, profile, err := layout.SuiteProfile(ctx, name, "")
-		if err != nil {
-			return Diagnosis{}, err
-		}
-		if profile != nil {
-			ttl = profile.RuntimeTTL
-		}
-		cutoff = time.Now().Add(-ttl)
+	_, _, profile, err := layout.SuiteProfile(ctx, name, "")
+	if err != nil {
+		return Diagnosis{}, err
 	}
+	timing := newDiagnosisTiming(profile, historical)
 	for _, mod := range domains {
 		if len(q.Pins) > 0 && q.Pins[mod] == "" {
 			continue
@@ -149,19 +167,20 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		d.addRef(ref.ID)
 		if ref.Finished.IsZero() {
 			d.gap(mod + ".incomplete_collection")
-		} else if ref.Finished.Before(cutoff) {
+		} else if timing.stale(mod, ref.Finished) {
 			d.gap(mod + ".stale_evidence")
 		}
 	}
-	if err := d.inspect(ctx, path, q, refs); err != nil {
+	if err := d.inspect(ctx, path, q, refs, timing.configTTL); err != nil {
 		return Diagnosis{}, err
 	}
+	d.validateTimes()
 	for i, step := range d.Steps {
 		if isAssistant(ctx) && step.AP != "" {
 			d.Steps[i].AP = ac.APKey(step.DeviceKey, step.AP)
 		}
 		d.addRef(step.ObservationID)
-		if !cutoff.IsZero() && !step.ObservedAt.IsZero() && step.ObservedAt.Before(cutoff) {
+		if timing.stale(step.Module, step.ObservedAt) {
 			d.gap(step.Module + ".stale_evidence")
 		}
 	}
@@ -172,6 +191,48 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		return Diagnosis{}, err
 	}
 	return d, nil
+}
+
+// Never turn a sequence of observations of different network states into a single path.
+func (d *Diagnosis) validateTimes() {
+	batches := map[string]string{}
+	bind := func(module, id string) {
+		if id == "" {
+			return
+		}
+		if known := batches[module]; known != "" && known != id {
+			d.gap(module + ".mixed_collection")
+		}
+		batches[module] = id
+	}
+	for _, run := range d.Collections {
+		bind(run.Module, run.ID)
+	}
+	type span struct{ first, last time.Time }
+	times := map[string]span{}
+	for _, step := range d.Steps {
+		bind(step.Module, step.Collection)
+		at := step.ObservedAt
+		if step.Module == "baseline" || at.IsZero() {
+			continue
+		}
+		w := times[step.Module]
+		if w.first.IsZero() || at.Before(w.first) {
+			w.first = at
+		}
+		if w.last.IsZero() || at.After(w.last) {
+			w.last = at
+		}
+		times[step.Module] = w
+	}
+	for a, x := range times {
+		for b, y := range times {
+			if a != b && x.last.Sub(y.first) > joinWindow {
+				d.gap("runtime_time_skew")
+				return
+			}
+		}
+	}
 }
 
 func (d *Diagnosis) gap(code string) {
@@ -193,7 +254,7 @@ type endpointDevice struct {
 	port string
 }
 
-func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection) error {
+func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration) error {
 	targets := map[string]endpointDevice{}
 	var station ac.StationDiagnosis
 	if r, ok := refs["wireless"]; ok {
@@ -216,7 +277,7 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 		d.gap("wireless.uplink_unverified")
 	}
 	if r, ok := refs["baseline"]; ok {
-		if err := d.checkBaseline(ctx, path, r, targets, q); err != nil {
+		if err := d.checkBaseline(ctx, path, r, targets, q, configTTL); err != nil {
 			return err
 		}
 	}
@@ -371,7 +432,7 @@ func (d *Diagnosis) authorization(c wireless.AssociationCandidate, st wireless.A
 	d.Steps = append(d.Steps, step)
 }
 
-func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Run, targets map[string]endpointDevice, q pathRequest) error {
+func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Run, targets map[string]endpointDevice, q pathRequest, configTTL time.Duration) error {
 	if len(targets) == 0 {
 		d.gap("baseline.unbound_endpoint")
 		return nil
@@ -401,7 +462,8 @@ func (d *Diagnosis) checkBaseline(ctx context.Context, path string, ref store.Ru
 		if excluded {
 			continue
 		}
-		if !contemporaneous(when.at, o.ObservedAt) {
+		// Even historical replay must bind configuration to the access event.
+		if when.at.IsZero() || o.ObservedAt.IsZero() || when.at.Sub(o.ObservedAt).Abs() > configTTL {
 			d.gap("baseline.time_unverified")
 			continue
 		}
