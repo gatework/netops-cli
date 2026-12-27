@@ -2,7 +2,6 @@ package suite
 
 import (
 	"context"
-
 	"fmt"
 	"io"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 func diagnoseOperation() operator.Operation {
 	props := input{"environment": environmentInput()}
+	scopeSchema(props)
 	for _, key := range []string{"target", "to", "src-vrf", "dst-vrf"} {
 		props[key] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
@@ -34,6 +34,12 @@ func diagnoseOperation() operator.Operation {
 
 func invokeDiagnosis(ctx context.Context, in input) (input, error) {
 	req := DiagnoseRequest{Environment: property(in, "environment"), Target: property(in, "target"), To: property(in, "to"), SourceVRF: property(in, "src-vrf"), DestinationVRF: property(in, "dst-vrf")}
+	if err := req.SrcScope.decode(in, "src"); err != nil {
+		return nil, err
+	}
+	if err := req.DstScope.decode(in, "dst"); err != nil {
+		return nil, err
+	}
 	var err error
 	for k, v := range map[string]*[]string{"select": &req.Select, "exclude": &req.Exclude, "collection": &req.Collections} {
 		if *v, err = conditions(in[k]); err != nil {
@@ -127,6 +133,8 @@ func diagnoseCommand() *cobra.Command {
 		}}
 	f := cmd.Flags()
 	f.StringVar(&req.To, "to", "", "目的 IP 或 MAC，增加路径核查")
+	req.SrcScope.bind(cmd, "src")
+	req.DstScope.bind(cmd, "dst")
 	f.StringVar(&req.SourceVRF, "src-vrf", "", "源路由实例")
 	f.StringVar(&req.DestinationVRF, "dst-vrf", "", "目的路由实例")
 	f.StringArrayVar(&req.Collections, "collection", nil, "固定 模块=采集ID，可重复，仅查询指定批次")

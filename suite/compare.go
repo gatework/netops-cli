@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/fabric/observation"
 	"github.com/gatework/netops/v2/assess"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
@@ -16,17 +18,27 @@ import (
 
 // Comparison retains the IDs of both evaluations even for an empty diff.
 type Comparison struct {
-	Environment string              `json:"environment"`
-	Module      string              `json:"module"`
-	Before      string              `json:"before"`
-	After       string              `json:"after"`
-	Changes     []assess.Transition `json:"changes"`
+	BeforeEvaluation string              `json:"before_evaluation_id,omitempty"`
+	AfterEvaluation  string              `json:"after_evaluation_id,omitempty"`
+	Environment      string              `json:"environment"`
+	Module           string              `json:"module"`
+	Before           string              `json:"before"`
+	After            string              `json:"after"`
+	Changes          []assess.Transition `json:"changes"`
 }
 
 // Compare checks two exact private evaluations, never the latest run or the
 // current inventory. The observation timestamps determine comparability.
 func Compare(ctx context.Context, environment, module, before, after string) (Comparison, error) {
-	if (module != "wireless" && module != "baseline" && module != "fabric" && module != "swtele") || before == "" || after == "" || before == after {
+	return compareEvaluations(ctx, Comparison{Environment: environment, Module: module, Before: before, After: after})
+}
+
+func compareEvaluations(ctx context.Context, q Comparison) (Comparison, error) {
+	environment, module, before, after := q.Environment, q.Module, q.Before, q.After
+	if (q.BeforeEvaluation == "") != (q.AfterEvaluation == "") {
+		return Comparison{}, fmt.Errorf("%w: 评估 ID 须成对指定", ncli.ErrUsage)
+	}
+	if (module != "wireless" && module != "baseline" && module != "fabric" && module != "swtele") || before == "" || after == "" || before == after && q.BeforeEvaluation == q.AfterEvaluation {
 		return Comparison{}, fmt.Errorf("%w: 请指定 baseline、fabric、swtele 或 wireless 以及两个不同的采集 ID", ncli.ErrUsage)
 	}
 	if operator.DeviceAuthorization(ctx) != nil {
@@ -36,18 +48,26 @@ func Compare(ctx context.Context, environment, module, before, after string) (Co
 	if err != nil {
 		return Comparison{}, err
 	}
-	read := func(id string) ([]assess.Observation, error) {
-		return store.Outcomes(ctx, path, store.CollectionRef{Environment: name, Module: module, ID: id})
+	read := func(id, version string) ([]assess.Observation, error) {
+		return store.EvaluatedOutcomes(ctx, path, store.CollectionRef{Environment: name, Module: module, ID: id}, version, nil)
 	}
-	a, err := read(before)
+	a, err := read(before, q.BeforeEvaluation)
 	if err != nil {
 		return Comparison{}, fmt.Errorf("读取较早批次的对象评估: %w", err)
 	}
-	b, err := read(after)
+	b, err := read(after, q.AfterEvaluation)
 	if err != nil {
 		return Comparison{}, fmt.Errorf("读取较晚批次的对象评估: %w", err)
 	}
-	return Comparison{Environment: name, Module: module, Before: before, After: after, Changes: assess.Compare(a, b)}, nil
+	q.Environment = name
+	q.Changes = assess.Compare(a, b)
+	if module == "fabric" {
+		now := time.Now()
+		for i, t := range q.Changes {
+			q.Changes[i] = t.Current(now, observation.RiskMaxAge)
+		}
+	}
+	return q, nil
 }
 
 func (r Comparison) document() input {
@@ -68,14 +88,14 @@ func (r Comparison) document() input {
 
 func compareOperation() operator.Operation {
 	props := input{"environment": environmentInput(), "module": input{"type": "string", "enum": defaultRetention().Modules}}
-	for _, k := range []string{"before", "after"} {
+	for _, k := range []string{"before", "after", "before_evaluation_id", "after_evaluation_id"} {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 160}
 	}
 	return operator.Operation{ID: "netops.compare", Route: []string{"netops", "compare"}, Usage: "netops compare MODULE BEFORE AFTER", Description: "比较同一业务模块两次固定评估中的对象状态变化", Effect: "read",
 		InputSchema:  input{"type": "object", "properties": props, "required": []string{"module", "before", "after"}, "additionalProperties": false},
 		OutputSchema: taskSchema(operator.ResultSchemaFor[Comparison]()),
 		Invoke: func(ctx context.Context, in input) (input, error) {
-			r, err := Compare(ctx, property(in, "environment"), property(in, "module"), property(in, "before"), property(in, "after"))
+			r, err := compareEvaluations(ctx, Comparison{Environment: property(in, "environment"), Module: property(in, "module"), Before: property(in, "before"), After: property(in, "after"), BeforeEvaluation: property(in, "before_evaluation_id"), AfterEvaluation: property(in, "after_evaluation_id")})
 			if err != nil {
 				return nil, err
 			}
@@ -84,9 +104,10 @@ func compareOperation() operator.Operation {
 }
 
 func compareCommand() *cobra.Command {
+	var beforeID, afterID string
 	c := &cobra.Command{Use: "compare (baseline|wireless|fabric|swtele) BEFORE AFTER", Short: "对比两次评估中同一设备、规则和对象的变化", GroupID: "network", Args: cobra.ExactArgs(3), RunE: func(c *cobra.Command, args []string) error {
 		env, _ := c.Flags().GetString("environment")
-		result, err := Compare(c.Context(), env, args[0], args[1], args[2])
+		result, err := compareEvaluations(c.Context(), Comparison{Environment: env, Module: args[0], Before: args[1], After: args[2], BeforeEvaluation: beforeID, AfterEvaluation: afterID})
 		if err != nil {
 			return err
 		}
@@ -112,6 +133,8 @@ func compareCommand() *cobra.Command {
 		}
 		return reportedStatus(doc)
 	}}
+	c.Flags().StringVar(&beforeID, "before-evaluation-id", "", "前一批次的评估 ID")
+	c.Flags().StringVar(&afterID, "after-evaluation-id", "", "后一批次的评估 ID")
 	ncli.SetResultSchema(c, "netops.compare.v1")
 	return c
 }

@@ -27,6 +27,9 @@ import (
 func domainOperations(wirelessOps []operator.Operation) []operator.Operation {
 	ops := slices.Concat(network.Operations(), bam.Operations(), baseline.Operations(), fabric.Operations(), firemon.Operations(), swtele.Operations(), wirelessOps)
 	for i, op := range ops {
+		if op.ID == "fabric.collect.preview" {
+			ops[i] = fabric.ScopedCollectionPreview(op)
+		}
 		if op.ID == "swtele.refresh" {
 			ops[i] = op.WithSelectorRoute("netops", "evidence", op.ID)
 		}
@@ -128,7 +131,7 @@ func queryOperation(action, description string, run func(context.Context, input)
 		required = append(required, "target")
 		properties["region"] = input{"type": "string", "minLength": 1}
 		properties["vrf"] = input{"type": "string", "minLength": 1}
-		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": 16777215}
+		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": maxFabricVNI}
 	} else {
 		for _, key := range []string{"select", "exclude"} {
 			properties[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}}

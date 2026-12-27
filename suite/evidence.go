@@ -2,6 +2,7 @@ package suite
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,25 +14,31 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	fabric "github.com/gatework/fabric/operator"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/term"
 )
 
 // The evidence command deliberately accepts only evidence provider operations.
-// It cannot invoke arbitrary catalog entries, handoffs, plans or device changes.
+// Only the in-memory Fabric preview is permitted to request a plan grant.
+// Handoffs, saved plans and device changes stay outside this command.
 func evidenceRoute(op operator.Operation) bool {
 	module, action, _ := strings.Cut(op.ID, ".")
 	if !slices.Contains([]string{"swtele", "fabric", "wireless", "baseline"}, module) {
 		return false
 	}
 	switch action {
+	case "collect.preview", "object.resolve", "fact.list", "relation.list", "evidence.explain", "endpoint.attachments", "segment.inspect", "vpc.inspect", "evpn.route", "nve.peer", "risk.evaluate", "diagnose":
+		return module == "fabric" && op.Effect == "read"
+	case "change.preview":
+		return module == "fabric" && op.Effect == "plan"
 	case "collections", "members", "model", "current":
 		return op.Effect == "read"
 	case "controller.list", "controller.get", "ap.list", "ap.get", "radio.list", "bss.list",
-		"client.list", "client.associations", "auth.sessions", "client.diagnose", "assessment.list", "risk.list", "risk.compare":
+		"client.list", "client.associations", "auth.sessions", "client.diagnose", "assessment.list":
 		return module == "wireless" && op.Effect == "read"
-	case "reproject":
+	case "risk.list", "risk.compare", "reproject":
 		return op.Effect == "read" && (module == "fabric" || module == "wireless")
 	case "refresh":
 		return op.Effect == "collect"
@@ -46,8 +53,8 @@ func evidenceCommand() *cobra.Command {
 }
 
 func evidenceDeclaration() *cobra.Command {
-	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、无线对象和风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
-		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.refresh --select id=leaf-a"}
+	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
+		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.refresh --select id=leaf-a"}
 	f := c.Flags()
 	// Operator.CommandLine emits literal wire names such as collection_id.
 	// Normalize these aliases to the hyphenated flags shown by --help.
@@ -61,10 +68,31 @@ func evidenceDeclaration() *cobra.Command {
 	f.Int("radio-id", 0, "射频编号，从 1 开始")
 	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
-	f.String("rule", "", "巡检规则 ID")
+	f.String("rule", "", "无线巡检规则 ID")
 	f.String("severity", "", "风险级别")
-	f.String("before", "", "上一页的 next_before 或风险比较的较早批次 ID")
-	f.String("after", "", "风险比较的较晚批次 ID")
+	f.String("before", "", "上一页的 next_before、无线较早批次 ID 或 Fabric 较早评估 ID")
+	f.String("after", "", "无线较晚批次 ID 或 Fabric 较晚评估 ID")
+	f.String("cursor", "", "上一页返回的 next_cursor")
+	f.String("subject-id", "", "授权范围内的对象 ID")
+	f.String("evidence-id", "", "证据引用")
+	f.String("evaluation-id", "", "评估 ID")
+	f.String("kind", "", "对象种类")
+	f.String("name", "", "精确匹配获权名称")
+	f.String("mac", "", "精确匹配获权 MAC")
+	f.String("ip", "", "精确匹配获权 IP")
+	f.StringSlice("fields", nil, "指定事实属性，可重复")
+	f.StringSlice("allow-field", nil, "本地显式许可 ip、mac、hostname、interface_description")
+	f.String("scenario", "", "诊断场景 connectivity、overlay、vpc、segment 或 endpoint、maintenance")
+	f.String("attribute", "", "事实属性")
+	f.String("predicate", "", "关系种类")
+	f.String("rule-id", "", "Fabric 规则 ID")
+	f.String("region", "", "区域")
+	f.String("vrf", "", "路由域")
+	f.String("source-id", "", "参考设备 ID")
+	f.String("target-id", "", "目标设备 ID")
+	f.String("change", "", "增量变更类型")
+	f.Int("vlan", 0, "VLAN")
+	f.Int("vni", 0, "VNI")
 	f.Int("limit", 50, "每页条数，1 到 100")
 	f.Int("offset", 0, "跳过的结果条数")
 	f.Bool("all", false, "显式选择整个环境，仅限支持整网刷新的模块，SWTele 不支持")
@@ -103,19 +131,17 @@ func bindEvidenceReads(ops []operator.Operation) {
 	}
 }
 
-func runEvidence(c *cobra.Command, args []string) error {
-	op, err := lookup(followUpOperations(), args[0])
-	if err != nil || !evidenceRoute(op) {
-		return fmt.Errorf("%w: 仅支持证据查询、无线对象与风险查询、显式补采", ncli.ErrUsage)
-	}
-	ncli.SetResultSchema(c, op.ID+".v1")
-	registry, err := operator.NewRegistry([]operator.Operation{op})
-	if err != nil {
-		return err
-	}
+// Keep all explicitly supplied constraints, including false and zero. The
+// provider's schema must reject arguments belonging to a different operation.
+func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	fields := input{}
-	f := c.Flags()
-	for _, name := range []string{"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension", "ap-key", "radio-id", "target", "weak", "rule", "severity", "after"} {
+	var err error
+	for _, name := range []string{
+		"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
+		"ap-key", "radio-id", "target", "weak", "rule", "severity", "after",
+		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
+		"region", "vrf", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
+	} {
 		if !f.Changed(name) {
 			continue
 		}
@@ -123,16 +149,36 @@ func runEvidence(c *cobra.Command, args []string) error {
 		switch name {
 		case "weak":
 			fields[key], err = f.GetBool(name)
-		case "limit", "offset", "radio-id":
+		case "limit", "offset", "radio-id", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
+		case "fields":
+			fields[key], err = f.GetStringSlice(name)
 		case "select", "exclude", "dimension":
 			fields[key], err = f.GetStringArray(name)
 		default:
 			fields[key], err = f.GetString(name)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
+	}
+	return fields, nil
+}
+
+func runEvidence(c *cobra.Command, args []string) error {
+	op, err := lookup(followUpOperations(), args[0])
+	if err != nil || !evidenceRoute(op) {
+		return fmt.Errorf("%w: 仅支持证据查询、无线与 Fabric 诊断、离线预览和显式补采", ncli.ErrUsage)
+	}
+	ncli.SetResultSchema(c, op.ID+".v1")
+	registry, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		return err
+	}
+	f := c.Flags()
+	fields, err := evidenceArguments(f)
+	if err != nil {
+		return err
 	}
 	if all, _ := f.GetBool("all"); all {
 		if op.ID == "swtele.refresh" || op.Effect != "collect" || f.Changed("select") {
@@ -149,7 +195,11 @@ func runEvidence(c *cobra.Command, args []string) error {
 		}
 		fields["environment"] = env
 	}
-	doc, err := registry.Call(c.Context(), op.ID, fields, operator.Grants{"collect": op.Effect == "collect"})
+	ctx, err := evidenceCaller(c, op, fields)
+	if err != nil {
+		return err
+	}
+	doc, err := registry.Call(ctx, op.ID, fields, operator.Grants{"collect": op.Effect == "collect", "plan": op.ID == "fabric.change.preview"})
 	if errors.Is(err, operator.ErrArguments) {
 		issue := operator.ErrorIssue(err)
 		return ncli.WithIssue(fmt.Errorf("%w: %s 参数无效 %s，使用 netops describe %s 查看契约", ncli.ErrUsage, op.ID, issue.Field, op.ID), issue.Field, issue.Reason)
@@ -234,4 +284,19 @@ func renderEvidence(c *cobra.Command, doc input) error {
 		fmt.Fprintln(w, "下一页 --offset", next)
 	}
 	return w.Flush()
+}
+
+func evidenceCaller(c *cobra.Command, op operator.Operation, args input) (context.Context, error) {
+	if !c.Flags().Changed("allow-field") && op.ID != "fabric.collect.preview" {
+		return c.Context(), nil
+	}
+	props, _ := op.InputSchema["properties"].(map[string]any)
+	if !strings.HasPrefix(op.ID, "fabric.") || props["collection_id"] == nil && op.ID != "fabric.risk.compare" || props["device_key"] != nil || op.ID == "fabric.members" {
+		return nil, ncli.WithIssue(ncli.ErrUsage, "allow-field", "constraint")
+	}
+	fields, err := c.Flags().GetStringSlice("allow-field")
+	if err != nil {
+		return nil, err
+	}
+	return fabric.WithLocalFields(c.Context(), property(args, "environment"), fields)
 }

@@ -31,6 +31,8 @@ type locationFixture struct {
 func newLocationFixture(t *testing.T) locationFixture {
 	t.Helper()
 	home := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GATEWORK_HOME", "")
 	t.Setenv("GATEWORK_DATA_HOME", home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_ENVIRONMENT", "lab")
@@ -296,4 +298,49 @@ func TestLocatePartialRefresh(t *testing.T) {
 	locateRows(ctx, t, in, "partial", 0, "no_published_location")
 	in["collection"] = "forwarding"
 	locateRows(ctx, t, in, "ok", 1)
+}
+
+func TestFabricBoundariesAcrossSuite(t *testing.T) {
+	f := newLocationFixture(t)
+	m := f.member(t, "test", "192.0.2.1", "west", "blue", uint32(maxFabricVNI))
+	f.publish(t, "test", m)
+	ctx := t.Context()
+	layout, name, _, err := database(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout.App = "fabric"
+	change := func(end time.Time) {
+		t.Helper()
+		if err := store.RecordChangeBoundary(ctx, layout.ChangeRoot(name), "attempt", []device.Device{m.Device}, end, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := locate(ctx, input{"target": locateIP, "vni": maxFabricVNI + 1}); err == nil {
+		t.Fatal("reserved VNI selected")
+	}
+	locateRows(ctx, t, input{"target": locateIP, "vni": maxFabricVNI}, "ok", 2)
+	for _, code := range []string{"fabric.change_pending", "fabric.change_invalidated"} {
+		if code == "fabric.change_pending" {
+			change(time.Time{})
+		} else {
+			change(f.at)
+		}
+		locateRows(ctx, t, input{"target": locateIP}, "partial", 0, code)
+		locateRows(ctx, t, input{"target": locateIP, "collection": "test"}, "ok", 2)
+		req := DiagnoseRequest{Target: locateIP, To: "192.0.2.28"}
+		current, err := Diagnose(ctx, req)
+		if err != nil || !slices.Contains(current.Gaps, code) {
+			t.Fatalf("diagnose=%+v, err=%v", current, err)
+		}
+		req.Collections = []string{"fabric=test"}
+		historical, err := Diagnose(ctx, req)
+		if err != nil || slices.Contains(historical.Gaps, code) {
+			t.Fatalf("historical=%+v, err=%v", historical, err)
+		}
+		path, err := networkPath(ctx, input{"source": req.Target, "destination": req.To})
+		if err != nil || !slices.ContainsFunc(path["issues"].([]input), func(issue input) bool { return issue["code"] == code }) {
+			t.Fatalf("path=%+v, err=%v", path, err)
+		}
+	}
 }

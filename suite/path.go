@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	domain "github.com/gatework/fabric"
 	fabric "github.com/gatework/fabric/operator"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/device"
@@ -25,6 +26,8 @@ import (
 )
 
 type pathRequest struct {
+	SrcScope, DstScope                             FabricScope
+	boundaries                                     store.Boundaries
 	Source, Destination, SourceVRF, DestinationVRF string
 	Selector                                       device.Selector
 	Pins                                           map[string]string
@@ -64,6 +67,7 @@ type pathJunction struct {
 
 func pathOperation() operator.Operation {
 	props := input{"environment": environmentInput()}
+	scopeSchema(props)
 	for _, k := range []string{"source", "destination", "src-vrf", "dst-vrf"} {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
@@ -76,10 +80,14 @@ func pathOperation() operator.Operation {
 
 func pathCommand() *cobra.Command {
 	var srcVRF, dstVRF string
+	var src, dst FabricScope
 	var include, exclude, pins []string
 	cmd := &cobra.Command{Use: "path SOURCE DESTINATION", Short: "查看从源 IP 或 MAC 到目的地址的逐段证据", Args: cobra.ExactArgs(2), GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 		env, _ := c.Flags().GetString("environment")
-		doc, err := networkPath(c.Context(), input{"environment": env, "source": args[0], "destination": args[1], "src-vrf": srcVRF, "dst-vrf": dstVRF, "select": include, "exclude": exclude, "collection": pins})
+		in := input{"environment": env, "source": args[0], "destination": args[1], "src-vrf": srcVRF, "dst-vrf": dstVRF, "select": include, "exclude": exclude, "collection": pins}
+		src.add(in, "src")
+		dst.add(in, "dst")
+		doc, err := networkPath(c.Context(), in)
 		if err != nil {
 			return err
 		}
@@ -93,6 +101,8 @@ func pathCommand() *cobra.Command {
 		return reportedStatus(doc)
 	}}
 	ncli.SetResultSchema(cmd, "netops.path.v2")
+	src.bind(cmd, "src")
+	dst.bind(cmd, "dst")
 	cmd.Flags().StringVar(&srcVRF, "src-vrf", "", "源路由实例")
 	cmd.Flags().StringVar(&dstVRF, "dst-vrf", "", "目的路由实例")
 	cmd.Flags().StringArrayVar(&include, "select", nil, "纳入设备，可重复")
@@ -123,6 +133,12 @@ func parsePath(in input) (pathRequest, error) {
 		return q, err
 	}
 	q.SourceVRF, q.DestinationVRF = property(in, "src-vrf"), property(in, "dst-vrf")
+	if err := q.SrcScope.decode(in, "src"); err != nil {
+		return q, err
+	}
+	if err := q.DstScope.decode(in, "dst"); err != nil {
+		return q, err
+	}
 	scope, err := parseDeviceScope(in)
 	if err != nil {
 		return q, err
@@ -204,6 +220,12 @@ func networkPath(ctx context.Context, in input) (input, error) {
 			ttl = profile.RuntimeTTL
 		}
 	}
+	if _, ok := refs["fabric"]; ok && len(q.Pins) == 0 {
+		q.boundaries, err = fabricBoundaries(ctx, layout, name)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, module := range pathDomains {
 		if len(q.Pins) > 0 && q.Pins[module] == "" {
 			continue
@@ -252,9 +274,24 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 			DBPath: path, CollectionID: ref.ID, Selector: q.Selector,
 			Source: q.Source, Destination: q.Destination,
 			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
+			SrcRegion: q.SrcScope.Region, DstRegion: q.DstScope.Region,
+			SrcVLAN: domain.VLAN(q.SrcScope.VLAN), DstVLAN: domain.VLAN(q.DstScope.VLAN),
+			SrcVNI: domain.VNI(q.SrcScope.VNI), DstVNI: domain.VNI(q.DstScope.VNI),
 		})
 		if err != nil {
 			return err
+		}
+		// Discard the entire derived trace before joining any side of a
+		// path to evidence invalidated by a pending or completed write.
+		blocked := false
+		for _, m := range t.Members {
+			if reason := q.boundaries.Reason(m.DeviceKey, m.FirstObservedAt); reason != "" {
+				doc.gapAt("fabric."+reason, ref.ID, m.DeviceKey)
+				blocked = true
+			}
+		}
+		if blocked {
+			return nil
 		}
 		r.Fabric = &t
 		status, gaps, observations = t.Status, t.Issues, t.Evidence
