@@ -43,6 +43,18 @@ func main() {
 		log.Fatal(err)
 	}
 	replies := map[string]string{}
+	if filepath.Base(dir) == "fabric" {
+		// A bare prompt means missing evidence. Only the Fabric peer returns
+		// these tables so the SWTele partial-collection fixture stays partial.
+		for cmd, body := range map[string]string{
+			"show cdp neighbors detail": "Device ID:SIM-SPINE\r\nInterface: Ethernet1/49, Port ID (outgoing port): Ethernet1/1",
+			"show interface brief":      "Port   VRF          Status IP Address                              Speed    MTU\r\nmgmt0  --           up     198.51.100.11                           1000    1500",
+			"show port-channel summary": "Group Port-       Type     Protocol  Member Ports\r\n      Channel",
+			"show mac address-table":    "VLAN MAC Address Type age Secure NTFY Ports",
+		} {
+			replies[cmd] = cmd + "\r\n" + body
+		}
+	}
 	if fixtures != "" {
 		for _, name := range []string{"clients", "dot1x", "mac", "aps", "bss", "conflicts", "blocked", "config"} {
 			body, err := os.ReadFile(filepath.Join(fixtures, name+".txt"))
@@ -54,7 +66,28 @@ func main() {
 			replies[cmd] = strings.ReplaceAll(text, "\n", "\r\n")
 		}
 	}
-	fmt.Println(port)
+	name := "SIM-LEAF"
+	if fixtures != "" {
+		name = "AC-1"
+	}
+	if len(os.Args) == 4 && os.Args[3] == "selection" {
+		// The IPv6 forwarder targets a second loopback listener. Each
+		// simulated host has its own prompt and matching configuration.
+		v6, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer v6.Close()
+		name = "LAB-V4"
+		go accept(v6, dir, cfg, replies, fixtures != "", "LAB-V6")
+		fmt.Println(port, v6.Addr().(*net.TCPAddr).Port)
+	} else {
+		fmt.Println(port)
+	}
+	accept(l, dir, cfg, replies, fixtures != "", name)
+}
+
+func accept(l net.Listener, dir string, cfg *ssh.ServerConfig, replies map[string]string, wireless bool, name string) {
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -68,11 +101,11 @@ func main() {
 			log.Fatal(err)
 		}
 		counter.Close()
-		go serve(conn, cfg, replies)
+		go serve(conn, cfg, replies, wireless, name)
 	}
 }
 
-func serve(conn net.Conn, cfg *ssh.ServerConfig, replies map[string]string) {
+func serve(conn net.Conn, cfg *ssh.ServerConfig, replies map[string]string, wireless bool, name string) {
 	defer conn.Close()
 	client, channels, requests, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
@@ -95,9 +128,9 @@ func serve(conn net.Conn, cfg *ssh.ServerConfig, replies map[string]string) {
 			break
 		}
 	}
-	prompt := "SIM-LEAF#"
-	if len(replies) > 0 {
-		prompt = "<AC-1>"
+	prompt := name + "#"
+	if wireless {
+		prompt = "<" + name + ">"
 	}
 	fmt.Fprint(session, "\r\n"+prompt)
 	scanner := bufio.NewScanner(session)
@@ -107,13 +140,13 @@ func serve(conn net.Conn, cfg *ssh.ServerConfig, replies map[string]string) {
 		case cmd == "exit" || cmd == "quit":
 			return
 		case replies[cmd] != "":
-			body := replies[cmd]
+			body := strings.ReplaceAll(replies[cmd], "AC-1", name)
 			if !strings.HasSuffix(body, prompt) {
 				body += "\r\n" + prompt
 			}
 			fmt.Fprint(session, body)
 		case cmd == "show running-config":
-			fmt.Fprintf(session, "%s\r\n!Command: show running-config\r\nversion 9.3(10) Bios:version 01\r\nhostname SIM-LEAF\r\nend\r\n%s", cmd, prompt)
+			fmt.Fprintf(session, "%s\r\n!Command: show running-config\r\nversion 9.3(10) Bios:version 01\r\nhostname %s\r\nend\r\n%s", cmd, name, prompt)
 		default:
 			fmt.Fprintf(session, "%s\r\n%s", cmd, prompt)
 		}

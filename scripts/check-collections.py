@@ -22,7 +22,18 @@ import zipfile
 WORKSPACE = Path(__file__).resolve().parents[2]
 CONSUMERS = WORKSPACE / "consumers" if (WORKSPACE / "consumers").is_dir() else WORKSPACE
 TOOLS = ("netops", "baseline", "fabric", "wireless", "swtele")
-DATA = Path(".local/share/gatework/v2")
+DATA = Path(".gatework/environments/default/data")
+
+
+def initialize(home):
+    root = home / ".gatework"
+    root.mkdir(parents=True, mode=0o700)
+    settings = root / "environments/default/config"
+    settings.mkdir(parents=True, mode=0o700)
+    marker = root / "gatework.yml"
+    marker.write_text("layout_version: 3\n")
+    marker.chmod(0o600)
+    return settings
 
 
 def executable(tool, binary_dir):
@@ -46,7 +57,7 @@ class IPv6Forwarder(socketserver.ThreadingTCPServer):
 
 class ForwardSSH(socketserver.BaseRequestHandler):
     def handle(self):
-        with socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5) as peer:
+        with socket.create_connection(("127.0.0.1", self.server.peer_port), timeout=5) as peer:
             destinations = {self.request: peer, peer: self.request}
             while True:
                 readable, _, _ = select.select(list(destinations), [], [], 40)
@@ -63,8 +74,9 @@ def configure(settings, devices, port, keys):
     assert 0 < port < 65536 and all(ipaddress.ip_address(d["mgmt"]).is_loopback for d in devices)
     inventory = settings / "devices.yml"
     inventory.write_text(json.dumps({"devices": devices}))
-    profile = {"inventory": str(inventory), "ssh": {"port": port, "known_hosts": str(keys)}}
-    (settings / "netops.yml").write_text(json.dumps({"environment": "default", "environments": {"default": profile}}))
+    (settings / "known_hosts").write_bytes(keys.read_bytes())
+    profile = {"inventory": "devices.yml", "ssh": {"port": port, "known_hosts": "known_hosts"}}
+    (settings / "environment.yml").write_text(json.dumps(profile))
 
 
 def target_hosts(tool, document, devices, stored):
@@ -82,14 +94,13 @@ def target_hosts(tool, document, devices, stored):
 
 def check_selection(run, work, peer):
     home = work / "selection"
-    settings = home / ".gatework"
-    settings.mkdir(parents=True)
+    settings = initialize(home)
     hosts = [("LAB-V4", "127.0.0.1"), ("LAB-DENIED", "127.0.0.2"),
              ("LAB-OUTSIDE", "127.0.0.3"), ("LAB-V6", "::1")]
     inventory = [{"name": n, "mgmt": ip, "platform": "cisco_nxos", "vendor": "cisco",
                   "site": "lab", "role": "leaf", "model": "fixture-v6" if ip == "::1" else "fixture-v4",
                   "labels": {"rack": "right" if ip == "::1" else "left"}} for n, ip in hosts]
-    (settings / "intent.yml").write_text(json.dumps({"schema": 1, "regions": [{
+    (settings / "intent.yml").write_text(json.dumps({"schema": 2, "regions": [{
         "name": "lab", "fabric": {"asn": 65001},
         "switches": [{k: d[k] for k in ("name", "mgmt", "role", "model", "labels")} for d in inventory]}]}))
     mixed = ["--select", "127.0.0.1-127.0.0.2,::1/128,LAB-*,site=lab,role=leaf", "--select", "hostname=LAB-DENIED",
@@ -100,9 +111,9 @@ def check_selection(run, work, peer):
         directory = home / tool
         directory.mkdir()
         fixtures = str(CONSUMERS / "wireless/vendors/h3c/testdata") if tool == "wireless" else ""
-        server = subprocess.Popen([peer, directory, fixtures], stdout=subprocess.PIPE, text=True)
+        server = subprocess.Popen([peer, directory, fixtures, "selection"], stdout=subprocess.PIPE, text=True)
         try:
-            port = int(server.stdout.readline())
+            port, peer_port = map(int, server.stdout.readline().split())
             keys = directory / "known_hosts"
             hostkey = keys.read_text().split(" ", 1)[1]
             with keys.open("a") as f:
@@ -122,6 +133,7 @@ def check_selection(run, work, peer):
 
             with IPv6Forwarder(("::1", port), ForwardSSH) as forward:
                 forward.accepted = 0
+                forward.peer_port = peer_port
                 bridge = threading.Thread(target=forward.serve_forever, daemon=True)
                 bridge.start()
                 try:
@@ -131,7 +143,7 @@ def check_selection(run, work, peer):
                         (["--exclude", "127.0.0.2-127.0.0.1"], (2,)),
                         (["--exclude", "127.0.0.1-127.0.0.256"], (2,)),
                     ]
-                    database = home / DATA / "default.sqlite"
+                    database = home / DATA / "environment.sqlite"
                     initial = evidence_counts(database)
                     for scope, codes in empty_scopes:
                         doc = run(tool, ["collect", *live_flags, *scope], codes=codes, home=home)
@@ -197,7 +209,7 @@ def check_export_receipt(doc, path, kind, source):
 
 
 def check_exports(run, work):
-    source = work / DATA / "default.sqlite"
+    source = work / DATA / "environment.sqlite"
     public = work / "public.sqlite"
     doc = run("netops", ["export", "-o", str(public)])
     check_export_receipt(doc, public, "public_sqlite", "default")
@@ -223,8 +235,8 @@ def check_exports(run, work):
     check_export_receipt(doc, raw, "observation_text", observation)
     assert doc["result"]["sha256"] == digest
     other = work / "other.txt"
-    run("netops", ["export", "--environment", "other", "--evidence", observation, "-o", str(other)], (1,))
-    assert not other.exists() and not (source.parent / "other.sqlite").exists()
+    run("netops", ["export", "--environment", "other", "--evidence", observation, "-o", str(other)], (2,))
+    assert not other.exists() and not (work / ".gatework/environments/other").exists()
     print("public SQLite coverage, private raw evidence and environment isolation passed", flush=True)
 
 
@@ -232,6 +244,8 @@ def operation(tool, args, code, output):
     doc = json.loads(output)
     details = tool, args, code, output[:600]
     commands = args[:2] if args[0] in ("cache", "snapshot") else args[:1]
+    if tool == "wireless" and args[0]=="health" and "--collect" in args:
+        commands = ["health","collect"]
     assert doc["schema"] == "gatework.operation.v2" and doc["operation"] == ".".join([tool, *commands]), details
     assert doc["request_id"] and doc["generated"] and "result" in doc and "evidence" in doc, details
     assert type(doc["result_version"]) is int and doc["result_version"] > 0, details
@@ -243,14 +257,41 @@ def operation(tool, args, code, output):
     return doc
 
 
-def check_wireless_health(doc):
-    # A single sample has no roaming history. Only this rule may be skipped.
-    assert doc["status"] == "partial"
+def check_fabric_batch(work, doc):
+    # A verified archive head from NetOps and Baseline must remain usable
+    # by Fabric, including the two supplementary probes on the same session.
+    result = doc["result"]
+    device, = result["devices"]
+    receipt, = result["receipts"]
+    assert result["collection_id"] and result["failed"] == 0
+    assert device["commands"] == device["succeeded"] and device["commands"] >= 7
+    assert receipt["batch_stored"] and receipt["identity"] == "matched"
+    commands = {c["command"] for d in receipt["dimensions"] for c in d["commands"]}
+    assert {"show running-config", "show bgp ipv4 unicast summary vrf all",
+            "show ip route summary vrf all"} <= commands
+    root = work / DATA / "collections/fabric"
+    batch = Path(result["path"])
+    assert batch.parent.resolve() == (root / "batches").resolve()
+    assert (root / "latest").samefile(batch) and (batch / "collection.json").is_file()
+
+
+def check_wireless_health(doc, *, reused=False):
+    # Optional roaming history does not fail an ordinary offline query.
+    # Reused samples cannot witness a simultaneous fleet-wide MAC check.
+    assert doc["status"] == ("partial" if reused else "ok")
+    if reused:
+        assert any(issue["code"] == "insufficient_evidence" for issue in doc["issues"])
     controller, = doc["result"]["controllers"]
     assessment = controller["assessment"]
-    skipped, = [rule for rule in assessment["rules"] if rule["state"] != "ran"]
-    assert skipped["rule"] == "wireless.pingpong" and skipped["state"] == "skipped"
-    assert skipped["reason"] == "insufficient_evidence" and skipped["missing"] == ["roaming_history"]
+    skipped = {r["rule"]: r for r in assessment["rules"] if r["state"] != "ran"}
+    missing = {"wireless.pingpong": ["roaming_history"]}
+    if reused:
+        missing["wireless.duplicate_mac"] = ["fleet_clients"]
+    assert skipped.keys() == missing.keys(), skipped
+    for name, expected in missing.items():
+        rule = skipped[name]
+        assert rule["state"] == "skipped" and rule["reason"] == "insufficient_evidence"
+        assert rule["missing"] == expected, rule
     assert any(row["rule"] == "wireless.ap_not_running" for row in assessment["findings"])
 
 
@@ -261,8 +302,7 @@ def check(binary_dir, work, netops_bin):
     env = {"HOME": str(work), "PATH": os.environ["PATH"], "TERM": "dumb", "EXPECT_RECORD": "off",
            "NC_DEVICE_USERNAME": "fixture", "NC_DEVICE_PASSWORD": "fixture",
            "NETOPS_DEVICE_USERNAME": "fixture", "NETOPS_DEVICE_PASSWORD": "fixture"}
-    settings = work / ".gatework"
-    settings.mkdir()
+    settings = initialize(work)
     peer = work / "collection-peer"
     subprocess.run(["go", "build", "-o", peer, "./testdata/collection-peer"],
                    cwd=WORKSPACE / "netops-cli", check=True)
@@ -274,7 +314,7 @@ def check(binary_dir, work, netops_bin):
         p = subprocess.run(cli, cwd=home or work, env=(dict(env, HOME=str(home)) if home else env),
                            text=True, capture_output=True, timeout=45)
         if p.returncode not in codes:
-            raise AssertionError((tool, args, p.returncode, p.stderr[-600:], p.stdout[:950]))
+            raise AssertionError((tool, args, p.returncode, p.stderr[-600:], p.stdout[:4000]))
         if machine:
             return operation(tool, args, p.returncode, p.stdout)
         return p
@@ -288,7 +328,7 @@ def check(binary_dir, work, netops_bin):
             port = int(server.stdout.readline())
             devices = [{"id": name, "name": name, "mgmt": ip,
                         "platform": "h3c_wireless" if tool == "wireless" else "cisco_nxos"}
-                       for name, ip in (("SIM-LEAF", "127.0.0.1"), ("OTHER-LEAF", "127.0.0.2"))]
+                       for name, ip in (("AC-1" if tool == "wireless" else "SIM-LEAF", "127.0.0.1"), ("OTHER-LEAF", "127.0.0.2"))]
             configure(settings, devices, port, directory / "known_hosts")
             selection = ["--select", "127.0.0.1"]
             before = directory / "connections"
@@ -297,6 +337,8 @@ def check(binary_dir, work, netops_bin):
             assert invalid["result"] is None and invalid["issues"][0]["code"] == "invalid_arguments"
             assert not before.exists()
             acquired = run(tool, ["collect", *selection], codes=(1,) if tool == "swtele" else (0,))
+            if tool == "fabric":
+                check_fabric_batch(work, acquired)
             if tool == "swtele":
                 receipt, = acquired["result"]["collect"]["receipts"]
                 assert receipt["failure"] == "incomplete" and receipt["stored"]
@@ -304,7 +346,7 @@ def check(binary_dir, work, netops_bin):
             assert before.read_text().splitlines() == ["1"]
             query = {"netops": ["cache", "status"], "baseline": ["check", "--topic", "snmp"],
                      "fabric": ["status"], "wireless": ["health"], "swtele": ["health"]}[tool]
-            query_codes = (1,) if tool in ("swtele", "wireless") else (0,)
+            query_codes = (1,) if tool == "swtele" else (0,)
             observed = run(tool, [*query, *selection], query_codes)
             if tool == "wireless":
                 check_wireless_health(observed)
@@ -322,9 +364,9 @@ def check(binary_dir, work, netops_bin):
                 run(tool, [*query, "--offline", *selection], query_codes)
             else:
                 reuse = ["collect"] if tool == "netops" else [*query, "--collect"]
-                reused = run(tool, [*reuse, "--max-age", "10m", *selection], query_codes)
+                reused = run(tool, [*reuse, "--max-age", "10m", *selection], (1,) if tool == "wireless" else query_codes)
                 if tool == "wireless":
-                    check_wireless_health(reused)
+                    check_wireless_health(reused, reused=True)
             assert before.read_text().splitlines() == ["1"]
             print(tool, "loopback collection and stored query passed", flush=True)
         finally:
@@ -332,7 +374,7 @@ def check(binary_dir, work, netops_bin):
                 server.terminate()
                 server.wait(timeout=3)
 
-    source = work / DATA / "environments/default/tools/netops/latest"
+    source = work / DATA / "collections/netops/latest"
     assert (source / "backup/SIM-LEAF-127.0.0.1.txt").is_file()
     selection = ["--select", "127.0.0.1"]
     imported = run("fabric", ["cache", "import", str(source), *selection])["result"]

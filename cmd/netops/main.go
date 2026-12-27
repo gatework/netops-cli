@@ -12,7 +12,7 @@ import (
 
 func main() {
 	app := netops.Runtime{Extend: suite.Register}
-	os.Exit(ncli.RunCommandProcess(app.Commands, func(ctx context.Context) int {
+	os.Exit(ncli.RunAppProcess("netops", app.Commands, nil, func(ctx context.Context) int {
 		var limits suite.ServiceLimits
 		if os.Getenv("GATEWORK_SERVICE_LIMITS") == "1" {
 			limited, cancel, err := limits.Request(ctx)

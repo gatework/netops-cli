@@ -44,18 +44,15 @@ netops path 192.0.2.20 198.51.100.8 --environment lab --json \
 
 ## 环境配置、导出和新目录
 
-在 `~/.gatework/netops.yml` 声明各工具共用的环境。清单和凭据路径相对于这份文件解析。旧布局的环境配置也可以继续读取。
+用 `netops settings init --environment lab` 创建环境。在 `~/.gatework/environments/lab/config/environment.yml` 设置共享清单、连接和有效期。清单放在同级目录，凭据另行配置。
 
 ```yaml
-environment: lab
-environments:
-  lab:
-    inventory: lab-devices.yml
-    env_file: lab.env
-    runtime_ttl: 2h
+inventory: lab-devices.yml
+env_file: ../secrets/devices.env
+runtime_ttl: 2h
 ```
 
-环境数据库的默认位置为 `~/.local/share/gatework/v2/<环境>.sqlite`。使用 `GATEWORK_DATA_HOME` 可以指定副本目录。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
+环境数据库位于 `environments/lab/data/environment.sqlite`。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
 
 ```sh
 netops export --environment default -o observations.sqlite
@@ -67,11 +64,11 @@ netops export --environment default --private -o private-backup.sqlite
 
 操作 `netops.path` 的结果版本为 2。 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
 
-v2 只在新目录中重建缓存和数据库。停止旧版本写入，封存原目录，旧数据只用原工具只读查看。不要复制旧快照、审批或执行记录到新目录。`netops migrate` 仅提供提示。
+布局 v3 使用新目录，停止旧版写入后预览旧配置，归档旧根，初始化新根。历史只用原工具只读查看，缓存全部重建。运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run --json` 可检查文件去向、字段调整及冲突，命令不会安装配置或读取凭据内容。
 
 共享库用设备 ID、管理地址、平台和逻辑视图识别设备。Fabric 与 Wireless 的环境离线读优先回放库中对应设备的采集。Baseline 和 Firemon 的离线配置读取会比较环境库与旧配置归档的观测时间，选取较新的已验证配置。显式指定的快照或批次按其原有身份回放。
 
-独立工具仍会为固定批次和采集复用保存必要文件。NetOps、Baseline 和 Firemon 的配置批次供备份核验、差异比较和后续巡检使用。Fabric 可用采集目录执行 `--snapshot` 与 `--previous` 分析。Wireless 的定向探测与自动刷新使用按设备加锁的命令缓存。Swtele 在发布台账时保留逐设备回显和受控配置读取过程，供 `--max-age` 核验。NetOps 的运行命令采集默认只在批次中保留逐条快照，显式传入 `--collection-dir` 时额外导出每台设备的合并文本。
+独立工具仍会为固定批次和采集复用保存必要文件。NetOps、Baseline 和 Firemon 的配置批次供备份核验、差异比较和后续巡检使用。Fabric 可用采集目录执行 `--snapshot` 与 `--previous` 分析。Wireless 的定向探测与自动刷新使用按设备加锁的命令缓存。Swtele 在发布台账时保留逐设备回显和受控配置读取过程，供 `--max-age` 核验。NetOps 的运行命令采集在批次中保留逐条快照。
 
 ## 启动
 
@@ -79,9 +76,10 @@ v2 只在新目录中重建缓存和数据库。停止旧版本写入，封存�
 bin/netops --help
 bin/netops settings show --json
 bin/netops settings defaults
-bin/netops settings init
-bin/netops settings validate
-bin/netops settings validate candidate.yml --all-environments --json
+bin/netops settings init --environment lab
+bin/netops settings paths --purpose changes --json
+bin/netops settings doctor --json
+bin/netops settings validate --all-environments --json
 bin/netops inventory list --offline --json
 bin/netops collect --select site=hq --parallel 16
 bin/netops collect --select 192.0.2.10 --command 'show version'
@@ -157,26 +155,19 @@ netops change --show "$PLAN_ID" --environment lab --json
 
 ## 配置和凭据
 
-发现顺序为 `--settings`、`NETOPS_CONFIG`、启动目录 `netops.yml`、
-`~/.gatework/netops.yml`。只加载一个文件。公开设置按参数、进程环境、工具 YAML、环境配置、默认值的优先级解析。YAML 路径相对配置文件，参数路径相对启动目录。初始化不覆盖现有文件。
-设置根目录默认为 `~/.gatework`，数据根目录默认为 `~/.local/share/gatework/v2`，可分别用
-`GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 覆盖。工具设置可只包含 `environment: operator-network`。
-它引用 `environments/operator-network.yml` 中的清单、SSH 设置和凭据文件。`--environment` 优先于
-`GATEWORK_ENVIRONMENT` 和工具设置的环境名。清单路径相对声明它的 YAML 解析。
+默认根为 `~/.gatework`，可通过绝对路径 `GATEWORK_HOME` 整体覆盖。根设置文件为 `gatework.yml`。环境选择依次使用 `--environment`、`GATEWORK_ENVIRONMENT`、根设置的 `default_environment`、`default`。仅自动加载该环境 `config/` 中的文件。相对引用以声明文件所在目录为准，初始化保留已有文件。
 
-环境的 `cache/` 存可刷新证据，`snapshots/` 存固定证据集，`tools/netops/` 存本工具的采集批次和变更记录。
-`collect` 默认备份运行配置，`latest/backup` 链接到带持久回执的批次，`runs/` 保存逐台报告。
-指定 `--command` 后采集只读运行回显。`--collection-dir DIR` 将本次采集和批次写到 `DIR/v2`。自定义数据根也按版本隔离，旧记录留给旧版本查看。
+环境内的 `cache/shared/` 存可刷新证据，`data/snapshots/shared/` 存固定证据集，`data/collections/netops/batches/` 保存批次与回执，`latest/backup` 指向已发布批次。`data/changes/netops/` 独立保存变更记录。旧版 `--collection-dir` 已停用。显式导出使用 `export -o FILE`。
 
-
-凭据文件查找顺序为 `--env-file`、环境配置的 `env_file`、与设置同名的 `.env`（如
-`~/.gatework/netops.env`）、配置目录中的 `.env`。进程环境覆盖凭据文件。
+凭据通过 `--env-file` 或环境的 `env_file` 引用当前环境 `secrets/` 下的文件。进程环境覆盖凭据文件。
 凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
 使用 Netdisco 缓存时，按来源、账号及可见范围配置独立的 `netdisco.cache_namespace` 或 `ND_CACHE_NAMESPACE`。`prefer` 的 `fallback_max_age` 只用于允许历史回退的读取。401、403、坏页、取消不会回退。过期清单仅供历史展示。刷新发现空数组会保留合法空集。实时采集不使用历史结果代替本轮数据。会话录像默认关闭，在凭据文件中设置 `EXPECT_RECORD=on` 可为支持录像的采集显式开启。
 
-普通校验报告 `scope=selected`、当前环境和环境文件。若 `ignored_declarations=true`，候选声明没有实际生效。改用 `settings validate FILE --all-environments` 逐个静态检查，报告 `scope=declared` 与环境列表。文件内相对路径按声明文件真实目录解析，环境变量和命令行按启动目录解析。此规则也适用于本地 TFTP 校验目录，远端地址保持原值。
+普通校验报告 `scope=selected`、当前环境和环境文件。在 v3 根下，`settings validate --all-environments` 返回 `scope=managed`，逐个检查环境设置、设备清单和已安装的各业务模块公开配置。它与 `settings doctor` 均检查落盘配置，忽略 `NETOPS_PARALLEL` 等临时业务覆盖参数。每个模块使用自己的文档校验器，MCP 只检查清单、端点格式及路径边界。检查不会读取服务令牌或建立设备会话。业务联通性与授权另行验证。
 
-`--settings FILE` 选择运行设置，`--no-settings` 跳过设置和凭据文件的自动发现。`settings validate` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
+`settings paths --transfer --environment lab --json` 枚举环境公开配置及工件等应保留的路径，按源根计算相对位置。先停止所有写入，核对未决执行和租约，对每个 SQLite 库完成完整性检查与 WAL 检查点。凭据和服务安全数据库分开交付。维护窗口内完成恢复与抽查，避免两份副本同时执行变更。旧版配置只用 `settings migrate --from-config DIR --dry-run` 预览，遇到符号链接需人工核实。
+
+`--settings FILE` 选择运行设置，`--no-settings` 只跳过可选模块配置。环境设置与设备凭据来源保持有效。`settings validate` 在本地校验静态清单的设备身份唯一性，或 Netdisco 数据源配置、平台和筛选规则。`backup plan` 会进一步读取清单，
 并显示本次选中的目标。
 
 ```text
@@ -225,7 +216,7 @@ devices:
   - {name: sw1, mgmt: 192.0.2.1, role: access}
 ```
 
-SSH 默认为 strict。首次连接需预先准备 known_hosts 或显式选择 `accept-new`。
+SSH 默认为 strict。未指定主机密钥文件时，托管模式使用当前环境的 `config/known_hosts`，包括没有环境配置文件的独立 default 环境。首次连接需预先准备该文件或显式选择 `accept-new`。
 受管入口拒绝 `replace`。旧算法仅可在配置中显式开启。
 仅认证前连接失败可重试，每个登录密码只发送一次。跳板机通过显式 jump_host 配置，
 不解释系统 ssh 配置或 ProxyCommand。

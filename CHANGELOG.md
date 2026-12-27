@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## v0.13.0（2026-12-27）
+
+- 增加初始化、用途与模块过滤、离线诊断、全环境校验、迁移预览和 `settings paths --transfer`。默认搬迁清单排除凭据和独立安全状态。
+- 保存计划绑定相对路径、设备身份与信任文件，搬迁后可复核原回执。私有摘要不进入 MCP 公开操作。
+- 统一六个业务模块的设置入口，保留 `gatework.operation.v2` 和人工确认要求。
+
+**目录切换要求**：默认根为 `~/.gatework`，可通过 `GATEWORK_HOME` 选择全新绝对路径。先停止旧写入者并保留只读副本。用新版 NetOps CLI 执行 `netops settings migrate --from-config DIR --dry-run --json` 预览配置。重新部署凭据并重建缓存，旧记录只用原工具查看。参阅[布局和迁移步骤](https://github.com/gatework/netops/blob/v2.4.0/docs/layout-v3.md)。
+
 ## v0.12.0（2026-12-26）
 
 - SWTele 默认复用固定证据。授权补采限定明确设备范围，缺失指标保留已核验值，返回 `partial`。整网采集、长期巡检由运维人员在本地完成。

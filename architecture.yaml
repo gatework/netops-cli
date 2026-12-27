@@ -1,4 +1,5 @@
 declared:
+  - ./gatewayconfig
   - ./operator
   - ./cmd/netops
   - ./cmd/tftp-archive

@@ -30,7 +30,7 @@ func database(ctx context.Context, explicit string) (bootstrap.Env, string, stri
 	if err != nil {
 		return env, "", "", err
 	}
-	path, err := store.Path(env.DataRoot(), name)
+	path, err := store.Path(env.DatabaseTarget(name), name)
 	return env, name, path, err
 }
 

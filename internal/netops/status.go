@@ -55,6 +55,9 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if r.env().Managed() && root != "" {
+			return bootstrap.ErrConfig
+		}
 		r.collectionRoot = bootstrap.VersionedDir(bootstrap.ResolvePath(root, ".", r.Home))
 		s, path, err := r.load(ctx, *base)
 		if err != nil {
@@ -62,7 +65,7 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 		}
 		r.profile = s.profile
 		s.Netdisco.CacheMode = string(inventory.CacheOnly)
-		inv, err := r.readInventory(ctx, s, func() (map[string]string, error) { return r.loadCredentials(ctx, path, base.envFile) }, historyOnly)
+		inv, err := r.readInventory(ctx, s, r.commandCredentials(ctx, s, path, *base), historyOnly)
 		if s.profile == nil && (errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrCacheEmpty)) {
 			// A historical receipt cannot grant present-day access to a
 			// device when the caller needs inventory-based authorization.
@@ -105,7 +108,7 @@ func (s *collectionObservations) coverage(ctx context.Context, inv *device.Inven
 		s.Environment = profile.Name
 		root = profile.CacheDir
 		var err error
-		configs, err = archive.OpenExisting(filepath.Join(profile.CacheDir, "configurations"))
+		configs, err = archive.OpenExisting(profile.Storage().Configurations)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

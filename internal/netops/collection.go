@@ -8,6 +8,9 @@ import (
 )
 
 func (r Runtime) latest() string {
+	if r.env().Managed() {
+		return store.LatestDir(r.env().Paths("").Collections())
+	}
 	if r.collectionRoot != "" {
 		return store.LatestDir(r.collectionRoot)
 	}

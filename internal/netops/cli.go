@@ -102,7 +102,7 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 		_ = term.Printf(r.Err, "netops：access_denied\n")
 		return term.ExitError
 	}
-	classified := err
+	classified := classifyConfigError(err)
 	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
 		classified = errors.Join(ncli.ErrUsage, err)
 	}
@@ -132,9 +132,28 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 	return ncli.ExitCode(classified)
 }
 
+// FieldError can also arrive on its own from a layout accessor. Preserve a
+// more specific issue supplied by the command when one is available.
+func classifyConfigError(err error) error {
+	field, ok := errors.AsType[bootstrap.FieldError](err)
+	if !ok {
+		return err
+	}
+	classified := errors.Join(bootstrap.ErrConfig, err)
+	if _, labeled := term.IssueOf(err); labeled {
+		return classified
+	}
+	return term.WithIssue(classified, term.Issue{Code: "invalid_config", Field: string(field)})
+}
+
 // Commands builds the operator CLI without reading files, credentials or devices.
 func (r Runtime) Commands() *cobra.Command {
 	root := r.commands()
+	if r.operatorEnvironment == nil {
+		if group, _, err := root.Find([]string{"settings"}); err == nil {
+			r.addLayoutCommands(group)
+		}
+	}
 	if r.Extend != nil {
 		r.Extend(root)
 	}
@@ -172,6 +191,9 @@ func (e *exitError) ExitStatus() int { return e.code }
 
 func (e *exitError) Error() string { return "命令未完成" }
 func safeError(err error) string {
+	if errors.Is(err, errOccupiedRoot) {
+		return errOccupiedRoot.Error()
+	}
 	switch {
 	case errors.Is(err, errBackupIdentity):
 		return errBackupIdentity.Error()
@@ -230,8 +252,8 @@ func (r Runtime) commands() *cobra.Command {
 	}
 
 	root.PersistentFlags().StringVar(&base.environment, "environment", "", "设备环境名称")
-	root.PersistentFlags().StringVar(&base.config, "settings", "", "工具运行设置 YAML 文件（默认 ~/.gatework/netops.yml）")
-	root.PersistentFlags().BoolVar(&base.noSettings, "no-settings", false, "跳过自动发现的设置与凭据文件")
+	root.PersistentFlags().StringVar(&base.config, "settings", "", "工具运行设置 YAML 文件（默认当前环境的 config/netops.yml）")
+	root.PersistentFlags().BoolVar(&base.noSettings, "no-settings", false, "仅跳过可选模块设置，保留环境配置与凭据")
 	root.MarkFlagsMutuallyExclusive("settings", "no-settings")
 	root.PersistentFlags().StringVar(&base.envFile, "env-file", "", "私有凭据文件")
 	root.PersistentFlags().BoolVar(&base.json, "json", false, "输出 JSON")
@@ -413,7 +435,7 @@ func bindOptions(c *cobra.Command, o *options, group string) {
 	f.IntVarP(&o.parallel, "parallel", "p", 0, "并发数量（1–500）")
 	f.IntVar(&o.sample, "sample", -1, "每平台抽样；0 不限制")
 	if group != "deploy" {
-		f.StringVar(&o.directory, "collection-dir", "", "本工具采集与批次目录（含 latest 和 runs）")
+		f.StringVar(&o.directory, "collection-dir", "", "旧版参数，新版使用 data/collections/netops")
 	}
 	f.StringVar(&o.inventory, "inventory", "", "静态清单文件")
 	f.StringSliceVar(&o.hosts, "hosts", nil, "设备 IP、CIDR 或范围")
@@ -470,6 +492,9 @@ func (r Runtime) settingsCommand(base *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if r.env().Managed() && s.Inventory == "" && s.Netdisco.URL == "" {
+			return nil
+		}
 		return r.validateSource(ctx, s)
 	})
 	validate, _, _ := group.Find([]string{"validate"})
@@ -498,6 +523,10 @@ func (r Runtime) settingsCommand(base *options) *cobra.Command {
 }
 
 func (r Runtime) publicSettings(s settings, doc bootstrap.SettingsFile) settingsResult {
+	if e := r.env(); e.Managed() && s.SSH.KnownHosts == "" {
+		// settings defaults describes paths without opening the files.
+		s.SSH.KnownHosts = e.Paths("").KnownHosts()
+	}
 	locations := settingcli.DescribeResolved(r.env(), doc, s.profile, s.Inventory)
 	if r.operatorEnvironment != nil {
 		// The suite settings document contains profiles for every deployment.
@@ -507,7 +536,9 @@ func (r Runtime) publicSettings(s settings, doc bootstrap.SettingsFile) settings
 		if locations.Environment == "" {
 			locations.Environment, locations.EnvironmentSource = s.Environment, "endpoint"
 			locations.ToolDir = r.env().ToolDir(s.Environment)
-			locations.Database = filepath.Join(locations.DataRoot, s.Environment+".sqlite")
+			if !r.env().Managed() {
+				locations.Database = filepath.Join(locations.DataRoot, s.Environment+".sqlite")
+			}
 		}
 	}
 	if s.profile == nil && s.Inventory != "" && r.Environ["NETOPS_INVENTORY"] != "" {

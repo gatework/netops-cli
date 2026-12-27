@@ -15,6 +15,7 @@ import (
 
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/vendors"
+	"github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -30,8 +31,46 @@ import (
 // captured at issue time. Only their checksums and command counts enter reports.
 type reviewedPlan struct {
 	planScope
-	Schema  int                 `json:"schema"`
-	Scripts map[string][]string `json:"scripts,omitempty"`
+	Schema int `json:"schema"`
+	// Trust material is bound privately and never projected into the public review.
+	HostKeys evidence.Digest     `json:"known_hosts_sha256,omitempty"`
+	Scripts  map[string][]string `json:"scripts,omitempty"`
+}
+
+// Schema 2 binds files relative to the selected environment. Resolve paths
+// from the current validated settings only, never by opening plan input.
+type planConnection struct {
+	Inventory string
+	SSH       sshSettings
+	HostKeys  evidence.Digest
+}
+
+func (s settings) planConnection(ctx context.Context, e bootstrap.Env) (planConnection, error) {
+	c := planConnection{Inventory: s.Inventory, SSH: s.SSH}
+	if !e.Managed() {
+		return c, nil
+	}
+	base := e.Paths(s.Environment).Dir
+	for _, path := range []*string{&c.Inventory, &c.SSH.KnownHosts} {
+		if *path == "" {
+			continue
+		}
+		rel, err := filepath.Rel(base, *path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return c, bootstrap.ErrConfig
+		}
+		*path = filepath.ToSlash(rel)
+	}
+	if s.SSH.KnownHosts != "" {
+		body, found, err := bootstrap.ReadFile(ctx, s.SSH.KnownHosts, true)
+		if err != nil {
+			return c, errors.Join(bootstrap.ErrConfig, err)
+		}
+		if found {
+			c.HostKeys = evidence.DigestOf(body)
+		}
+	}
+	return c, nil
 }
 
 type planScope struct {
@@ -98,6 +137,9 @@ func matchesDevice(a, b device.Device) bool {
 }
 
 func (r Runtime) changeRoot(s settings) string {
+	if e := r.env(); e.Managed() {
+		return e.Paths(s.Environment).Changes()
+	}
 	return filepath.Join(r.env().ToolDir(s.Environment), "changes")
 }
 
@@ -120,7 +162,7 @@ func loadPlan(ctx context.Context, root, ref string) (reviewedPlan, error) {
 	if err = json.Unmarshal(b, &p); err != nil {
 		return p, err
 	}
-	if p.Schema != 1 || (p.Kind != "topology" && p.Kind != "deploy" && p.Kind != "save") || len(p.devices()) == 0 {
+	if (p.Schema != 1 && p.Schema != 2) || (p.Kind != "topology" && p.Kind != "deploy" && p.Kind != "save") || len(p.devices()) == 0 {
 		return p, errors.New("计划内容无效")
 	}
 	return p, nil
@@ -176,8 +218,17 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if len(ds) == 0 {
 		return fmt.Errorf("%w: 所选范围暂无设备", ncli.ErrNoData)
 	}
+	connection, err := s.planConnection(ctx, r.env())
+	if err != nil {
+		return err
+	}
+	schema := 1
+	if r.env().Managed() {
+		schema = 2
+	}
 	p := reviewedPlan{
-		Schema: 1, Kind: kind, Environment: s.Environment, Inventory: s.Inventory, SSH: s.SSH,
+		Schema: schema, Kind: kind, Environment: s.Environment,
+		Inventory: connection.Inventory, SSH: connection.SSH, HostKeys: connection.HostKeys,
 		Parallel: s.Parallel, Timeout: s.Timeout, StopAfter: o.stopAfter, Policy: o.policy,
 		Save: o.save, Backup: o.backup, Targets: rows, Snapshot: o.snapshot,
 	}
@@ -218,7 +269,7 @@ func (r Runtime) issuePlan(c *cobra.Command, kind string, o options) error {
 	if _, err = st.Write(ctx, "plans/"+string(id)+".json", b); err != nil {
 		return err
 	}
-	if err := environment.IndexChange(ctx, r.env().DataRoot(), s.Environment, "netops", string(id), "", ""); err != nil {
+	if err := environment.IndexChange(ctx, r.env().DatabaseTarget(s.Environment), s.Environment, "netops", string(id), "", ""); err != nil {
 		return err
 	}
 	return printReview(c, action, p.review(id))
@@ -428,7 +479,7 @@ func configurationBaselines(ctx context.Context, s settings, p reviewedPlan) (ma
 	if s.profile == nil {
 		return nil, errors.New("netops: configuration snapshot requires a named environment")
 	}
-	set, err := snapshot.OpenSet(ctx, s.profile.CacheDir, p.Snapshot)
+	set, err := snapshot.OpenSetAt(ctx, s.profile.Storage().Snapshots, p.Snapshot)
 	if err != nil {
 		return nil, err
 	}
