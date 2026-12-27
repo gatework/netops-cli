@@ -80,9 +80,9 @@ require (
 	github.com/gatework/fabric v0.31.0
 	github.com/gatework/firemon v0.32.0
 	github.com/gatework/net-connector v0.30.0
-	github.com/gatework/netops/v2 v2.6.0
+	github.com/gatework/netops/v2 v2.7.0
 	github.com/gatework/swtele v0.25.0
-	github.com/gatework/wireless v0.25.0
+	github.com/gatework/wireless v0.26.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	go.yaml.in/yaml/v3 v3.0.6

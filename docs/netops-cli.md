@@ -12,6 +12,17 @@ Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
 v0.15.0 使用 Wireless v0.25.0 提供以下 13 项无线对象操作。用 `netops describe wireless.controller.list --json` 确认当前二进制提供该入口。可用 `netops evidence wireless.current --environment lab` 核对观测。
 
+使用 Wireless v0.26.0 后，固定模型还支持控制器汇总表和七项可组合筛选。显式传入的零利用率下限仍是一项筛选，会排除未测量的射频。终端 RSSI 使用控制器的正值读数。保留同一批次、设备键、表和条件，将 `next_offset` 用作下一页的 `--offset`。SDK 可以从声明的模型参数生成等价的 `netops evidence` 命令。
+
+```sh
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table controller --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table aps --ap-state unknown --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table clients --mac 0200-5e10-0001 --ip 192.0.2.10 --rssi-below 20 --json
+netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table radios --ap-key "$AP" --radio-id 1 --min-usage-percent 0 --limit 10 --json
+```
+
+`netops path` 和 `netops diagnose` 只用已验证的无线关联生成跨模块连接。另一台选中 AC 未采到终端、身份冲突、只有复用证据或时钟跨度过大时，保留局部诊断和缺口，禁止把唯一可见记录当作已确认的全局位置。
+
 先运行 `netops evidence wireless.controller.list --environment lab --json`，按终端维度的有效批次选取 `collection_id` 和 `device_key`。保留该次采样时间，检查最近尝试和回退标记。以下命令的变量取自查询结果。
 
 ```sh

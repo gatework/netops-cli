@@ -66,6 +66,9 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("table", "", "模型表名，见 describe 模块.model")
 	f.String("ap-key", "", "控制器内的 AP 关联键")
 	f.Int("radio-id", 0, "射频编号，从 1 开始")
+	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
+	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
+	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
 	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
 	f.String("rule", "", "无线巡检规则 ID")
@@ -113,7 +116,7 @@ func bindEvidenceReads(ops []operator.Operation) {
 		if !evidenceRoute(source) {
 			continue
 		}
-		if strings.HasPrefix(source.ID, "wireless.") && strings.Count(source.ID, ".") == 2 {
+		if strings.HasPrefix(source.ID, "wireless.") && source.Effect == "read" {
 			props, _ := source.InputSchema["properties"].(input)
 			flags := slices.DeleteFunc(slices.Sorted(maps.Keys(props)), func(key string) bool { return key == "environment" })
 			route := operator.Route{Path: "evidence", Action: source.ID, Effect: source.Effect,
@@ -138,7 +141,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	var err error
 	for _, name := range []string{
 		"environment", "collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
-		"ap-key", "radio-id", "target", "weak", "rule", "severity", "after",
+		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
 		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
 		"region", "vrf", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
 	} {
@@ -149,7 +152,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		switch name {
 		case "weak":
 			fields[key], err = f.GetBool(name)
-		case "limit", "offset", "radio-id", "vlan", "vni":
+		case "limit", "offset", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
 		case "fields":
 			fields[key], err = f.GetStringSlice(name)
