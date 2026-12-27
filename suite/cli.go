@@ -293,16 +293,7 @@ func routeChange(root *cobra.Command) {
 				break
 			}
 			if action == "apply" {
-				op.Route = []string{strings.Split(op.ID, ".")[0], "change", "--apply", ref, "--confirm", ref, "--environment", name}
-				op.Usage = strings.Join(op.Route, " ")
-				if machine(c) {
-					if err := json.NewEncoder(c.OutOrStdout()).Encode(operator.Handoff(op)); err != nil {
-						return err
-					}
-				} else if _, err := fmt.Fprintln(c.OutOrStdout(), op.Usage); err != nil {
-					return err
-				}
-				return reportedExitError(term.ExitUndecided)
+				return showApplyHandoff(c, op, name, ref)
 			}
 			doc, err := op.Invoke(c.Context(), input{"reference": ref, "environment": name})
 			if err != nil {
@@ -312,6 +303,32 @@ func routeChange(root *cobra.Command) {
 		}
 		return original(c, args)
 	}
+}
+
+func showApplyHandoff(c *cobra.Command, op operator.Operation, name, ref string) error {
+	original := strings.Join(op.Route, " ")
+	op.Route = append(slices.Clone(op.Route), "--environment", name)
+	if strings.Contains(op.Usage, original) {
+		op.Usage = strings.Replace(op.Usage, original, strings.Join(op.Route, " "), 1)
+	} else {
+		op.Usage += " " + term.ShellCommand([]string{"--environment", name})
+	}
+	doc := operator.HandoffWithArguments(op, input{"reference": ref})
+	if machine(c) {
+		if err := json.NewEncoder(c.OutOrStdout()).Encode(doc); err != nil {
+			return fmt.Errorf("write handoff: %w", err)
+		}
+	} else {
+		result, _ := doc["result"].(input)
+		usage, _ := result["usage"].(string)
+		if usage == "" {
+			return errors.New("missing operator handoff")
+		}
+		if _, err := fmt.Fprintln(c.OutOrStdout(), usage); err != nil {
+			return fmt.Errorf("write handoff: %w", err)
+		}
+	}
+	return reportedExitError(term.ExitUndecided)
 }
 
 func changeOwner(ctx context.Context, path, ref string) (string, error) {
@@ -385,8 +402,10 @@ func reportedStatus(doc input) error {
 		return reportedExitError(term.ExitUndecided)
 	case "interrupted":
 		return reportedExitError(term.ExitInterrupted)
-	default:
+	case "ok":
 		return nil
+	default:
+		return reportedExitError(term.ExitError)
 	}
 }
 
