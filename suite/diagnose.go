@@ -308,7 +308,7 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 
 func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice) {
 	station := result.Associations
-	stationConfirmed := len(result.Reports) == 1 && completeControllers(station)
+	stationConfirmed := result.AssociationVerified && completeControllers(station)
 	for _, reason := range result.Reasons {
 		d.gap("wireless." + reason)
 	}
@@ -346,7 +346,7 @@ func (d *Diagnosis) switchIdentity(l telemetry.CollectionLocation, result ac.Sta
 		d.gap("wireless.endpoint_identity_conflict")
 		return false
 	}
-	return len(result.Reports) == 1
+	return result.AssociationVerified
 }
 
 func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.StationDiagnosis, vrf string, targets map[string]endpointDevice) {
@@ -391,7 +391,7 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 
 	station := result.Associations
 	if len(station.Candidates) > 0 {
-		if len(result.Reports) == 0 || vrf != "" || !join.joinWireless(station, l.Location) {
+		if !result.AssociationVerified || vrf != "" || !join.joinWireless(station, l.Location) {
 			d.gap("wireless.uplink_unverified")
 		} else {
 			d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.ObservedAt})

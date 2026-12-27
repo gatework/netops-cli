@@ -33,7 +33,7 @@ func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
 	end := fabric.PathEnd{Switch: "leaf", MAC: "0011.2233.4455", Port: "Ethernet1/1", VLAN: 20, VRF: "blue"}
 	member := fabric.PathMember{DeviceKey: "leaf-key", Name: "leaf", Management: port.Mgmt, FirstObservedAt: now.Add(-time.Minute), ObservedAt: now, Evidence: []string{"obs-leaf"}}
 	report := pathReport{SWTele: &telemetry.CollectionPath{CollectionID: "wired", Members: []telemetry.PathMember{{DeviceKey: "leaf-key", Management: port.Mgmt, Evidence: []string{"obs-fdb"}}}}, Fabric: &fabric.CollectionPath{CollectionID: "overlay", Members: []fabric.PathMember{member}}}
-	association := wireless.AssociationReport{Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete}}, Candidates: []wireless.AssociationCandidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}}}
+	association := wireless.AssociationReport{Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: now}}, Candidates: []wireless.AssociationCandidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}}}
 	doc := newOutcome("path")
 	report.joinFabric(mac.String(), location, end, doc)
 	if !report.joinWireless(association, location) || len(report.Junctions) != 2 || report.Junctions[0].VRF != "blue" || report.Junctions[1].SourceCollection != "ac" {
@@ -55,6 +55,17 @@ func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
 	missing.Controllers = nil
 	if report.joinWireless(missing, location) {
 		t.Fatal("absent controller evidence accepted")
+	}
+	for _, peer := range []wireless.AssociationController{
+		{Status: evidence.StatusComplete, ObservedAt: now, ClientGap: "private_receipt_unavailable"},
+		{Status: evidence.StatusComplete},
+		{Status: evidence.StatusComplete, ObservedAt: now.Add(31 * time.Minute)},
+	} {
+		incomplete := association
+		incomplete.Controllers = []wireless.AssociationController{association.Controllers[0], peer}
+		if completeControllers(incomplete) || report.joinWireless(incomplete, location) {
+			t.Fatalf("incomplete peer established a path: %+v", peer)
+		}
 	}
 	location.Access[0].Peers = append(location.Access[0].Peers, access.Peer{Kind: access.PeerAP, Name: "AP-2"})
 	if report.joinWireless(association, location) {
