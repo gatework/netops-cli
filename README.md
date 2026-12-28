@@ -68,6 +68,11 @@ netops evidence fabric.model --environment lab --collection-id ID --device-key K
 
 ```sh
 netops evidence wireless.current --environment lab --dimension clients --json
+netops evidence wireless.ap.check --environment lab --collection-id "$BATCH" --device-key "$AC" --json
+netops evidence wireless.config.aps --environment lab --collection-id "$BATCH" --device-key "$AC" --json
+netops evidence wireless.config.services --environment lab --collection-id "$BATCH" --device-key "$AC" --json
+netops evidence wireless.radio.check --environment lab --collection-id "$BATCH" --device-key "$AC" --ap-key "$AP" --radio-id 1 --json
+netops evidence wireless.service.check --environment lab --collection-id "$BATCH" --device-key "$AC" --target "$BSSID" --json
 netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table controller --json
 netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table clients --mac 0200-5e10-0001 --ip 192.0.2.10 --json
 netops evidence wireless.model --environment lab --collection-id "$BATCH" --device-key "$AC" --table radios --ap-key "$AP" --radio-id 1 --min-usage-percent 70 --json
