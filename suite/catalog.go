@@ -35,6 +35,7 @@ func withBaseline(wirelessOps, base []operator.Operation) []operator.Operation {
 			ops[i] = fabric.ScopedCollectionPreview(op)
 		}
 	}
+	ops = append(ops, fabricComplianceOperation())
 	bindEvidenceReads(ops)
 	return ops
 }

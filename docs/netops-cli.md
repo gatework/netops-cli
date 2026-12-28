@@ -317,3 +317,37 @@ netops evidence fabric.risk.compare --environment lab --before EARLIER_EVALUATIO
 以上原子操作使用同一次采集的对象 ID。`DEVICE` 取自 `fabric.object.resolve --kind switch` 返回的设备 ID。预览仅列出目标引用、数量和所需维度，不连接设备。精确检索名称、IP 或 MAC 时用 `--allow-field hostname`、`--allow-field ip` 或 `--allow-field mac` 声明确有权限查看的字段。
 
 下一页只增加或替换 `--cursor`，不要改变操作、页长或筛选值。检查 `status`、`result.coverage`、`result.gap_count` 和 `result.findings`。批次 ID 与评估 ID 用途不同。无线 `risk.compare` 的 `--before` 和 `--after` 使用批次 ID，Fabric 的同名操作使用评估 ID。通用 `netops compare` 使用批次 ID，多版本时需另传 `--before-evaluation-id` 和 `--after-evaluation-id`。读取缺证不触发设备访问。
+
+### 固定审核版本与独立合规结果
+
+在 Fabric 本机完成审核版本的登记与激活。新采集绑定当时的版本和内容摘要。历史批次没有绑定时报告缺证。以下命令只读取固定证据，沿用同一授权环境和字段集合。
+
+```sh
+netops evidence fabric.reference.list --environment lab --collection-id BATCH --json
+netops evidence fabric.baseline.evaluate --environment lab --collection-id BATCH --subject-id DEVICE --json
+netops evidence fabric.baseline.explain --environment lab --collection-id BATCH --subject-id DEVICE --json
+netops evidence fabric.intent.drift --environment lab --collection-id BATCH --subject-id DEVICE --json
+netops evidence fabric.region.evaluate --environment lab --collection-id BATCH --previous-collection-id OLDER --region west --json
+netops evidence fabric.path.trace --environment lab --collection-id BATCH --source-id ENDPOINT_A --target-id ENDPOINT_B --json
+netops evidence fabric.risk.recheck --environment lab --before EARLIER_EVALUATION --after LATER_EVALUATION --subject-id OBJECT --rule-id RULE --json
+netops evidence netops.fabric.compliance --environment lab --fabric-collection-id BATCH --baseline-collection-id BASE --subject-id DEVICE --json
+```
+
+`netops.fabric.compliance` 单独汇总独立 Baseline 的既有评估，不会触发巡检或替换 Fabric 判定。多版本时指定 `--evaluation-id`。关联要求两个固定批次的设备身份相同，配置回执可验证，正文一致，观测时间差在环境的配置时限内。检查 `result.fabric`、`result.baseline` 和 `result.baseline_counts`，结合 `issues` 解读未知、豁免或缺证。保留两处判定来源。
+
+单机只读补采前先用 `fabric.collect.preview` 检查目标和维度，获得授权后执行以下命令。配置维度会一并读取。使用返回的新批次复核，保留原批次作对照。
+
+```sh
+netops evidence fabric.refresh.one --environment lab --collection-id BATCH --subject-id DEVICE --dimension vpc --json
+```
+
+原 14 个 Fabric 原子操作的结果升级为第 2 版，新增操作的结果为第 1 版。以 `netops describe` 和 `result_version` 为准。回退时停用新增工作流，恢复配套旧二进制和升级前的私有库备份副本。
+
+### Fabric 采集质量与补采复核
+
+```sh
+netops evidence fabric.collection.quality --collection-id ORIGINAL --limit 20
+netops evidence fabric.retry.review --previous-collection-id ORIGINAL --collection-id SUPPLEMENT
+```
+
+两项查询仅读取获权历史证据。核对 `quality.members` 的核心命令、可选 VRF 和维度缺口，按游标继续读取。手工指定的历史补采保留来源未知提示。命令补齐不自动关闭设备风险。组补采由 Fabric 本机 CLI 或获权的托管网关执行，统一证据查询不会连接设备。

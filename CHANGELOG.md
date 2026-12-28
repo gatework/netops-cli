@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## v0.22.0（2026-12-28）
+
+- 支持 Fabric 采集质量与双批次补采复核的固定证据查询。
+- `netops evidence` 绑定 Fabric 审核版本、基线、意图、区域、单机补采及变更复核等原子操作，保留原生结果版本和作用域。
+- 新增 `netops.fabric.compliance`，按授权设备引用、固定批次和配置回执关联独立 Baseline 的已有结果。详见 [操作说明](docs/netops-cli.md#固定审核版本与独立合规结果)。
+
 ## v0.21.0（2026-12-28）
 
 - 新增 `port-check`、`clock-check`、`access-check` 和 `uplink-check`，可用 `--json` 读取配置与运行事实、证据引用、缺口和复核建议。四项检查只读本地证据，不连接设备。
