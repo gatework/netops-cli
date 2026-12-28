@@ -23,12 +23,12 @@ import (
 	store "github.com/gatework/netops/v2/store/environment"
 )
 
-func diagnosisRoot(t *testing.T) string {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("GATEWORK_DATA_HOME", home)
-	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
-	t.Setenv("GATEWORK_ENVIRONMENT", "wrong")
+func diagnosisRoot(tb testing.TB) string {
+	tb.Helper()
+	home := tb.TempDir()
+	tb.Setenv("GATEWORK_DATA_HOME", home)
+	tb.Setenv("GATEWORK_CONFIG_HOME", tb.TempDir())
+	tb.Setenv("GATEWORK_ENVIRONMENT", "wrong")
 	return bootstrap.VersionedDir(home)
 }
 

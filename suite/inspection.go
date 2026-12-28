@@ -1,0 +1,203 @@
+package suite
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"time"
+
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
+	store "github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/swtele"
+	"github.com/gatework/swtele/ledger"
+	"github.com/gatework/swtele/vendors"
+)
+
+// All joins read one authorized environment at one evaluation time. No
+// collector or configuration writer is reachable from this path.
+type inspectionScope struct {
+	layout                bootstrap.Env
+	name, path, deviceKey string
+	timing                diagnosisTiming
+}
+
+func openInspection(ctx context.Context, args input) (inspectionScope, error) {
+	var s inspectionScope
+	if err := ctx.Err(); err != nil {
+		return s, err
+	}
+	if operator.DeviceAuthorization(ctx) != nil {
+		return s, operator.ErrDenied
+	}
+	layout, name, path, err := database(ctx, property(args, "environment"))
+	if err != nil {
+		return s, err
+	}
+	_, _, profile, err := layout.SuiteProfile(ctx, name, "")
+	if err != nil {
+		return s, err
+	}
+	return inspectionScope{layout: layout, name: name, path: path,
+		deviceKey: property(args, "device_key"), timing: newDiagnosisTiming(profile, false)}, nil
+}
+
+func (s inspectionScope) member(ctx context.Context, module, id string) (replay.Request, string, error) {
+	ref := store.CollectionRef{Environment: s.name, Module: module, ID: id}
+	m, err := store.PinnedMember(ctx, s.path, ref, s.deviceKey)
+	var req replay.Request
+	switch {
+	case errors.Is(err, store.ErrUnattestedCommand):
+		return req, "receipt_unverified", nil
+	case errors.Is(err, store.ErrReplayUnavailable) || errors.Is(err, fs.ErrNotExist):
+		return req, "member_unavailable", nil
+	case err != nil:
+		return req, "", err
+	}
+	receipt := m.Receipt
+	if receipt.DeviceKey() != s.deviceKey || receipt.Identity != cache.IdentityMatched || receipt.IdentityConflict() {
+		return req, "identity_unverified", nil
+	}
+	if !receipt.Stored || receipt.Failure != "" || receipt.CloseFailure != "" || receipt.StorageFailure != "" {
+		return req, "member_incomplete", nil
+	}
+	if receipt.Source != cache.SourceCollected {
+		return req, "independent_observation_required", nil
+	}
+	if module == "baseline" {
+		if len(receipt.Dimensions) != 1 || len(receipt.Dimensions[0].Commands) != 1 {
+			return req, "receipt_unverified", nil
+		}
+		p := receipt.Dimensions[0].Commands[0]
+		if p.Identity != cache.IdentityMatched || p.CollectionID == "" {
+			return req, "identity_unverified", nil
+		}
+	} else {
+		dev := m.Device
+		if swtele.ObservationKey(dev) != s.deviceKey || ledger.CaptureConflict(m.Capture) {
+			return req, "identity_unverified", nil
+		}
+		if vendors.DriverPlatform(dev.Platform) == "" {
+			return req, "unsupported_platform", nil
+		}
+	}
+	return replay.Request{Ref: ref, DeviceKey: s.deviceKey, Member: m.Member}, "", nil
+}
+
+type portPin struct {
+	module, id string
+	dim        evidence.Dimension
+	at         time.Time
+}
+
+// Either provider can invalidate observations, even for a runtime-only join.
+func (s inspectionScope) checkBoundaries(ctx context.Context, sources []portPin, t *taskResult) error {
+	layout := s.layout
+	for _, owner := range []string{"baseline", "swtele"} {
+		layout.App = owner
+		boundaries, err := store.ReadBoundaries(ctx, layout.ChangeRoot(s.name))
+		if err != nil {
+			return err
+		}
+		for _, source := range sources {
+			if source.at.IsZero() {
+				continue
+			}
+			if reason := boundaries.Reason(s.deviceKey, source.at); reason != "" {
+				t.gapAt(source.module+"."+reason, source.id, s.deviceKey)
+			}
+		}
+	}
+	return ctx.Err()
+}
+
+type batchPair struct {
+	Environment     string `json:"environment"`
+	DeviceKey       string `json:"device_key"`
+	Selection       string `json:"selection"`
+	ConfigurationID string `json:"configuration_id,omitempty"`
+	RuntimeID       string `json:"runtime_id,omitempty"`
+}
+
+// An inspector returns the full observation interval, including its oldest
+// command. The latest command must never refresh the TTL of an older one.
+type inspector func(context.Context, replay.Request, string, *taskResult) (first, last time.Time, gap string, err error)
+
+func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension, t *taskResult, inspect inspector) error {
+	s, err := openInspection(ctx, args)
+	if err != nil {
+		return err
+	}
+	ctx = store.WithPrivateEnvironment(ctx, s.name)
+	*r = batchPair{Environment: s.name, DeviceKey: s.deviceKey, Selection: "pinned", ConfigurationID: property(args, "configuration_id"), RuntimeID: property(args, "runtime_id")}
+	sources := []portPin{{module: "baseline", id: r.ConfigurationID, dim: "configuration"}, {module: "swtele", id: r.RuntimeID, dim: dim}}
+	if args["current"] == true {
+		r.Selection = "current"
+		if err := r.selectCurrent(ctx, s.path, sources, t); err != nil {
+			return err
+		}
+	}
+	var end time.Time
+	for i, source := range sources {
+		if source.id == "" {
+			continue
+		}
+		req, gap, err := s.member(ctx, source.module, source.id)
+		if errors.Is(err, store.ErrGenerationChanged) && r.Selection == "current" {
+			t.gapAt(source.module+".selection_changed", source.id, s.deviceKey)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var first, last time.Time
+		if gap == "" {
+			req.Table = string(dim)
+			first, last, gap, err = inspect(ctx, req, property(args, "port"), t)
+			if err != nil {
+				return err
+			}
+		}
+		switch {
+		case gap != "":
+			t.gapAt(source.module+"."+gap, source.id, s.deviceKey)
+		case first.IsZero() || last.Before(first) || last.After(s.timing.asOf):
+			t.gapAt(source.module+".time_unverified", source.id, s.deviceKey)
+		case s.timing.stale(source.module, first):
+			t.gapAt(source.module+".stale_evidence", source.id, s.deviceKey)
+		default:
+			sources[i].at = first
+			end = last
+		}
+	}
+	if r.Selection == "current" && len(t.issues) == 0 {
+		if err := r.confirmCurrent(ctx, s.path, sources, t); err != nil {
+			return err
+		}
+	}
+	if err := s.checkBoundaries(ctx, sources, t); err != nil {
+		return err
+	}
+	if len(t.issues) == 0 && !contemporaneous(sources[0].at, sources[1].at, end) {
+		t.gap("observation_time_skew")
+	}
+	return ctx.Err()
+}
+
+// runtimeWindow is the public provenance of a projection. Commands and raw
+// responses stay in the private evidence store.
+type runtimeWindow struct {
+	FirstObservedAt time.Time `json:"first_observed_at"`
+	LastObservedAt  time.Time `json:"last_observed_at"`
+	ObservationIDs  []string  `json:"observation_ids"`
+}
+
+func (s portRuntime) window(t *taskResult) runtimeWindow {
+	for _, id := range s.ObservationIDs {
+		t.addEvidence(id)
+	}
+	return s.runtimeWindow
+}

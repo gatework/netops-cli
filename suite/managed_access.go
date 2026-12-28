@@ -4,7 +4,7 @@ import native "github.com/gatework/netops/v2/operator"
 
 // managedAccess records the reviewed side effects and supported resource bounds.
 func managedAccess(ops []native.Operation) []native.Operation {
-	return native.DeclareAccess(ops, []native.AccessGroup{
+	groups := []native.AccessGroup{
 		{Effect: "collect", Permission: "collect", Scope: "environment", Names: "collect topology.discover.collect topology.discover.live"},
 		{Effect: "collect", Permission: "online_read", Scope: "device_filter", Names: "inventory.list.live"},
 		{Effect: "collect+plan", Permission: "collect+plan", Scope: "environment", Names: "change.plan.collect change.plan.live"},
@@ -19,5 +19,9 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "read", Permission: "sensitive_read", Scope: "cross_module", Names: "change.show compare"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "environment", Names: "settings.defaults settings.show settings.validate snapshot.show"},
 		{Effect: "verify", Permission: "verify", Scope: "receipt", Names: "change.verify"},
-	})
+	}
+	for _, spec := range inspections {
+		groups = append(groups, spec.grant())
+	}
+	return native.DeclareAccess(ops, groups)
 }

@@ -2,13 +2,106 @@ package suite
 
 import (
 	"bytes"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	baseline "github.com/gatework/baseline/operator"
 	"github.com/gatework/netops/v2/operator"
 )
+
+// Derive coverage from the provider, so a new operation or optional input
+// cannot be missing from the CLI while still appearing in discovery.
+func TestEvidenceBaselineAtomicRoutes(t *testing.T) {
+	t.Setenv("GATEWORK_HOME", t.TempDir())
+	catalog := cliCatalog()
+	for _, source := range baseline.AtomicOperations() {
+		t.Run(source.ID, func(t *testing.T) {
+			if !evidenceRoute(source) {
+				t.Fatalf("missing evidence route for %s (%s)", source.ID, source.Effect)
+			}
+			op, err := lookup(catalog, source.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(op.Route, []string{"netops", "evidence", source.ID}) || op.Effect != source.Effect {
+				t.Fatalf("unexpected route %v (%s)", op.Route, op.Effect)
+			}
+			perm, scope := source.ManagedAccess()
+			if p, s := op.ManagedAccess(); p != perm || s != scope {
+				t.Fatalf("access changed from %s/%s to %s/%s", perm, scope, p, s)
+			}
+			if !reflect.DeepEqual(op.InputSchema, source.InputSchema) {
+				t.Fatal("CLI changed the provider input contract")
+			}
+			checkBaselineArguments(t, op)
+		})
+	}
+}
+
+func checkBaselineArguments(t *testing.T, op operator.Operation) {
+	t.Helper()
+	samples := input{
+		"environment": "lab", "device_key": strings.Repeat("a", 64), "collection_id": "sample",
+		"snapshot_id": strings.Repeat("b", 64), "report": "audit/report.json",
+		"finding_id": strings.Repeat("c", 64), "revision": strings.Repeat("d", 64),
+		"limit": 1, "offset": 0, "objects": false, "before": "earlier",
+		"dimension": []string{"config", "interfaces"}, "table": "interfaces",
+		"topic": "nac", "platform": "h3c", "rule": "nac.ports",
+	}
+	args := input{}
+	for key := range op.InputSchema["properties"].(input) {
+		value, ok := samples[key]
+		if !ok {
+			t.Fatalf("missing CLI sample for %q", key)
+		}
+		args[key] = value
+	}
+	// A report is a separate source except when comparing or rechecking.
+	if args["report"] != nil && op.ID != "baseline.compare" && op.ID != "baseline.finding.recheck" {
+		report := maps.Clone(args)
+		delete(report, "collection_id")
+		delete(report, "snapshot_id")
+		checkEvidenceRoundTrip(t, op, report)
+		delete(args, "report")
+	}
+	if args["snapshot_id"] != nil {
+		snapshot := maps.Clone(args)
+		delete(snapshot, "collection_id")
+		checkEvidenceRoundTrip(t, op, snapshot)
+		delete(args, "snapshot_id")
+	}
+	checkEvidenceRoundTrip(t, op, args)
+}
+
+func checkEvidenceRoundTrip(t *testing.T, op operator.Operation, args input) {
+	t.Helper()
+	argv, err := op.CommandLine(args)
+	if err != nil {
+		t.Fatalf("render %v: %v", args, err)
+	}
+	if len(argv) < 4 || !slices.Equal(argv[:2], []string{"netops", "evidence"}) {
+		t.Fatalf("wrong command %v", argv)
+	}
+	cmd := evidenceCommand()
+	cmd.Flags().String("environment", "", "")
+	jsonMode := cmd.Flags().Bool("json", false, "")
+	if err := cmd.ParseFlags(argv[2:]); err != nil {
+		t.Fatal(err)
+	}
+	if !*jsonMode || !slices.Equal(cmd.Flags().Args(), []string{op.ID}) {
+		t.Fatalf("wrong JSON route %v", argv)
+	}
+	got, err := evidenceArguments(cmd.Flags())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, args) {
+		t.Fatalf("CLI decoded %#v, want %#v", got, args)
+	}
+}
 
 func TestEvidenceObjectSelection(t *testing.T) {
 	t.Parallel()

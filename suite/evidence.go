@@ -59,15 +59,17 @@ func evidenceCommand() *cobra.Command {
 	return c
 }
 
+func wireFlagName(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+	return pflag.NormalizedName(strings.ReplaceAll(name, "_", "-"))
+}
+
 func evidenceDeclaration() *cobra.Command {
 	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、基线偏差、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
 		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.config.aps --collection-id ID --device-key KEY\n  netops evidence wireless.ap.check --collection-id ID --device-key KEY\n  netops evidence wireless.radio.check --collection-id ID --device-key KEY --ap-key AP --radio-id 1\n  netops evidence wireless.service.check --collection-id ID --device-key KEY --target 02:00:5e:20:00:11\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.refresh --select id=leaf-a"}
 	f := c.Flags()
 	// Operator.CommandLine emits literal wire names such as collection_id.
 	// Normalize these aliases to the hyphenated flags shown by --help.
-	f.SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
-		return pflag.NormalizedName(strings.ReplaceAll(name, "_", "-"))
-	})
+	f.SetNormalizeFunc(wireFlagName)
 	f.String("collection-id", "", "固定采集批次")
 	f.String("device-key", "", "该批次中的设备键")
 	f.String("table", "", "模型表名，见 describe 模块.model")
@@ -124,7 +126,7 @@ func addBaselineEvidenceFlags(f *pflag.FlagSet) {
 }
 
 // bindEvidenceReads captures the actual CLI flag types in the SDK's immutable
-// argv renderer. Keep the native read handler and its narrower wire contract.
+// argv renderer. Keep the provider's handler, access and narrower wire contract.
 func bindEvidenceReads(ops []operator.Operation) {
 	root := &cobra.Command{Use: "netops"}
 	root.PersistentFlags().String("environment", "", "")
