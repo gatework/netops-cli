@@ -1,5 +1,38 @@
 # netops-cli
 
+## 离线运行检查
+
+一条命令只回答一个问题。设备键限定环境内的一台设备。查询时间同步时无需端口。时钟和认证沿用下文的固定批次或 `--current` 互斥选项。上联要求显式的前后两批 SWTele 数据。
+
+```sh
+netops clock-check --environment lab --device-key "$KEY" --current --json
+netops access-check --environment lab --device-key "$KEY" --port Gi1/0/1 --current --json
+netops uplink-check --environment lab --device-key "$KEY" --port Gi1/0/1 \
+  --previous-id "$BEFORE" --runtime-id "$AFTER" --json
+```
+
+| 命令 | 消费字段 | 判定边界 |
+| --- | --- | --- |
+| clock-check | `sync_observation`、`source_comparison`、`runtime.offset_ms` | 只有明确的系统状态可判同步。偏移缺失与零值不同。无法比对的名称与 VRF 需要复核 |
+| access-check | `authorization_observation`、`method_comparison`、授权、失败及待定数 | 仅回放已有 IOS Auth Manager 摘要回执。未见会话保留缺口，不扩大在线采集 |
+| uplink-check | `counter_assessment`、`crc_delta`、`input_errors_delta` | 两批须在同设备保留历史中相邻，五个维度完整。增量为十进制字符串，缺证时省略，两个计数可能重叠 |
+
+先检查 `status` 与 `issues`，再按 `result.next_step` 复核。所有操作仅访问本地证据。成功结果不验证端到端服务。
+
+## 单端口配置与运行对照
+
+在同一环境中离线核对一个物理端口。通过 `netops evidence baseline.members` 和 `netops evidence swtele.members` 找到同一个设备键。批次均须独立采集并通过身份核验。用 `--current` 从本地索引选择，或显式固定两批证据。
+
+```sh
+netops port-check --environment lab --device-key "$KEY" --port Gi1/0/1 --current --json
+netops port-check --environment lab --device-key "$KEY" --port Gi1/0/1 \
+  --configuration-id "$CFG" --runtime-id "$RUN" --json
+```
+
+结果的 `selection` 标记 `pinned` 或 `current`。后者只查该设备的配置和接口维度。若最新尝试失败、复用历史、迟到或与回读索引不符，保留可信侧事实并报告缺口。只有查到的批次才返回 ID。保存这对 ID 后可按第一份证据复盘。
+
+`admin_comparison` 对照配置与实测管理状态，`link_observation` 只说明链路。时间跨度超过五分钟、来源不可信或跨越任一侧变更时，核对 `issues` 和 `next_step`。本操作不连接设备、不销项，`service_recovery` 恒为 `not_verified`。
+
 ## 基线原子问答
 
 先选定环境和固定证据。报告使用环境 `artifacts/` 下的相对名称。设备键取自同批次或同快照的成员。每条命令均可独立调用。

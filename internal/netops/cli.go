@@ -103,7 +103,9 @@ func (r Runtime) Run(ctx context.Context, args []string) (exitCode int) {
 		return term.ExitError
 	}
 	classified := classifyConfigError(err)
-	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) {
+	// Native operations validate their JSON arguments after Cobra parses the
+	// flags. Preserve the field issue and give both paths the same usage exit.
+	if errors.Is(err, errMissingInventory) || errors.Is(err, inventory.ErrInvalid) || errors.Is(err, errUsage) || errors.Is(err, operator.ErrArguments) {
 		classified = errors.Join(ncli.ErrUsage, err)
 	}
 	if errors.Is(err, ncli.ErrUsage) && cmd != nil && (cmd.Name() == "backup" || cmd.Name() == "exec") && cmd.Flags().Arg(0) == "run" {

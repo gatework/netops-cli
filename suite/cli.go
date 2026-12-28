@@ -26,6 +26,9 @@ func Register(root *cobra.Command) {
 	group.GroupID = "network"
 	root.AddCommand(group)
 	registerQueries(root)
+	for _, spec := range inspections {
+		root.AddCommand(spec.command())
+	}
 	root.AddCommand(historyCommand(), compareCommand(), evidenceCommand(), diagnoseCommand(), pathCommand(), describeCommand(), exportCommand(), migrationCommand())
 	routeChange(root)
 	for _, cmd := range root.Commands() {
