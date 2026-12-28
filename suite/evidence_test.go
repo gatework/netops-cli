@@ -183,6 +183,14 @@ func TestEvidenceServiceAccountAndValidation(t *testing.T) {
 	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--mac", "0200-5e10-0001", "--ip", "192.0.2.10", "--rssi-below", "20")
 	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "aps", "--ap-state", "Idle")
 	run(2, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "controller", "--radio-id", "1")
+	run(1, "evidence", "wireless.config.aps", "--collection-id", "b", "--device-key", "key")
+	run(1, "evidence", "wireless.config.services", "--collection-id", "b", "--device-key", "key")
+	run(1, "evidence", "wireless.ap.check", "--collection-id", "b", "--device-key", "key")
+	run(2, "evidence", "wireless.ap.check", "--collection-id", "b")
+	run(1, "evidence", "wireless.radio.check", "--collection-id", "b", "--device-key", "key", "--ap-key", strings.Repeat("a", 64), "--radio-id", "1")
+	run(1, "evidence", "wireless.service.check", "--collection-id", "b", "--device-key", "key", "--target", "0200-5e20-0011")
+	run(2, "evidence", "wireless.service.check", "--collection-id", "b", "--device-key", "key", "--target", "192.0.2.33")
+	run(2, "evidence", "wireless.radio.check", "--collection-id", "b", "--device-key", "key", "--radio-id", "1")
 	run(2, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--mac", "private-value")
 	run(2, "evidence", "wireless.refresh", "--dimension", "private-value", "--select", "id=ac1")
 	run(2, "evidence", "wireless.collections", "--settings", "private-value")
@@ -227,7 +235,8 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 		t.Fatal("missing current evidence route")
 	}
 	for _, action := range []string{
-		"controller.list", "controller.get", "ap.list", "ap.get", "radio.list", "bss.list",
+		"controller.list", "controller.get", "ap.list", "ap.get", "ap.check", "radio.list", "bss.list",
+		"config.aps", "config.services", "radio.check", "service.check",
 		"client.list", "client.associations", "auth.sessions", "client.diagnose",
 		"assessment.list", "risk.list", "risk.compare",
 	} {
@@ -246,8 +255,10 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 				in["collection_id"] = "sample"
 			}
 			switch action {
-			case "ap.get":
+			case "ap.get", "ap.check", "radio.check":
 				in["ap_key"] = "ap"
+			case "service.check":
+				in["target"] = "02:00:5e:20:00:11"
 			case "client.list":
 				in["radio_id"], in["weak"], in["ap_key"] = 1, false, "ap"
 			case "client.associations", "client.diagnose":
