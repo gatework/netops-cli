@@ -100,3 +100,28 @@ func TestRouteStepsMatchAgentWireSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCurrentPathRejectsFutureObservations(t *testing.T) {
+	t.Parallel()
+	for _, part := range []string{"finished", "observed", "until"} {
+		t.Run(part, func(t *testing.T) {
+			t.Parallel()
+			doc := newOutcome("path")
+			now := doc.generated
+			r := pathReport{Collections: []pathCollection{{Module: "fabric", ID: "run", Finished: now}}, Segments: []pathSegment{{Module: "fabric", Collection: "run", ObservedAt: now, ObservedUntil: now}}}
+			future := now.Add(time.Nanosecond)
+			switch part {
+			case "finished":
+				r.Collections[0].Finished = future
+			case "observed":
+				r.Segments[0].ObservedAt = future
+			case "until":
+				r.Segments[0].ObservedUntil = future
+			}
+			r.checkFreshness(doc, time.Hour, input{})
+			if doc.status != "partial" || len(doc.issues) != 1 || doc.issues[0]["code"] != "fabric.time_unverified" {
+				t.Fatal(doc.status, doc.issues)
+			}
+		})
+	}
+}

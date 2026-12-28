@@ -25,9 +25,9 @@ require (
 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
-	github.com/gatework/bam v0.6.0 // indirect
-	github.com/gatework/expect v0.12.0 // indirect
-	github.com/gatework/netparse v0.5.0 // indirect
+	github.com/gatework/bam v0.7.0 // indirect
+	github.com/gatework/expect v0.12.1 // indirect
+	github.com/gatework/netparse v0.5.1 // indirect
 	github.com/gobwas/glob v1.1.0 // indirect
 	github.com/gofrs/flock v0.13.2 // indirect
 	github.com/google/jsonschema-go v0.4.3 // indirect
@@ -75,14 +75,14 @@ require (
 )
 
 require (
-	github.com/gatework/bam-cli v0.9.0
-	github.com/gatework/baseline v0.23.1
-	github.com/gatework/fabric v0.31.0
-	github.com/gatework/firemon v0.32.0
-	github.com/gatework/net-connector v0.31.0
-	github.com/gatework/netops/v2 v2.8.0
-	github.com/gatework/swtele v0.25.0
-	github.com/gatework/wireless v0.26.0
+	github.com/gatework/bam-cli v0.9.1
+	github.com/gatework/baseline v0.24.0
+	github.com/gatework/fabric v0.32.0
+	github.com/gatework/firemon v0.34.1
+	github.com/gatework/net-connector v0.31.1
+	github.com/gatework/netops/v2 v2.9.0
+	github.com/gatework/swtele v0.26.0
+	github.com/gatework/wireless v0.27.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	go.yaml.in/yaml/v3 v3.0.6

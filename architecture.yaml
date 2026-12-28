@@ -20,3 +20,19 @@ rules:
   - name: archive has no device conversation knowledge
     packages: [./internal/archive]
     deny: [./internal/netops, github.com/gatework/net-connector/...]
+
+  - name: configuration does not dispatch commands
+    packages: [./gatewayconfig]
+    deny: [./..., github.com/spf13/...]
+
+  - name: domain operations do not depend on presentation
+    packages: [./internal/netops]
+    deny: [./cmd/..., ./operator, ./suite]
+
+  - name: provider delegates to the domain layer
+    packages: [./operator]
+    deny: [./cmd/..., ./suite, ./internal/archive, github.com/gatework/net-connector/...]
+
+  - name: orchestration does not start device connections or worker processes
+    packages: [./suite]
+    deny: [./cmd/..., ./internal/archive, github.com/gatework/net-connector/connector]

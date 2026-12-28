@@ -34,14 +34,15 @@ type DiagnoseRequest struct {
 
 // Diagnosis contains observations, not a claim that a packet traversed a path.
 type Diagnosis struct {
-	Target      string           `json:"target"`
-	To          string           `json:"to,omitempty"`
-	Environment string           `json:"environment"`
-	Status      string           `json:"status"`
-	Collections []store.Run      `json:"collections"`
-	Steps       []DiagnosticStep `json:"steps"`
-	Gaps        []string         `json:"gaps"`
-	Evidence    []string         `json:"evidence"`
+	Previews    []CollectionPreview `json:"collection_previews,omitempty"`
+	Target      string              `json:"target"`
+	To          string              `json:"to,omitempty"`
+	Environment string              `json:"environment"`
+	Status      string              `json:"status"`
+	Collections []store.Run         `json:"collections"`
+	Steps       []DiagnosticStep    `json:"steps"`
+	Gaps        []string            `json:"gaps"`
+	Evidence    []string            `json:"evidence"`
 }
 
 // DiagnosticStep carries a reason code and a private-evidence reference,
@@ -138,6 +139,24 @@ func (t diagnosisTiming) stale(module string, at time.Time) bool {
 	return !t.asOf.IsZero() && !at.IsZero() && t.asOf.Sub(at) > ttl
 }
 
+// A pinned replay has no wall-clock age. Missing observation times
+// cannot establish temporal correlation even during a replay.
+func (t diagnosisTiming) issue(module string, at time.Time) string {
+	switch {
+	case at.IsZero() || (!t.asOf.IsZero() && at.After(t.asOf)):
+		return "time_unverified"
+	case t.stale(module, at):
+		return "stale_evidence"
+	}
+	return ""
+}
+
+func (t diagnosisTiming) check(d *Diagnosis, module string, at time.Time) {
+	if reason := t.issue(module, at); reason != "" {
+		d.gap(module + "." + reason)
+	}
+}
+
 func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool) (Diagnosis, error) {
 	q, err := req.parse()
 	if err != nil {
@@ -146,7 +165,7 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 	if operator.DeviceAuthorization(ctx) != nil {
 		return Diagnosis{}, errors.New("diagnose: full source access required")
 	}
-	layout, name, path, err := database(ctx, req.Environment)
+	layout, name, path, profile, err := databaseProfile(ctx, req.Environment)
 	if err != nil {
 		return Diagnosis{}, err
 	}
@@ -159,10 +178,6 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 	}
 	if err != nil {
 		refs = nil
-	}
-	_, _, profile, err := layout.SuiteProfile(ctx, name, "")
-	if err != nil {
-		return Diagnosis{}, err
 	}
 	timing := newDiagnosisTiming(profile, historical)
 	// A refresh pins the acquisitions produced in this request but remains a
@@ -186,22 +201,17 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		d.addRef(ref.ID)
 		if ref.Finished.IsZero() {
 			d.gap(mod + ".incomplete_collection")
-		} else if timing.stale(mod, ref.Finished) {
-			d.gap(mod + ".stale_evidence")
+		} else {
+			timing.check(&d, mod, ref.Finished)
 		}
 	}
 	if err := d.inspect(ctx, path, q, refs, timing.configTTL); err != nil {
 		return Diagnosis{}, err
 	}
 	d.validateTimes()
-	for i, step := range d.Steps {
-		if isAssistant(ctx) && step.AP != "" {
-			d.Steps[i].AP = ac.APKey(step.DeviceKey, step.AP)
-		}
+	for _, step := range d.Steps {
 		d.addRef(step.ObservationID)
-		if timing.stale(step.Module, step.ObservedAt) {
-			d.gap(step.Module + ".stale_evidence")
-		}
+		timing.check(&d, step.Module, step.ObservedAt)
 	}
 	if len(d.Steps) == 0 {
 		d.gap("no_endpoint_evidence")
@@ -300,6 +310,9 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 			return err
 		}
 	}
+	if isAssistant(ctx) {
+		d.projectStation(station)
+	}
 	if q.Destination != "" {
 		return d.trace(ctx, path, q, refs)
 	}
@@ -368,6 +381,14 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 	if !unique {
 		d.gap("swtele.attachment_unverified")
 	}
+	station := result.Associations
+	if len(station.Candidates) > 0 {
+		// A matching client MAC does not prove that this switch serves its AP.
+		allowPolicy = allowPolicy && vrf == "" && join.joinWireless(station, l.Location)
+		if !allowPolicy {
+			d.gap("wireless.uplink_unverified")
+		}
+	}
 	for _, p := range slices.Concat(l.Location.Access, l.Location.Candidates) {
 		step := DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "access", Basis: "inferred", Code: string(l.Location.Confidence), Interface: p.Interface, VLAN: p.VLAN, ObservedAt: p.ObservedAt, VRF: l.Location.RoutingVRF}
 		if !l.Location.MAC.IsZero() {
@@ -388,15 +409,9 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 		}
 		d.Steps = append(d.Steps, step)
 	}
-
-	station := result.Associations
-	if len(station.Candidates) > 0 {
-		if !result.AssociationVerified || vrf != "" || !join.joinWireless(station, l.Location) {
-			d.gap("wireless.uplink_unverified")
-		} else {
-			d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.ObservedAt})
-		}
-
+	if len(station.Candidates) > 0 && allowPolicy {
+		member, _ := join.switchMember(port.Mgmt)
+		d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", DeviceKey: member.DeviceKey, Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.ObservedAt})
 	}
 }
 
@@ -617,6 +632,9 @@ func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs 
 	}
 	if doc.status == "findings" {
 		d.Status = "findings"
+	}
+	if isAssistant(ctx) {
+		report.projectWireless()
 	}
 	for _, s := range report.segments() {
 		d.Steps = append(d.Steps, DiagnosticStep{Module: s.Module, Collection: s.Collection, Branch: s.Branch, NextHop: s.NextHop, Device: s.Device, Kind: s.Kind, Basis: s.Basis, Code: s.Reason, DeviceKey: s.DeviceKey, Interface: s.Interface, VLAN: s.VLAN, VRF: s.VRF, ObservedAt: s.ObservedAt, ObservationID: s.Observation})

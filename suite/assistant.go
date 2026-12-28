@@ -67,3 +67,17 @@ func (r *pathReport) projectWireless() {
 		}
 	}
 }
+
+func (d *Diagnosis) projectStation(station ac.StationDiagnosis) {
+	for i, step := range d.Steps {
+		if step.AP == "" {
+			continue
+		}
+		key := step.DeviceKey
+		// The uplink belongs to the switch but AP identifiers are scoped to the controller.
+		if step.Kind == "ap_uplink" && len(station.Associations.Candidates) == 1 {
+			key = station.Associations.Candidates[0].DeviceKey
+		}
+		d.Steps[i].AP = ac.APKey(key, step.AP)
+	}
+}

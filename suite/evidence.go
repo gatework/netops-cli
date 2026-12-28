@@ -134,17 +134,15 @@ func bindEvidenceReads(ops []operator.Operation) {
 		if !evidenceRoute(source) {
 			continue
 		}
-		if strings.HasPrefix(source.ID, "wireless.") && source.Effect == "read" {
+		if source.Effect == "read" || source.Effect == "plan" || source.Effect == "collect" {
 			props, _ := source.InputSchema["properties"].(input)
 			flags := slices.DeleteFunc(slices.Sorted(maps.Keys(props)), func(key string) bool { return key == "environment" })
 			route := operator.Route{Path: "evidence", Action: source.ID, Effect: source.Effect,
 				Fixed: []string{source.ID}, Flags: strings.Join(flags, " ")}
-			bound, err := operator.BindRoute(cmd, nil, route)
+			bound, err := source.WithCommandRoute(cmd, route)
 			if err != nil {
 				panic(err) // Internal catalog and CLI declarations disagree.
 			}
-			bound.ID, bound.Description, bound.Invoke = source.ID, source.Description, source.Invoke
-			bound.InputSchema, bound.OutputSchema = source.InputSchema, source.OutputSchema
 			ops[i] = bound
 		}
 		ops[i].Route = []string{"netops", "evidence", source.ID}
@@ -315,7 +313,11 @@ func renderEvidence(c *cobra.Command, doc input) error {
 		fmt.Fprintln(w, strings.Join(cells, "	"))
 	}
 	if next, ok := v.Result["next_offset"].(json.Number); ok && next != "0" {
-		fmt.Fprintln(w, "下一页 --offset", next)
+		hint := "下一页 --offset " + next.String()
+		if revision := property(v.Result, "revision"); revision != "" {
+			hint += " --revision " + revision
+		}
+		fmt.Fprintln(w, term.SingleLine(hint))
 	}
 	return w.Flush()
 }
@@ -339,7 +341,9 @@ func evidenceCaller(c *cobra.Command, op operator.Operation, args input) (contex
 // Compatibility operations keep their original names and selectors.
 func cliCatalog() []operator.Operation {
 	ops := buildCatalog()
-	for _, item := range baseline.AtomicOperations() {
+	atomic := baseline.AtomicOperations()
+	bindEvidenceReads(atomic)
+	for _, item := range atomic {
 		item.Route = []string{"netops", "evidence", item.ID}
 		item.Usage = strings.Join(item.Route, " ")
 		if i := slices.IndexFunc(ops, func(o operator.Operation) bool { return o.ID == item.ID }); i >= 0 {

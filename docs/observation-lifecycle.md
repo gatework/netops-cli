@@ -12,13 +12,23 @@
 |重新取数|`模块.refresh`|显式选择设备，强制新采集，只读设备，发布本地批次|
 |检查结论变化|`netops compare 模块 BEFORE AFTER`|对象级正式评估。不能仅凭两份配置判定问题已解决|
 
-`current` 的 `attempt_id`、`attempt_at`、`status`、`source` 表示最近尝试。`collection_id`、`observed_at`、`observed_source` 表示有完整观测的证据。后者可能为空或更早。`fallback=true` 需报告历史回退，旧样本再发布不更新采样时钟。`current` 分页反映各页读取时的现状，要求一致性时改用固定批次。`--dimension` 是采集维度，`--table` 是读取表名，两者不要求同名。
+`current` 的 `attempt_id`、`attempt_at`、`status`、`source` 表示最近尝试。`collection_id`、`observed_at`、`observed_source` 表示有完整观测的证据。后者可能为空或更早。`fallback=true` 需报告历史回退，旧样本再发布不更新采样时钟。`current` 的非零偏移必须附带首屏 `result.revision`。优先按 `next_actions` 原样续页。收到 `revision_changed` 时丢弃已读页面并从第一页重新开始。固定批次用于重放，翻页版本只校验本次查询的一致性。`--dimension` 是采集维度，`--table` 是读取表名，两者不要求同名。
+
+`check` 和 `locate` 对可见成员核验私有回执。出现 `identity_conflict` 时不把该成员的正式记录解释成已确认的健康、位置或转发结论。固定批次仍可按原始身份回放和调查。
+
+检查当前状态时，`check` 同时校验批次完成时间和判断所引用的原始采样时间。基线使用 `config_ttl`，运行数据使用 `runtime_ttl`。出现 `stale_evidence` 或 `time_unverified` 时，保留原始判断和出处供调查，不能把旧的通过记录当作当前健康证明。`locate` 和 `path` 也会标出未来时间，先核对采集时钟再补采。
+
+按 IP 查询交换机位置时，ARP 和转发表可以来自不同设备，要求同一批次、观测时差不超过 5 分钟。分页后的转发记录仍携带可用的 ARP 引用。出现 `swtele.mixed_collection` 时，可单独按 MAC 查转发线索，确认 IP 到端口的关系需同批补采两种能力。
+
+`diagnose` 只有在确认无线客户端、VLAN、AP 邻居和交换机上联关系后才将该端口纳入基线判断。出现 `wireless.uplink_unverified` 时，交换机记录仅供独立核查。MCP 中的 AP 标识按控制器生成，关联、上联和路径使用相同标识。
 
 ## 日常操作
 
 ```sh
 netops describe wireless.refresh --json
 netops evidence wireless.current --environment lab --dimension clients --limit 20 --json
+# 仅在返回 next_offset 时，使用同一份 result 的 next_offset 和 revision
+netops evidence wireless.current --environment lab --dimension clients --limit 20 --offset "$NEXT" --revision "$REVISION" --json
 wireless collect --environment lab --select id=ac1 --select id=ac2 --dimension clients --dry-run --json
 netops evidence wireless.refresh --environment lab --select id=ac1 --select id=ac2 --dimension clients --json
 netops evidence fabric.refresh --environment lab --select id=leaf-a --dimension bgp_evpn --json
@@ -35,6 +45,18 @@ netops compare baseline "$BEFORE" "$AFTER" --environment lab --json
 联合诊断在一个域内固定一个批次。不把不同设备的 `current` 拼成同一批次。不同域的运行数据最大时差为 5 分钟，基线配置与接入观测的时差不得超过环境 `config_ttl`。固定批次回放仍校验这些相对时差，跳过相对于当前时间的过期检查。遇到 `mixed_collection` 或 `runtime_time_skew` 时检查受影响域，定向补采后重新传入完整批次集合。整改由人工执行，复验使用新批次。
 
 ## 历史保留与切换
+
+托管环境写入该环境的 `config/environment.yml`。独立模式把同一段放到 `netops.yml` 的 `environments.lab` 下。
+
+```yaml
+history:
+  full_days: 7
+  daily_days: 30
+```
+
+每项按显式命令行参数、环境配置、默认值的顺序取值，要求 `1 <= full_days <= daily_days <= 36500`。CLI 的 `history status`、`rehearse`、`prune`、`maintain` 和 MCP 的只读 `netops.history.status` 共用解析器。结果的 `policy_source` 分别标记两项来源为 `flag`、`environment` 或 `default`。长期维护进程执行前重新核对环境、路径、策略和来源，变化时跳过回收，需重新预览并重启维护进程。修改配置本身不会启用清理。
+
+升级时先更新所有读取此严格配置的二进制，再添加可选的 `history` 块。重新预览以获取 `retention-v4` 摘要。身份冲突的观测不再挤掉最近有效值或每日样本。回退时先停维护和写入，移除旧程序不识别的 `history` 块，恢复同一时间点的私有备份及外部引用。旧程序仅用于离线复核，禁止用旧轮替规则处理新数据。
 
 以下命令作用于一个已有环境的私有 SQLite。旧版布局按[迁移说明](netops-cli.md)归档，无法校验的历史只读隔离。先在独立根目录演练，禁止让旧写入端继续操作已切换的环境。建议暂存空间能容纳私有备份、两个演练副本和 SQLite 工作文件。备份含敏感正文，使用只有所有者能访问的目录。
 
@@ -81,3 +103,15 @@ netops compare fabric EARLY LATE --environment lab --before-evaluation-id OLD --
 ```
 
 比较时若每批只有一个版本，可省略两项评估 ID。多版本必须成对传入，系统核对批次归属。同一批次允许比较不同评估。当前风险关闭要求恢复凭据在 15 分钟内，过期、时钟异常和证据缺失均需复核。通过 `netops evidence fabric.risk.compare` 可进一步查阅历史判定和证据引用。所有示例都只读固定证据。
+
+## 跨域预检与契约发现
+
+`netops suite status --json` 不要求初始化环境。先查 `result.operations` 中的能力，再用 `netops describe swtele.refresh --json` 查看参数。多个目标和维度可以重复传递，示例为 `netops evidence swtele.refresh --select id=a --select id=b --exclude site=lab --dimension cpu --dimension memory --json`。查询 `current` 的下一页同时提供上一页的 `--revision` 和 `--offset`，保留原选择器和维度。
+
+`netops diagnose 192.0.2.1 --collect --select site=west --json` 按缺口分别预览。普通域同步上限为 64 台，SWTele 为 50 台，执行并发最多 8。清单不明、权限不足、无匹配、身份变化、全量或任一模块超限时，预检不发起设备连接。全量选择仅在单设备清单中精确点名时可同步执行。查看 `result.collection_previews` 给出的受控任务入口，或缩小选择范围。原有 findings 不降级。实际执行时再次校验目标，后续网络故障可能形成部分成功，应以各批次凭据为准。
+
+## 同步补采的时间和能力检查
+
+- 实时诊断以及补采后重查对照同一个查询时钟。时间缺失或晚于当前时钟时报告 `time_unverified`。固定批次回放不套用当前时钟的过期判断，仍检查同批和关联时间窗口。
+- 四域的合法空预览为 `ok` 和 0 个目标。用于同步采集和托管派发时，空范围仍然无效。`unsupported_capability` 表示本地驱动或请求能力不适配。必需域只要有一个未通过，所有域均不派发。检查 `result.collection_previews`，修正平台或缩小范围后再预览，不可自动转为全量任务。
+- 历史维护改用 `retention-v4`。已有计划必须重新生成。校验完整回执和覆盖后才按权限裁剪，混合回退保留为尝试。恢复与回收对照批次实际包含的成员和关联明细，备份不全时拒绝删除。
