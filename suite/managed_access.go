@@ -16,6 +16,7 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "read", Permission: "read", Scope: "diagnostic_sources", Names: "diagnose"},
 		{Effect: "read", Permission: "read", Scope: "path_sources", Names: "path"},
 		{Effect: "read", Permission: "read", Scope: "environment", Names: "cache.status snapshot.list topology.discover"},
+		{Effect: "read", Permission: "sensitive_read", Scope: "device_filter", Names: "fabric.compliance"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "cross_module", Names: "change.show compare"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "environment", Names: "settings.defaults settings.show settings.validate snapshot.show"},
 		{Effect: "verify", Permission: "verify", Scope: "receipt", Names: "change.verify"},

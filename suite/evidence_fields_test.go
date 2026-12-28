@@ -172,6 +172,13 @@ func TestEvidenceCommandRoundTrip(t *testing.T) {
 		id     string
 		fields input
 	}{
+		{"fabric.collection.quality", input{"collection_id": "fixed", "limit": 2}},
+		{"fabric.retry.review", input{"collection_id": "new", "previous_collection_id": "old"}},
+		{"fabric.region.evaluate", input{"collection_id": "new", "previous_collection_id": "old", "region": "west", "rule_id": "fabric.switch_scale"}},
+		{"fabric.refresh.one", input{"collection_id": "new", "subject_id": "alias", "dimension": []string{"vpc", "configuration"}}},
+		{"fabric.path.trace", input{"collection_id": "new", "source_id": "src", "target_id": "dst"}},
+		{"fabric.risk.recheck", input{"before": "old", "after": "new", "rule_id": "fabric.vpc_unhealthy", "subject_id": "peer"}},
+		{complianceID, input{"fabric_collection_id": "f", "baseline_collection_id": "b", "subject_id": "alias", "evaluation_id": "e"}},
 		{"swtele.refresh", input{"environment": "lab", "select": []string{"id=a", "id=b"}, "exclude": []string{"site=lab"}, "dimension": []string{"cpu", "memory"}}},
 		{"swtele.current", input{"environment": "lab", "device_key": "leaf", "dimension": []string{"cpu", "memory"}, "revision": strings.Repeat("f", 64), "offset": 2}},
 	} {
