@@ -46,7 +46,13 @@ type bindingEvidence struct {
 	forwarded   bool
 }
 
+type switchBinding struct {
+	collection, observation string
+	observedAt              time.Time
+}
+
 type locationQuery struct {
+	switchBindings     map[string][]switchBinding
 	filter             locationScope
 	boundaries         store.Boundaries
 	proofs             map[string]map[bindingProof]*bindingEvidence
@@ -76,24 +82,21 @@ func locate(ctx context.Context, in input) (input, error) {
 	}
 	q.domains = map[locationScope]bool{}
 	q.proofs = map[string]map[bindingProof]*bindingEvidence{}
+	q.switchBindings = map[string][]switchBinding{}
 	q.target, err = endpointAddress("target", q.target)
 	if err != nil {
 		return nil, err
 	}
-	layout, name, path, err := database(ctx, property(in, "environment"))
+	layout, name, path, profile, err := databaseProfile(ctx, property(in, "environment"))
 	if err != nil {
 		return nil, err
 	}
 	if q.collection == "" {
 		ttl := 24 * time.Hour
-		_, _, profile, err := layout.SuiteProfile(ctx, name, "")
-		if err != nil {
-			return nil, err
-		}
 		if profile != nil {
 			ttl = profile.RuntimeTTL
 		}
-		q.cutoff = time.Now().Add(-ttl)
+		q.cutoff = doc.generated.Add(-ttl)
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)
 		if err != nil {
 			return nil, err
@@ -140,7 +143,7 @@ func (q *locationQuery) read(ctx context.Context, db *sql.DB) error {
 		q.doc.gap("scope_ambiguous")
 		return nil
 	}
-	if len(q.proofs) > 1 {
+	if len(q.proofs) > 1 || len(q.switchBindings) > 1 {
 		q.doc.gap("mac_binding_conflict")
 		return nil
 	}
@@ -172,9 +175,13 @@ func (q *locationQuery) add(row input, ref string, at time.Time, owner netip.Add
 			q.staleDevices[module] = append(q.staleDevices[module], owner.String())
 		}
 	}
-	row["stale"] = stale
+	future := !q.cutoff.IsZero() && at.After(q.doc.generated)
+	if future {
+		q.doc.gapAt("time_unverified", ref, property(row, "device_key"))
+	}
+	row["stale"] = stale || future
 	q.doc.addRow(row, append([]string{ref, property(row, "observation_id")}, binding...)...)
-	return !stale
+	return !stale && !future
 }
 
 func (q *locationQuery) registrations(ctx context.Context, db *sql.DB) error {
@@ -196,10 +203,13 @@ func (q *locationQuery) registrations(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func (q *locationQuery) rememberMAC(text string) {
+func (q *locationQuery) rememberMAC(text string) string {
 	if mac, err := swtele.ParseMAC(text); err == nil && !mac.IsZero() {
-		q.macs = append(q.macs, mac.String())
+		key := mac.String()
+		q.macs = append(q.macs, key)
+		return key
 	}
+	return ""
 }
 
 type locationFact struct {
@@ -239,10 +249,21 @@ func (q *locationQuery) locations(ctx context.Context, db *sql.DB, subject strin
 	if mac, ok := iface.ParseMAC(subject); ok {
 		alternate = mac.Dotted()
 	}
+	join := "JOIN " + view + " l USING(collection_id,device_key)"
+	claims, err := authorizedClaims(ctx, db, device.Selector{}, join+locationScopeSQL, q.collection, subject, alternate)
+	if err != nil {
+		return err
+	}
+	if claims.unverified {
+		q.doc.gap("observation_unverified")
+	}
+	if len(claims.refs) == 0 {
+		return nil
+	}
 	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.module,l.collection_id,l.kind,l.location,l.observed_at,coalesce(l.observation_id,''),r.device_key,d.view,d.site,p.device_json,
  coalesce(l.region,''),coalesce(l.vrf,''),coalesce(l.vni,0),
  coalesce(o.status='complete' AND o.observed_at=l.observed_at,0),coalesce(o.sequence,-1)
- FROM ranked r JOIN `+view+` l USING(collection_id,device_key) JOIN v1_devices d USING(device_key)
+ FROM ranked r `+join+` JOIN v1_devices d USING(device_key)
  LEFT JOIN private_members p USING(collection_id,device_key)
  LEFT JOIN v1_observations o ON o.collection_id=l.collection_id AND o.device_key=l.device_key AND o.observation_id=l.observation_id
  `+locationScopeSQL+`
@@ -255,6 +276,16 @@ func (q *locationQuery) locations(ctx context.Context, db *sql.DB, subject strin
 		var f locationFact
 		if err := rows.Scan(&f.module, &f.id, &f.kind, &f.location, &f.at, &f.obs, &f.key, &f.view, &f.site, &f.pinned, &f.scope.region, &f.scope.vrf, &f.scope.vni, &f.complete, &f.sequence); err != nil {
 			return fmt.Errorf("locate: decode observation: %w", err)
+		}
+		ref := store.MemberRef{CollectionID: f.id, DeviceKey: f.key}
+		if _, ok := claims.devices[ref]; !ok {
+			continue
+		}
+		if claims.conflicts[ref] {
+			if q.filter.matches(f.scope) {
+				q.doc.gapAt("identity_conflict", f.id, f.key)
+			}
+			continue
 		}
 		q.recordLocation(ctx, subject, f)
 	}
@@ -274,7 +305,8 @@ func (q *locationQuery) recordLocation(ctx context.Context, subject string, f lo
 	}
 	proof := bindingProof{f.scope, f.id, f.key}
 	var binding *bindingEvidence
-	if subject != q.target && (f.module == "fabric" || len(q.proofs[subject]) > 0) {
+	hasARP := f.module == "swtele" && len(q.switchBindings[subject]) > 0
+	if subject != q.target && !hasARP && (f.module == "fabric" || len(q.proofs[subject]) > 0) {
 		// Do not use the same MAC on a different device, collection, or
 		// routing domain as a forwarding witness for the queried IP.
 		binding = q.proofs[subject][proof]
@@ -287,15 +319,8 @@ func (q *locationQuery) recordLocation(ctx context.Context, subject string, f lo
 		q.doc.gapAt("invalid_observed_at", f.id, f.key)
 		return
 	}
-	if f.module == "fabric" {
-		if reason := q.boundaries.Reason(f.key, t); reason != "" {
-			q.doc.gapAt("fabric."+reason, f.id, f.key)
-			return
-		}
-		if !f.verified(d, subject) || f.scope.vni < 0 || f.scope.vni > maxFabricVNI {
-			q.doc.gapAt("observation_unverified", f.id, f.key)
-			return
-		}
+	if f.module == "fabric" && !q.verifyFabric(f, d, subject, t) {
+		return
 	}
 	if binding != nil && f.obs == binding.observation {
 		return
@@ -308,6 +333,10 @@ func (q *locationQuery) recordLocation(ctx context.Context, subject string, f lo
 		}
 		return
 	}
+	if subject != q.target && hasARP {
+		q.forwardSwitch(subject, f, row, t, d.Mgmt)
+		return
+	}
 	if !q.add(row, f.id, t, d.Mgmt) || subject != q.target {
 		return
 	}
@@ -315,7 +344,36 @@ func (q *locationQuery) recordLocation(ctx context.Context, subject string, f lo
 		q.bindLocation(f, proof)
 		return
 	}
-	q.rememberMAC(f.location)
+	if f.module == "swtele" && f.kind == "arp_binding" {
+		q.bindSwitch(f, t)
+	}
+}
+
+func (q *locationQuery) bindSwitch(f locationFact, at time.Time) {
+	key := q.rememberMAC(f.location)
+	if key == "" {
+		q.doc.gapAt("invalid_mac_binding", f.id, f.key)
+		return
+	}
+	q.switchBindings[key] = append(q.switchBindings[key], switchBinding{f.id, f.obs, at})
+}
+
+// ARP and forwarding tables can be on different switches, but a join must
+// keep its original IP witness even when pagination separates the two rows.
+func (q *locationQuery) forwardSwitch(subject string, f locationFact, row input, at time.Time, owner netip.Addr) {
+	reason := "swtele.mixed_collection"
+	for _, arp := range q.switchBindings[subject] {
+		if arp.collection != f.id {
+			continue
+		}
+		if !contemporaneous(arp.observedAt, at) {
+			reason = "swtele.time_unverified"
+			continue
+		}
+		q.add(row, f.id, at, owner, arp.observation)
+		return
+	}
+	q.doc.gapAt(reason, f.id, f.key)
 }
 
 func (f locationFact) row(subject string) input {
@@ -330,6 +388,18 @@ func (f locationFact) row(subject string) input {
 		row["vni"] = f.scope.vni
 	}
 	return row
+}
+
+func (q *locationQuery) verifyFabric(f locationFact, d device.Device, subject string, at time.Time) bool {
+	if reason := q.boundaries.Reason(f.key, at); reason != "" {
+		q.doc.gapAt("fabric."+reason, f.id, f.key)
+		return false
+	}
+	if !f.verified(d, subject) || f.scope.vni < 0 || f.scope.vni > maxFabricVNI {
+		q.doc.gapAt("observation_unverified", f.id, f.key)
+		return false
+	}
+	return true
 }
 
 func (f locationFact) verified(d device.Device, subject string) bool {
@@ -351,17 +421,15 @@ func (q *locationQuery) bindLocation(f locationFact, proof bindingProof) {
 	if f.kind != "evpn_mac_ip" {
 		return
 	}
-	mac, err := swtele.ParseMAC(f.location)
-	if err != nil || mac.IsZero() {
+	key := q.rememberMAC(f.location)
+	if key == "" {
 		q.doc.gapAt("invalid_mac_binding", f.id, f.key)
 		return
 	}
-	key := mac.String()
 	if q.proofs[key] == nil {
 		q.proofs[key] = make(map[bindingProof]*bindingEvidence)
 	}
 	q.proofs[key][proof] = &bindingEvidence{observation: f.obs}
-	q.macs = append(q.macs, key)
 }
 
 func (s locationScope) matches(got locationScope) bool {

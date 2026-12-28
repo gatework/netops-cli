@@ -344,3 +344,50 @@ func TestFabricBoundariesAcrossSuite(t *testing.T) {
 		}
 	}
 }
+
+func TestLocateFutureBinding(t *testing.T) {
+	f := newLocationFixture(t)
+	f.at = f.at.Add(48 * time.Hour)
+	f.publish(t, "future", f.member(t, "future", "192.0.2.1", "west", "blue", 10100))
+	locateRows(t.Context(), t, input{"target": locateIP, "collection": "future"}, "ok", 2)
+	locateRows(t.Context(), t, input{"target": locateIP}, "partial", 1, "time_unverified")
+}
+
+func TestLocateSwitchBindingEvidence(t *testing.T) {
+	f := newLocationFixture(t)
+	f.at = f.at.Add(-time.Minute)
+	publish := func(id string, binding, forwarding bool) {
+		t.Helper()
+		m := f.member(t, id, "192.0.2.1", "", "", 0)
+		m.Locations[0].Kind = "arp_binding"
+		m.Locations[0].Location = "00:11:22:33:aa:bb"
+		m.Locations[1].Subject = m.Locations[0].Location
+		cmds := m.Receipt.Dimensions[0].Commands
+		m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("arp", cmds[:1]), cache.SummarizeCommands("mac", cmds[1:])}
+		if !binding {
+			m.Locations = m.Locations[1:]
+			m.Receipt.Dimensions = m.Receipt.Dimensions[1:]
+			m.Capture.Outputs = m.Capture.Outputs[1:]
+			m.Locations[0].ObservationID = store.ObservationID(id, m.Receipt.DeviceKey(), 0)
+		}
+		if !forwarding {
+			m.Locations = m.Locations[:1]
+			m.Receipt.Dimensions = m.Receipt.Dimensions[:1]
+			m.Capture.Outputs = m.Capture.Outputs[:1]
+		}
+		if err := store.Publish(t.Context(), f.root, "lab", store.Collection{ID: id, Module: "swtele", Started: f.at, Finished: f.at, Devices: []store.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+		f.at = f.at.Add(time.Second)
+	}
+	publish("paired", true, true)
+	rows, refs := locateRows(t.Context(), t, input{"target": locateIP, "limit": 1, "offset": 1}, "ok", 1)
+	if !slices.Contains(refs, store.ObservationID("paired", property(rows[0], "device_key"), 0)) {
+		t.Errorf("forwarding page lost its ARP witness: %v", refs)
+	}
+	publish("arp", true, false)
+	publish("mac", false, true)
+	locateRows(t.Context(), t, input{"target": locateMAC}, "ok", 1)
+	locateRows(t.Context(), t, input{"target": locateIP, "collection": "paired"}, "ok", 2)
+	locateRows(t.Context(), t, input{"target": locateIP}, "partial", 1, "swtele.mixed_collection")
+}

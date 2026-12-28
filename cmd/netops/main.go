@@ -12,6 +12,11 @@ import (
 
 func main() {
 	app := netops.Runtime{Extend: suite.Register}
+	// This read-only build inspection must also work before initialization
+	// and when the installation being diagnosed has a broken profile.
+	if ncli.ProcessOptions(app.Commands, os.Args[1:]).Command == "suite.status" {
+		os.Exit(app.Run(context.Background(), os.Args[1:]))
+	}
 	os.Exit(ncli.RunAppProcess("netops", app.Commands, nil, func(ctx context.Context) int {
 		var limits suite.ServiceLimits
 		if os.Getenv("GATEWORK_SERVICE_LIMITS") == "1" {

@@ -22,6 +22,9 @@ import (
 
 // Register adds cross-domain tasks to the operator CLI.
 func Register(root *cobra.Command) {
+	group := StatusCommand("cli", func() ([]operator.Operation, error) { return cliCatalog(), nil })
+	group.GroupID = "network"
+	root.AddCommand(group)
 	registerQueries(root)
 	root.AddCommand(historyCommand(), compareCommand(), evidenceCommand(), diagnoseCommand(), pathCommand(), describeCommand(), exportCommand(), migrationCommand())
 	routeChange(root)

@@ -60,7 +60,7 @@ func (d *Diagnosis) document(req DiagnoseRequest) input {
 	for _, gap := range d.Gaps {
 		t.gap(gap)
 	}
-	if len(req.Collections) == 0 && len(req.Select) > 0 {
+	if len(d.Previews) == 0 && len(req.Collections) == 0 && len(req.Select) > 0 {
 		req.Environment = d.Environment
 		for _, mod := range d.refreshDomains() {
 			if op, err := lookup(followUpOperations(), diagnosticAction(mod)); err == nil && op.Effect == "collect" {
@@ -105,7 +105,7 @@ func diagnoseCommand() *cobra.Command {
 			prior := d
 			refresh := collect && len(prior.refreshDomains()) != 0
 			if refresh {
-				d, err = refreshDiagnosis(c.Context(), req, d, collectEvidence)
+				d, err = guardedRefresh(c.Context(), req, d)
 				if err != nil {
 					return err
 				}
@@ -122,7 +122,9 @@ func diagnoseCommand() *cobra.Command {
 					for _, r := range prior.Collections {
 						c.Println(term.SingleLine("  --collection " + r.Module + "=" + r.ID))
 					}
-					c.Println("补采后的诊断")
+					if len(d.Previews) == 0 {
+						c.Println("补采后的诊断")
+					}
 				}
 				err = d.render(c.OutOrStdout(), len(req.Collections) == 0)
 			}
@@ -173,7 +175,12 @@ func (d *Diagnosis) render(w io.Writer, current bool) error {
 	for _, gap := range d.Gaps {
 		line("待核实  %s  %s", gap, explainGap(gap))
 	}
-	if current && len(d.refreshDomains()) > 0 {
+	if len(d.Previews) > 0 {
+		line("预检未通过，未连接任何设备。可缩小选择范围，或经授权预览分批任务")
+		for _, p := range d.Previews {
+			line("  /mcp/%s  %s  目标 %d  上限 %d  %s", p.Module, p.Tool, p.Targets, p.Limit, p.Reason)
+		}
+	} else if current && len(d.refreshDomains()) > 0 {
 		line("建议补采  %s", strings.Join(d.refreshDomains(), ", "))
 	}
 	_, err := io.WriteString(w, out.String())
@@ -185,11 +192,20 @@ func explainGap(gap string) string {
 	if !ok {
 		code = gap
 	}
+	if strings.HasPrefix(code, "missing_") {
+		return "采集缺少该类观测"
+	}
+	return explainGapCode(code)
+}
+
+func explainGapCode(code string) string {
 	switch code {
 	case "no_endpoint_evidence":
 		return "没有能与目标对应的观测，请核对地址和设备范围"
 	case "collection_unavailable":
 		return "所选范围内没有这个批次，请核对环境和采集 ID"
+	case "unsupported_capability":
+		return "所选设备不支持请求的采集能力，请先核对平台和驱动"
 	case "collection_failed":
 		return "本轮补采失败或不完整，未用旧成功结果替代"
 	case "stale_evidence":
@@ -213,7 +229,7 @@ func explainGap(gap string) string {
 	case "unbound_endpoint":
 		return "没有唯一的接入设备可用于关联基线"
 	case "time_unverified":
-		return "配置或接入观测缺少时间，或时差超过配置有效期"
+		return "观测时间缺失、晚于当前时间，或时差超过配置有效期"
 	case "runtime_time_skew":
 		return "跨域运行观测时差超过 5 分钟，请补采相关域"
 	case "mixed_collection":
@@ -228,9 +244,6 @@ func explainGap(gap string) string {
 		return "转发表不足以证明唯一的有效接入口"
 	case "forwarding_unconfirmed", "forwarding_evidence_unavailable":
 		return "缺少完整的转发证据，无法确认端到端路径"
-	}
-	if strings.HasPrefix(code, "missing_") {
-		return "采集缺少该类观测"
 	}
 	return "该项证据不完整，请核对原批次的采集回执"
 }

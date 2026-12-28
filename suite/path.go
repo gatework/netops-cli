@@ -198,7 +198,7 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
-	layout, name, path, err := database(ctx, property(in, "environment"))
+	layout, name, path, profile, err := databaseProfile(ctx, property(in, "environment"))
 	if err != nil {
 		return nil, err
 	}
@@ -211,14 +211,8 @@ func networkPath(ctx context.Context, in input) (input, error) {
 		return nil, err
 	}
 	ttl := 24 * time.Hour
-	if len(refs) > 0 && len(q.Pins) == 0 {
-		_, _, profile, err := layout.SuiteProfile(ctx, name, "")
-		if err != nil {
-			return nil, err
-		}
-		if profile != nil {
-			ttl = profile.RuntimeTTL
-		}
+	if profile != nil {
+		ttl = profile.RuntimeTTL
 	}
 	if _, ok := refs["fabric"]; ok && len(q.Pins) == 0 {
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)

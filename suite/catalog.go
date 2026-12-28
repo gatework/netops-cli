@@ -34,9 +34,6 @@ func withBaseline(wirelessOps, base []operator.Operation) []operator.Operation {
 		if op.ID == "fabric.collect.preview" {
 			ops[i] = fabric.ScopedCollectionPreview(op)
 		}
-		if op.ID == "swtele.refresh" {
-			ops[i] = op.WithSelectorRoute("netops", "evidence", op.ID)
-		}
 	}
 	bindEvidenceReads(ops)
 	return ops
@@ -140,7 +137,7 @@ func queryOperation(action, description string, run func(context.Context, input)
 		properties["vrf"] = input{"type": "string", "minLength": 1}
 		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": maxFabricVNI}
 	} else {
-		for _, key := range []string{"select", "exclude"} {
+		for _, key := range []string{"select", "exclude", "dimension"} {
 			properties[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}}
 		}
 	}
@@ -268,7 +265,7 @@ func (d *taskResult) suggest(operation, env string, scope input) {
 	}
 	args := input{"environment": env}
 
-	for _, key := range []string{"select", "exclude"} {
+	for _, key := range []string{"select", "exclude", "dimension"} {
 		values, err := conditions(scope[key])
 		if err != nil {
 			return

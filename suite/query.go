@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"net/netip"
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	policy "github.com/gatework/baseline/operator"
 	"github.com/gatework/netops/v2/bootstrap"
@@ -23,15 +23,21 @@ import (
 
 // database resolves the same environment used by the professional CLIs.
 func database(ctx context.Context, explicit string) (bootstrap.Env, string, string, error) {
+	env, name, path, _, err := databaseProfile(ctx, explicit)
+	return env, name, path, err
+}
+
+// Resolve the path and environment settings from one profile read.
+func databaseProfile(ctx context.Context, explicit string) (bootstrap.Env, string, string, *bootstrap.Environment, error) {
 	// Service accounts may provide explicit config and data roots without HOME.
 	home, _ := os.UserHomeDir()
 	env := bootstrap.Env{App: "netops", Home: home, Environ: bootstrap.Environ(os.Environ())}
-	name, _, _, err := env.SuiteProfile(ctx, explicit, "")
+	name, _, profile, err := env.SuiteProfile(ctx, explicit, "")
 	if err != nil {
-		return env, "", "", err
+		return env, "", "", nil, err
 	}
 	path, err := store.Path(env.DatabaseTarget(name), name)
-	return env, name, path, err
+	return env, name, path, profile, err
 }
 
 const currentMembers = `WITH ranked AS (
@@ -46,7 +52,7 @@ func check(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
-	_, env, path, err := database(ctx, property(in, "environment"))
+	_, env, path, profile, err := databaseProfile(ctx, property(in, "environment"))
 	if err != nil {
 		return nil, err
 	}
@@ -55,9 +61,10 @@ func check(ctx context.Context, in input) (input, error) {
 		return nil, err
 	}
 	missing := map[string][]string{}
+	timing := newDiagnosisTiming(profile, property(in, "collection") != "")
 	ctx = store.WithPrivateEnvironment(ctx, env)
 	err = store.Read(ctx, path, func(db *sql.DB) error {
-		return readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
+		return timing.readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		doc.gap("environment_missing")
@@ -176,45 +183,108 @@ func needsAssessment(status string) bool {
 	}
 }
 
-func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing map[string][]string) error {
-	rows, err := db.QueryContext(ctx, currentMembers+`SELECT r.collection_id,r.module,r.failure,d.device_id,d.name,d.management_address,d.platform,d.site,d.role,d.vendor,d.model,d.labels,p.device_json,
- CASE WHEN ?2 AND p.device_json IS NULL THEN EXISTS (
-   SELECT 1 FROM v1_members later JOIN v1_collections c USING(collection_id)
-   WHERE later.device_key=r.device_key AND later.collection_id<>r.collection_id
-     AND coalesce(nullif(c.finished_at,''),c.started_at)>=coalesce(nullif(r.finished_at,''),r.started_at)
- ) ELSE 0 END,
- f.rule,f.status,f.severity,f.observation_id FROM ranked r JOIN v1_devices d USING(device_key) LEFT JOIN private_members p USING(collection_id,device_key) LEFT JOIN v1_findings f USING(collection_id,device_key)
- WHERE rank=1 ORDER BY d.device_id,r.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, collection, !sel.Empty() || operator.DeviceAuthorization(ctx) != nil)
+type claimScope struct {
+	refs       []store.MemberRef
+	devices    map[store.MemberRef]device.Device
+	conflicts  map[store.MemberRef]bool
+	unverified bool
+}
+
+// Resolve the caller's scope once before validating private receipts. Never
+// authorize historical results using today's inventory or device labels.
+func authorizedClaims(ctx context.Context, db *sql.DB, sel device.Selector, scope string, args ...any) (claimScope, error) {
+	const members = `SELECT DISTINCT r.module,r.collection_id,r.device_key,p.device_json
+ FROM ranked r LEFT JOIN private_members p USING(collection_id,device_key) `
+	rows, err := db.QueryContext(ctx, currentMembers+members+scope, args...)
+	if err != nil {
+		return claimScope{}, err
+	}
+	defer rows.Close()
+	out := claimScope{devices: make(map[store.MemberRef]device.Device)}
+	for rows.Next() {
+		var module string
+		var ref store.MemberRef
+		var pinned []byte
+		if err := rows.Scan(&module, &ref.CollectionID, &ref.DeviceKey, &pinned); err != nil {
+			return claimScope{}, err
+		}
+		d, ok := historicalDevice(pinned)
+		if len(pinned) == 0 || !ok {
+			out.unverified = operator.DeviceAuthorization(ctx) == nil
+			continue
+		}
+		if authorizedDevice(ctx, module, d) && sel.Match(d) {
+			out.refs = append(out.refs, ref)
+			out.devices[ref] = d
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return claimScope{}, err
+	}
+	out.conflicts, err = store.ReadIdentityConflicts(ctx, db, out.refs)
+	return out, err
+}
+
+func (t diagnosisTiming) assessmentIssue(module, finished, observed string) string {
+	if t.asOf.IsZero() {
+		return ""
+	}
+	for _, value := range []string{finished, observed} {
+		at, _ := time.Parse(time.RFC3339Nano, value)
+		if reason := t.issue(module, at); reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing map[string][]string) error {
+	claims, err := authorizedClaims(ctx, db, sel, "WHERE r.rank=1", collection)
+	if err != nil {
+		return err
+	}
+	if claims.unverified {
+		doc.gap("assessment_scope_unverified")
+	}
+	if len(claims.refs) == 0 {
+		return nil
+	}
+	refs, err := json.Marshal(claims.refs)
+	if err != nil {
+		return err
+	}
+	// Reuse the exact selected references in this Read generation. Avoid a
+	// second ranking and a private device JSON decode for every finding.
+	rows, err := db.QueryContext(ctx, `SELECT r.collection_id,c.module,r.failure,r.device_key,
+ f.rule,f.status,f.severity,f.observation_id,c.finished_at,
+ CASE WHEN coalesce(f.observation_id,'')='' THEN c.finished_at ELSE o.observed_at END FROM json_each(?) j
+ JOIN v1_members r ON r.collection_id=json_extract(j.value,'$.collection_id') AND r.device_key=json_extract(j.value,'$.device_key')
+ JOIN v1_collections c USING(collection_id) JOIN v1_devices d USING(device_key)
+ LEFT JOIN v1_findings f USING(collection_id,device_key)
+ LEFT JOIN v1_observations o ON o.collection_id=r.collection_id AND o.device_key=r.device_key AND o.observation_id=f.observation_id
+ ORDER BY d.device_id,c.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, string(refs))
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var collection, module, failure, mgmt, labels string
-		var d device.Device
-		var original []byte
-		var scopeUnknown bool
-		var rule, status, severity, obs sql.NullString
-		if err := rows.Scan(&collection, &module, &failure, &d.ID, &d.Name, &mgmt, &d.Platform, &d.Site, &d.Role, &d.Vendor, &d.Model, &labels, &original, &scopeUnknown, &rule, &status, &severity, &obs); err != nil {
+		var collection, module, failure, key string
+		var rule, status, severity, obs, finished, observed sql.NullString
+		if err := rows.Scan(&collection, &module, &failure, &key, &rule, &status, &severity, &obs, &finished, &observed); err != nil {
 			return err
 		}
-		if scopeUnknown {
-			if operator.DeviceAuthorization(ctx) == nil {
-				doc.gap("assessment_scope_unverified")
-			}
+		ref := store.MemberRef{CollectionID: collection, DeviceKey: key}
+		d := claims.devices[ref]
+		if claims.conflicts[ref] {
+			missing[module] = append(missing[module], d.Mgmt.String())
+			doc.gapAt("identity_conflict", collection, key)
 			continue
 		}
-		d, err = assessmentDevice(d, mgmt, labels, original)
-		if err != nil {
-			return err
+		reason := t.assessmentIssue(module, finished.String, observed.String)
+		if reason != "" {
+			doc.gapAt(reason, collection, key)
 		}
-		if !authorizedObservation(ctx, module, original) {
-			continue
-		}
-		if !sel.Match(d) {
-			continue
-		}
-		if !rule.Valid || failure != "" || needsAssessment(status.String) {
+		if reason != "" || !rule.Valid || failure != "" || needsAssessment(status.String) {
 			missing[module] = append(missing[module], d.Mgmt.String())
 		}
 		if status.String == "fail" || status.String == "findings" {
@@ -233,21 +303,4 @@ func readChecks(ctx context.Context, db *sql.DB, collection string, sel device.S
 		doc.addRow(input{"collection_id": collection, "module": module, "device_id": d.ID, "status": state, "rule": rule.String, "severity": severity.String, "observation_id": obs.String, "failure": failure}, collection, obs.String)
 	}
 	return errors.Join(rows.Err())
-}
-
-func assessmentDevice(d device.Device, mgmt, labels string, original []byte) (device.Device, error) {
-	if len(original) > 0 {
-		var pinned device.Device
-		if err := json.Unmarshal(original, &pinned); err != nil {
-			return pinned, fmt.Errorf("check: decode collected device: %w", err)
-		}
-		return pinned, nil
-	}
-	addr, err := netip.ParseAddr(mgmt)
-	if err != nil {
-		return d, err
-	}
-	d.Mgmt = addr
-	err = json.Unmarshal([]byte(labels), &d.Labels)
-	return d, err
 }

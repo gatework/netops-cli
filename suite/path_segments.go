@@ -156,7 +156,9 @@ func (r *pathReport) checkFreshness(doc *taskResult, ttl time.Duration, scope in
 		doc.suggest(module+".collect", r.Environment, scope)
 	}
 	for _, ref := range r.Collections {
-		if ref.Finished.IsZero() || ref.Finished.Before(cutoff) {
+		if ref.Finished.After(doc.generated) {
+			missing(ref.Module, ref.Module+".time_unverified")
+		} else if ref.Finished.IsZero() || ref.Finished.Before(cutoff) {
 			missing(ref.Module, "stale_"+ref.Module)
 		}
 	}
@@ -167,6 +169,8 @@ func (r *pathReport) checkFreshness(doc *taskResult, ttl time.Duration, scope in
 		switch {
 		case segment.ObservedAt.IsZero():
 			missing(segment.Module, segment.Module+".observation_time_unavailable")
+		case segment.ObservedAt.After(doc.generated) || segment.ObservedUntil.After(doc.generated) || !segment.ObservedUntil.IsZero() && segment.ObservedUntil.Before(segment.ObservedAt):
+			missing(segment.Module, segment.Module+".time_unverified")
 		case segment.ObservedAt.Before(cutoff):
 			missing(segment.Module, "stale_"+segment.Module)
 		}

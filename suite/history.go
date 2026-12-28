@@ -16,16 +16,13 @@ import (
 	store "github.com/gatework/netops/v2/store/environment"
 )
 
-func defaultRetention() store.Retention {
-	return store.Retention{Modules: []string{"baseline", "fabric", "swtele", "wireless"}, FullDays: 7, DailyDays: 30}
-}
-
 type historyResult struct {
-	Environment string               `json:"environment"`
-	Policy      store.Retention      `json:"policy"`
-	Summary     store.HistorySummary `json:"summary"`
-	Action      string               `json:"action"`
-	Backup      *store.ExportReceipt `json:"backup,omitempty"`
+	Environment  string               `json:"environment"`
+	Policy       store.Retention      `json:"policy"`
+	PolicySource historySources       `json:"policy_source"`
+	Summary      store.HistorySummary `json:"summary"`
+	Action       string               `json:"action"`
+	Backup       *store.ExportReceipt `json:"backup,omitempty"`
 }
 
 func historyCommand() *cobra.Command {
@@ -39,7 +36,6 @@ func historyCommand() *cobra.Command {
 		{"rehearse", "在私有副本上轮替、校验并演练恢复，保留原始备份"},
 		{"prune", "预览或在已切换全部写入端的环境轮替普通批次"},
 	} {
-		policy := defaultRetention()
 		var h store.Hold
 		var backup, digest string
 		var dryRun, apply, migrated, reviewed bool
@@ -51,8 +47,7 @@ func historyCommand() *cobra.Command {
 			flags.StringVar(&h.Kind, "kind", "", "引用类型，例如 report、plan 或 job")
 			flags.StringVar(&h.Owner, "owner", "", "引用工件 ID")
 		} else if entry.action != "verify" {
-			flags.IntVar(&policy.FullDays, "full-days", 7, "保留全部批次的天数")
-			flags.IntVar(&policy.DailyDays, "daily-days", 30, "每日有效证据的总保留天数")
+			historyFlags(cmd)
 		}
 		if entry.action == "prune" || entry.action == "rehearse" {
 			flags.StringVar(&backup, "backup", "", "保存本次轮替前私有备份的新文件")
@@ -67,7 +62,7 @@ func historyCommand() *cobra.Command {
 		cmd.RunE = func(c *cobra.Command, _ []string) error {
 			ctx := c.Context()
 			explicit, _ := c.Flags().GetString("environment")
-			_, name, path, err := database(ctx, explicit)
+			name, path, policy, err := resolveHistory(ctx, explicit, c)
 			if err != nil {
 				return err
 			}
@@ -95,13 +90,16 @@ func renderHistory(c *cobra.Command, out historyResult) error {
 	if machine(c) {
 		return ncli.WriteCommandResult(c, out, nil)
 	}
+	if _, err := fmt.Fprintf(c.OutOrStdout(), "完整保留 %d 天（%s），按日保留至第 %d 天（%s）\n", out.Policy.FullDays, out.PolicySource.FullDays, out.Policy.DailyDays, out.PolicySource.DailyDays); err != nil {
+		return err
+	}
 	s := out.Summary
 	_, err := fmt.Fprintf(c.OutOrStdout(), "%s  %s  批次 %d  引用保护 %d  候选 %d  正文 %d B  移除 %d\n摘要 %s\n", out.Environment, out.Action, s.Collections, s.Held, s.Candidates, s.Reclaimable, s.Removed, s.Digest)
 	return err
 }
 
-func manageHistory(ctx context.Context, path, name, action string, p store.Retention, h store.Hold, backup string, expected evidence.Digest, now time.Time) (historyResult, error) {
-	out := historyResult{Environment: name, Policy: p, Action: action}
+func manageHistory(ctx context.Context, path, name, action string, p historyPolicy, h store.Hold, backup string, expected evidence.Digest, now time.Time) (historyResult, error) {
+	out := historyResult{Environment: name, Policy: p.Retention, PolicySource: p.source, Action: action}
 	if p.FullDays < 1 || p.DailyDays < p.FullDays || p.DailyDays > 36500 {
 		return out, ncli.ErrUsage
 	}
@@ -129,7 +127,7 @@ func manageHistory(ctx context.Context, path, name, action string, p store.Reten
 		return out, ncli.ErrUsage
 	}
 	var err error
-	out.Summary, err = store.PreviewHistory(ctx, path, name, p, now)
+	out.Summary, err = store.PreviewHistory(ctx, path, name, p.Retention, now)
 	if err != nil || action != "prune" && action != "rehearse" {
 		return out, err
 	}
@@ -148,10 +146,10 @@ func manageHistory(ctx context.Context, path, name, action string, p store.Reten
 	}
 	out.Backup = &receipt
 	if action == "prune" {
-		out.Summary, err = store.PruneHistory(ctx, path, name, backup, p, now, out.Summary.Digest)
+		out.Summary, err = store.PruneHistory(ctx, path, name, backup, p.Retention, now, out.Summary.Digest)
 		return out, err
 	}
-	return rehearseHistory(ctx, backup, name, p, now, out)
+	return rehearseHistory(ctx, backup, name, p.Retention, now, out)
 }
 
 func rehearseHistory(ctx context.Context, backup, name string, p store.Retention, now time.Time, out historyResult) (historyResult, error) {
@@ -195,11 +193,11 @@ func historyOperation() operator.Operation {
 			if operator.DeviceAuthorization(ctx) != nil {
 				return nil, operator.ErrDenied
 			}
-			_, name, path, err := database(ctx, property(in, "environment"))
+			name, path, policy, err := resolveHistory(ctx, property(in, "environment"), nil)
 			if err != nil {
 				return nil, err
 			}
-			out, err := manageHistory(ctx, path, name, "status", defaultRetention(), store.Hold{}, "", "", time.Now())
+			out, err := manageHistory(ctx, path, name, "status", policy, store.Hold{}, "", "", time.Now())
 			if err != nil {
 				return nil, err
 			}

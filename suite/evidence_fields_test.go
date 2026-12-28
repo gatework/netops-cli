@@ -1,6 +1,8 @@
 package suite
 
 import (
+	"bytes"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -68,5 +70,47 @@ func TestEvidenceAssistantScopes(t *testing.T) {
 				t.Fatal("wrong baseline collection or execution scope")
 			}
 		})
+	}
+}
+
+func TestEvidenceCommandRoundTrip(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		id     string
+		fields input
+	}{
+		{"swtele.refresh", input{"environment": "lab", "select": []string{"id=a", "id=b"}, "exclude": []string{"site=lab"}, "dimension": []string{"cpu", "memory"}}},
+		{"swtele.current", input{"environment": "lab", "device_key": "leaf", "dimension": []string{"cpu", "memory"}, "revision": strings.Repeat("f", 64), "offset": 2}},
+	} {
+		op, err := lookup(followUpOperations(), tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := operator.NextAction(op, tc.fields)
+		if err != nil {
+			t.Fatal(tc.id, err)
+		}
+		argv := a["cli"].([]string)
+		cmd := evidenceCommand()
+		cmd.Flags().String("environment", "", "")
+		cmd.Flags().Bool("json", false, "")
+		if err := cmd.ParseFlags(argv[2:]); err != nil {
+			t.Fatal(argv, err)
+		}
+		fields, err := evidenceArguments(cmd.Flags())
+		if err != nil || !reflect.DeepEqual(fields, tc.fields) || !slices.Equal(cmd.Flags().Args(), []string{tc.id}) {
+			t.Fatal(argv, fields, err)
+		}
+	}
+}
+
+func TestEvidenceContinuationHint(t *testing.T) {
+	t.Parallel()
+	c := evidenceCommand()
+	var out bytes.Buffer
+	c.SetOut(&out)
+	rev := strings.Repeat("a", 64)
+	if err := renderEvidence(c, input{"operation": "swtele.current", "result": input{"next_offset": 2, "revision": rev}}); err != nil || !strings.Contains(out.String(), "--offset 2 --revision "+rev) {
+		t.Fatal(out.String(), err)
 	}
 }
