@@ -1,5 +1,21 @@
 # netops-cli
 
+## 首次配置与定时采集
+
+`netops settings defaults --templates` 显示所有起步模板。显式执行 `netops settings init --environment prd` 写入带注释的项目设置、环境设置、清单、模块参考文件和仅含注释的设备凭据文件。已有文件保留。编辑清单、配置可信主机及私有凭据后，执行 `netops settings validate --all-environments`。
+
+默认查询离线。快速指标和终端定位复用 30 分钟，其他运行态 120 分钟，配置 48 小时。项目计划默认关闭，使用独立的同档周期。预览只需在 `environment.yml` 的 `collect.modules.swtele` 下添加 `schedule: {enabled: true, select: [site=lab]}`。
+
+```sh
+netops schedule plan --json
+netops schedule status --job swtele.fast --json
+# 按需在 gatework.yml 设置 schedule.enabled 为 true，核对设备范围后选一种方式执行。
+netops schedule run --once --job swtele.fast
+netops schedule run
+```
+
+前台循环等到下个 UTC 时隙才运行，Ctrl-C 退出。环境内同一时刻只允许一个调度进程，变更任务配置后须重启。普通查询、设备变更、历史回收与定时采集单独授权。
+
 ## 离线运行检查
 
 一条命令只回答一个问题。设备键限定环境内的一台设备。查询时间同步时无需端口。时钟和认证沿用下文的固定批次或 `--current` 互斥选项。上联要求显式的前后两批 SWTele 数据。
@@ -59,7 +75,7 @@ netops evidence baseline.finding.recheck --report audit --device-key "$KEY" --fi
 
 ## 迁移到 NetOps v2
 
-布局 v3 将配置和运行数据收在 `~/.gatework`。可设置 `GATEWORK_HOME` 整体搬迁。首次运行 `netops settings init --environment lab`。已有旧配置时先运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run`，旧库只用原工具查看。常用命令保留人读输出，`--json` 使用 `gatework.operation.v2`。单独保存启动配置须先用 `change --plan --kind save --snapshot ID` 生成计划，再由人工确认。见[运维说明](docs/netops-cli.md)。
+布局 v4 将配置和运行数据收在 `~/.gatework`。可设置 `GATEWORK_HOME` 整体搬迁。首次运行 `netops settings init --environment lab`。已有旧配置时先运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run`，旧库只用原工具查看。常用命令保留人读输出，`--json` 使用 `gatework.operation.v2`。单独保存启动配置须先用 `change --plan --kind save --snapshot ID` 生成计划，再由人工确认。见[运维说明](docs/netops-cli.md)。
 
 ## 常用查询
 
@@ -122,7 +138,11 @@ netops evidence wireless.reproject --environment lab --collection-id ID --device
 
 ### 默认资源上限和可选总期限
 
-例如 `GATEWORK_SERVICE_LIMITS=1 netops evidence fabric.refresh --environment lab --select id=leaf-a`。命令和嵌套操作共用 5 分钟时限、总计 16 个连接、每地址 2 个连接。采集原文每地址 128 MiB、单次请求 256 MiB，操作注册表的编码结果累计 32 MiB。直接向终端写出的普通 CLI 文本不经过注册表。普通 CLI 同样使用上述连接和字节限额。`GATEWORK_SERVICE_LIMITS=1` 额外启用 5 分钟总期限。
+例如 `GATEWORK_SERVICE_LIMITS=1 netops evidence fabric.refresh --environment lab --select id=leaf-a`。命令和嵌套操作共用 5 分钟时限、总计 16 个连接、每地址 2 个连接。采集原文每地址 128 MiB、单次请求 256 MiB，操作注册表的编码结果累计 32 MiB。直接向终端写出的普通 CLI 文本不经过注册表。普通 CLI 默认使用相同的连接和字节限额，设置 `GATEWORK_SERVICE_LIMITS=1` 额外启用 5 分钟总期限。
+
+前台只读采集通过 `netops settings show --effective --json` 查看各模块额度。根配置的 `collect.parallel` 默认 50，环境的 `collect.max_parallel` 控制同机同环境合计。环境文件的 `collect.modules.<模块>.parallel` 是模块默认值。显式 `--parallel` 仅调整当前调用，服务、宿主和目标数量继续约束实际并发。使用 `netops jobs list --json` 查看队列、登录和回显计数。
+
+可通过 `netops swtele collect --all --native-only --kind runtime --dry-run --json` 预览采集。独立工具和领域子命令共用 Go 入口。对于通用设备，`netops collect --select 192.0.2.1 --kind both --command 'show version' --dry-run --json` 同时预览运行配置与只读命令。只在批准的设备范围内执行。
 
 ## 固定批次诊断
 
@@ -138,7 +158,7 @@ netops compare wireless W1 W2 --environment lab
 
 诊断分别给出关联、授权 VLAN、交换机接入、配置基线和可选的转发分支。无线与有线衔接需要唯一终端、同一 MAC 和 VLAN、可验证 AP 邻居以及 5 分钟内的观测。授权会话必须有独立回执。基线只关联同一设备和匹配接口的 NAC、AAA 规则。存在转发表项不能证明实际报文已送达。
 
-`result.steps` 的 `basis` 区分观测、推断和缺失，`result.gaps` 保留未核实事项，`evidence` 指向原始批次和观测。退出码 0 表示没有已知问题或缺口，1 表示证据不足或运行失败，2 表示参数错误，3 表示发现问题。已有问题时仍须查看缺口。运行观测时效取环境 `runtime_ttl`，基线配置取 `config_ttl`。未指定 `runtime_ttl` 时沿用 `config_ttl`，后者默认为 24 小时。
+`result.steps` 的 `basis` 区分观测、推断和缺失，`result.gaps` 保留未核实事项，`evidence` 指向原始批次和观测。退出码 0 表示没有已知问题或缺口，1 表示证据不足或运行失败，2 表示参数错误，3 表示发现问题。已有问题时仍须查看缺口。运行观测时效取环境 `freshness.runtime`，基线配置取 `freshness.running_config`。终端定位取 `fast` 与 `runtime` 的较短值，配置默认 48 小时。
 
 仅显式 `--collect` 才会在指定设备范围内调用需要补证的模块。须提供 `--select`，或显式提供 `--all` 覆盖 IPv4 和 IPv6 管理地址。二者互斥，均可附加 `--exclude`。补采强制请求新观测。SWTele 使用 `--native-only` 避免再次调起外部生产者。模块间可能读取同一台设备。不能同时固定批次和补采。产生补采时，JSON 同时提供 `previous_result` 和新的 `result`，原批次仍可重放。失败会记录 `collection_failed`，不会代入上次成功的 ID。
 
@@ -167,3 +187,17 @@ make build
 
 共享清单和连接设置放在 `~/.gatework/environments/operator-network/config/environment.yml`。运行 `netops settings paths --purpose changes --json` 可横向核对各模块的变更目录。配置、命令与迁移方式见
 [CLI 使用说明](docs/netops-cli.md)。
+
+### 工单限时采样
+
+普通读取保持离线。常规采集按项目和模块的独立开关运行，起步窗口为 30 分钟、120 分钟、48 小时。Fabric 风险恢复需要 15 分钟内的证据，无线漫游默认最多间隔 10 分钟。已有观测不足时，持有人工采集权限的操作员可以在前台启动一次专项采样。
+
+```bash
+netops schedule sample plan --environment lab --module swtele --ticket INC-001 --device sw01
+netops schedule sample run --environment lab --module swtele --ticket INC-001 --device sw01 --confirm "$digest"
+netops schedule sample status --environment lab --id "$run_id"
+```
+
+先检查预览给出的完整命令。运行时使用同一组参数及完整摘要。设备取自静态清单，重复传入 --device 指定 1 至 4 个不同 ID。SWTele 仅读接口、计数、速率和光模块，Wireless 读取关联、认证和 AP，Fabric 读取 vPC、接口和聚合成员。Fabric 每轮还需读取运行配置，启动时必须另加 --allow-running-config。
+
+工单独立于常规定时开关。在第 0、5、10 分钟采样，第 15 分钟退出。启动后标准错误输出回执查询命令。Ctrl-C 可提前结束，进程重启不续跑。沿用环境并发、发布锁和失败退避。迟到一分钟的轮次跳过，不追补。范围或连接配置变化后重新预览。只有当同一新批次覆盖所有目标和所需维度，来源为本轮实采，才计为成功。采样结果不等于故障恢复。不要把 incomplete、missed、busy 或缺失的批次当成正常证据。回执按环境保存在 data/jobs/netops/samples，各文件最多三轮。MCP 仅提供只读的 netops.schedule.sample.status，不托管启动或中断。

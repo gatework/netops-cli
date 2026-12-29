@@ -65,7 +65,7 @@ func TestManagedNoSettingsPreservesCredentialSources(t *testing.T) {
 		{"env_file: ../secrets/env.env\n", "", "env"},
 		{"env_file: ../secrets/env.env\n", filepath.Join(m.Secrets(), "flag.env"), "flag"},
 	} {
-		write(filepath.Join(m.Config(), "environment.yml"), profileTemplate+tc.profile)
+		write(filepath.Join(m.Config(), "environment.yml"), starterProfile()+tc.profile)
 		o := options{method: "cli", policy: "strict", noSettings: true, envFile: tc.flag}
 		s, load, _, err := r.prepareCommand(t.Context(), "backup", "", &o)
 		if err != nil || s.profile == nil || s.Environment != "lab" {

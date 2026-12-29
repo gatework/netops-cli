@@ -52,15 +52,17 @@ func TestHistoryPolicyAllEntrypoints(t *testing.T) {
 		return out.Result
 	}
 	status := run(nil, "status")
-	if status.Policy.FullDays != 12 || status.Policy.DailyDays != 36 || status.PolicySource != (historySources{"environment", "environment"}) || status.Summary.Collections != 2 {
+	if status.Policy.FullDays != 12 || status.Policy.DailyDays != 36 || status.PolicySource != (historySources{"default", "environment", "environment"}) || status.Summary.Collections != 2 {
 		t.Fatal(status)
 	}
 	doc, err := historyOperation().Invoke(t.Context(), input{"environment": "lab"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := doc["result"].(historyStatusV1); got.Summary.Digest != status.Summary.Digest || got.PolicySource != status.PolicySource || got.Policy.FullDays != 12 {
+		t.Fatalf("operator and CLI status differ: %+v", got)
+	}
 	for _, got := range []historyResult{
-		doc["result"].(historyResult),
 		run(nil, "maintain", "--once", "--references-verified", "--writers-migrated"),
 		run(nil, "prune", "--dry-run"),
 		run(nil, "verify"),
@@ -71,7 +73,7 @@ func TestHistoryPolicyAllEntrypoints(t *testing.T) {
 		}
 	}
 	override := run(nil, "status", "--full-days", "7")
-	if override.PolicySource != (historySources{"flag", "environment"}) || override.Policy.FullDays != 7 || override.Policy.DailyDays != 36 || override.Summary.Digest == status.Summary.Digest {
+	if override.PolicySource != (historySources{"default", "flag", "environment"}) || override.Policy.FullDays != 7 || override.Policy.DailyDays != 36 || override.Summary.Digest == status.Summary.Digest {
 		t.Fatal(override)
 	}
 	run(ncli.ErrUsage, "status", "--full-days", "0")

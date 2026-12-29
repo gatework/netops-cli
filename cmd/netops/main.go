@@ -11,11 +11,19 @@ import (
 )
 
 func main() {
-	app := netops.Runtime{Extend: suite.Register}
+	args := os.Args[1:]
+	if ncli.DiscoveryRequest(args) {
+		os.Exit(ncli.Discover(context.Background(), discoveryTree(), args, os.Stdout, os.Stderr))
+	}
+	if run, tail := route(args); run != nil {
+		os.Exit(run(tail))
+	}
+	app := netops.Runtime{Extend: registerCommands}
 	// This read-only build inspection must also work before initialization
 	// and when the installation being diagnosed has a broken profile.
-	if ncli.ProcessOptions(app.Commands, os.Args[1:]).Command == "suite.status" {
-		os.Exit(app.Run(context.Background(), os.Args[1:]))
+	command := ncli.ProcessOptions(app.Commands, args).Command
+	if command == "suite.status" || command == "describe" {
+		os.Exit(app.Run(context.Background(), args))
 	}
 	os.Exit(ncli.RunAppProcess("netops", app.Commands, nil, func(ctx context.Context) int {
 		var limits suite.ServiceLimits
@@ -26,6 +34,9 @@ func main() {
 			}
 			defer cancel()
 			ctx = limited
+		} else if command == "collect" {
+			// Resolve worker count and read-only admission before binding the pool.
+			app.ForegroundCollection = true
 		} else {
 			limited, err := limits.Local(ctx)
 			if err != nil {
@@ -33,6 +44,6 @@ func main() {
 			}
 			ctx = limited
 		}
-		return app.Run(ctx, os.Args[1:])
+		return app.Run(ctx, args)
 	}))
 }

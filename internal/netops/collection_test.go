@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/store/archive"
 	"github.com/gatework/netops/v2/store/snapshot"
 )
@@ -133,6 +134,64 @@ func TestIndependentOldAndCurrentStoresArePreserved(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join(dir, "existing"))
 		if err != nil || string(data) != dir {
 			t.Fatal("existing data changed", err)
+		}
+	}
+}
+
+func TestCombinedCollectionAndPreview(t *testing.T) {
+	t.Parallel()
+	d := &fakeDialer{s: &fakeSession{text: "hostname sw1\n"}}
+	r, out, diagnostics := testRuntime(t, d)
+	r.Environ = map[string]string{"GATEWORK_HOME": filepath.Join(t.TempDir(), "new"), "GATEWORK_ENVIRONMENT": "prd"}
+	commandJSON(t, r, 0, "settings", "init")
+	args := []string{"collect", "--kind", "both", "--command", "show version", "--select", "192.0.2.1"}
+	plan := commandJSON(t, r, 0, append(args, "--dry-run")...)
+	if d.opened != 0 || !strings.Contains(plan, `"effective":1`) || !strings.Contains(plan, `"requested":50`) {
+		t.Fatal(plan, d.opened)
+	}
+	if code := r.Run(t.Context(), append(args, "--json")); code != 0 {
+		t.Fatalf("exit %d %s %s", code, diagnostics, out)
+	}
+	if d.opened != 2 || !strings.Contains(out.String(), `"collections":`) || !strings.Contains(out.String(), `"job_id":`) {
+		t.Fatal(out.String(), d.opened)
+	}
+}
+
+func TestRejectMixedReadPlanBeforeCollection(t *testing.T) {
+	t.Parallel()
+	ds := []device.Device{{ID: "one", Platform: "cisco_nxos"}, {ID: "two", Platform: "not-a-driver"}, {ID: "three", Platform: "not-a-driver"}}
+	var out runResult
+	for _, d := range ds {
+		out.Targets = append(out.Targets, target{Device: d, Status: "ready"})
+	}
+	admitted, err := admitCommands("exec", ds, map[string][]string{"": {"show version"}}, &out)
+	if err == nil || len(admitted) > 0 || out.Reason != "command_rejected" || out.Targets[0].Status != "not_started" {
+		t.Fatalf("unexpected disposition: %+v %v", out, err)
+	}
+	for _, row := range out.Targets[1:] {
+		if row.Status != "rejected" || row.Reason != "unsupported_platform" {
+			t.Fatalf("missing platform rejection: %+v", row)
+		}
+	}
+}
+
+func TestAcquisitionAdmission(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		group, action     string
+		acquire, admitted bool
+	}{
+		{"backup", "tftp", false, true},
+		{"backup", "remote", false, true},
+		{"backup", "run", false, true},
+		{"backup", "plan", false, false},
+		{"exec", "plan", false, false},
+		{"topology", "discover", true, true},
+		{"topology", "discover", false, false},
+		{"inventory", "list", false, false},
+	} {
+		if got := (options{acquire: tc.acquire}).needsAdmission(tc.group, tc.action); got != tc.admitted {
+			t.Errorf("%+v got admission=%v", tc, got)
 		}
 	}
 }

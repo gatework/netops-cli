@@ -107,6 +107,12 @@ func TestLayoutInitPreservesYAMLNullName(t *testing.T) {
 func TestLayoutRejectsFileInPlaceOfSecretsDirectory(t *testing.T) {
 	r := managedRuntime(t, filepath.Join(t.TempDir(), "root"))
 	commandJSON(t, r, 0, "settings", "init")
+	if err := os.Remove(filepath.Join(r.env().Paths("").Secrets(), "devices.env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(r.env().Paths("").Secrets()); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(r.env().Paths("").Secrets(), []byte("invalid"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -129,9 +135,13 @@ func TestLayoutDiagnosticsCheckInstalledSettings(t *testing.T) {
 			t.Fatal(result)
 		}
 	}
-	if result := commandJSON(t, r, 0, "settings", "show"); !strings.Contains(result, `"parallel":3`) {
-		t.Fatal("lost invocation override", result)
+	commandJSON(t, r, 2, "settings", "show")
+	if err := os.WriteFile(file, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	commandJSON(t, r, 2, "settings", "show")
+	delete(r.Environ, "NETOPS_PARALLEL")
+	commandJSON(t, r, 0, "settings", "show")
 }
 
 func TestLayoutMigrationReadOnly(t *testing.T) {
@@ -167,7 +177,15 @@ func TestLayoutImportAndOverrides(t *testing.T) {
 	r := managedRuntime(t, root)
 	commandJSON(t, r, 0, "settings", "init")
 	src := filepath.Join(t.TempDir(), "source.yml")
+	if err := os.WriteFile(src, []byte("parallel: 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commandJSON(t, r, 2, "settings", "import", src, "--replace")
 	if err := os.WriteFile(src, []byte("parallel: 7\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commandJSON(t, r, 0, "settings", "import", src, "--replace")
+	if err := os.WriteFile(src, []byte("tftp: {vrf: test_vrf}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	commandJSON(t, r, 0, "settings", "import", src, "--replace")
@@ -175,7 +193,7 @@ func TestLayoutImportAndOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := commandJSON(t, r, 0, "settings", "show")
-	if !strings.Contains(out, `"parallel":7`) {
+	if !strings.Contains(out, "test_vrf") {
 		t.Fatal(out)
 	}
 	if err := os.WriteFile(r.env().ConfigPath(), []byte("directory: /tmp/legacy\n"), 0600); err != nil {

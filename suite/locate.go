@@ -92,9 +92,12 @@ func locate(ctx context.Context, in input) (input, error) {
 		return nil, err
 	}
 	if q.collection == "" {
-		ttl := 24 * time.Hour
+		ttl := bootstrap.DefaultFastTTL
 		if profile != nil {
 			ttl = profile.RuntimeTTL
+			if profile.Paths.Dir != "" {
+				ttl = profile.FastAge()
+			}
 		}
 		q.cutoff = doc.generated.Add(-ttl)
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)

@@ -26,6 +26,9 @@ func historySchedule() *cobra.Command {
 	f.BoolVar(&once, "once", false, "立即执行一次后退出，可用于系统定时器")
 	f.BoolVar(&migrated, "writers-migrated", false, "已完成副本恢复演练及全部写入端切换")
 	f.BoolVar(&reviewed, "references-verified", false, "已登记外部工件、正式报告和任务引用")
+	for _, name := range []string{"writers-migrated", "references-verified"} {
+		ncli.SetFlagContract(c.Flag(name), ncli.FlagContract{Required: true})
+	}
 	historyFlags(c)
 	ncli.SetResultSchema(c, "netops.history.maintain.v1")
 	c.RunE = func(c *cobra.Command, _ []string) error {
@@ -57,11 +60,15 @@ func historySchedule() *cobra.Command {
 			if err != nil {
 				return "", err
 			}
-			if current != name || target != path || policy.source != p.source || policy.FullDays != p.FullDays || policy.DailyDays != p.DailyDays {
+			if current != name || target != path || policy.source != p.source || policy.ConfigVersions != p.ConfigVersions || policy.FullDays != p.FullDays || policy.DailyDays != p.DailyDays {
 				return "", errors.New("history: environment or retention changed, preview and restart maintenance")
 			}
 			r, err := rotateHistory(ctx, path, name, policy, time.Now().UTC())
-			return fmt.Sprintf("%s removed=%d", name, r.Summary.Removed), err
+			message := fmt.Sprintf("%s removed=%d", name, r.Summary.Removed)
+			if report := r.Summary.CapacityReport; report != nil && report.AfterIssue != "" {
+				message += fmt.Sprintf(" capacity_issue=%s", report.AfterIssue)
+			}
+			return message, err
 		}}
 		scheduler, err := job.NewScheduler([]job.Job{task}, job.Options{Logger: slog.New(slog.NewJSONHandler(c.ErrOrStderr(), nil)), Source: "netops"})
 		if err != nil {
@@ -77,7 +84,7 @@ func historySchedule() *cobra.Command {
 // Never remove the operator's rehearsal or explicit prune exports.
 func rotateHistory(ctx context.Context, path, name string, p historyPolicy, now time.Time) (historyResult, error) {
 	var zero historyResult
-	if _, err := os.Stat(path); err != nil {
+	if err := store.CheckHistoryWriter(ctx, path, name); err != nil {
 		return zero, err
 	}
 	dir := filepath.Join(filepath.Dir(path), ".retention", name)
@@ -114,6 +121,11 @@ func rotateHistory(ctx context.Context, path, name string, p historyPolicy, now 
 			return out, err
 		}
 		out.Backup.File = saved
+		// Under maintenance.lock the verified stage has replaced the previous
+		// slot. The sample taken immediately after commit included both.
+		if report := out.Summary.CapacityReport; report != nil && report.SourceAfter != nil {
+			report.SourceAfter.BackupBytes = report.Backup.DatabaseBytes
+		}
 		err = disk.SyncDir(dir)
 	}
 	return out, err

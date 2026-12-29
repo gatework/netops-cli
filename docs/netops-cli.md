@@ -80,7 +80,7 @@ netops path 192.0.2.20 198.51.100.8 --environment lab --json \
 ```yaml
 inventory: lab-devices.yml
 env_file: ../secrets/devices.env
-runtime_ttl: 2h
+freshness: {runtime: 2h}
 ```
 
 环境数据库位于 `environments/lab/data/environment.sqlite`。公开导出的 SQLite 文件含 `v1_*` 视图，可用于 SQL 查询。原始会话、命令和设备输出仅随明确指定的私有备份导出。单条原文导出使用观测 ID 并校验 SHA-256。导出目的文件必须是新文件。
@@ -95,7 +95,7 @@ netops export --environment default --private -o private-backup.sqlite
 
 操作 `netops.path` 的结果版本为 2。 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
 
-布局 v3 使用新目录，停止旧版写入后预览旧配置，归档旧根，初始化新根。历史只用原工具只读查看，缓存全部重建。运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run --json` 可检查文件去向、字段调整及冲突，命令不会安装配置或读取凭据内容。
+布局 v4 使用新目录，停止旧版写入后预览旧配置，归档旧根，初始化新根。历史只用原工具只读查看，缓存全部重建。运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run --json` 可检查文件去向、字段调整及冲突，命令不会安装配置或读取凭据内容。
 
 共享库用设备 ID、管理地址、平台和逻辑视图识别设备。Fabric 与 Wireless 的环境离线读优先回放库中对应设备的采集。Baseline 和 Firemon 的离线配置读取会比较环境库与旧配置归档的观测时间，选取较新的已验证配置。显式指定的快照或批次按其原有身份回放。
 
@@ -116,7 +116,7 @@ bin/netops collect --select site=hq --parallel 16
 bin/netops collect --select 192.0.2.10 --command 'show version'
 bin/netops backup plan --all --json
 bin/netops collect --all
-bin/netops collect --command 'show version' --platform cisco_ios
+bin/netops collect --select 192.0.2.10 --command 'show version'
 bin/netops cache import ./captures --environment lab
 bin/netops cache status --environment lab
 bin/netops snapshot list --environment lab
@@ -142,8 +142,7 @@ bin/netops cache status --exclude 'site=hq role=lab'
 
 `hostname=`、`vendor=`、`model=` 支持大小写无关的精确值和通配符。裸名称支持子串或通配符。管理地址可用 IP、CIDR 或首尾地址范围。离线筛选使用批次清单或采集回执中的设备身份。缺少型号、厂商等信息时，可用 `--inventory` 为拓扑快照提供真实设备身份。清单专用参数 `--hosts`、`--exclude-hosts`、`--name/--exclude-name`、`--model/--exclude-model`、`--vendor/--exclude-vendor`、`--platform` 可进一步缩小范围。
 
-`--sample` 是每平台数量，`--all` 取消抽样。默认并发 4，普通备份不抽样；TFTP
-默认每平台 5 台。`--parallel` 上限为 netops 的 500。
+托管环境的 `collect` 使用 `--select` 或 `--all`，不接受 `--sample`。并发请求范围为 1 到 500，根默认 50。使用 `settings show --effective --json` 查看各模块额度、超时与时效。前台查询默认读取已有证据。使用 `--dry-run` 确认目标和维度后再采集。
 
 `collect --command` 和 `collect --commands-file` 采集运行态回显，全部目标平台的命令必须
 通过驱动只读判断才会打开会话。`change --plan --kind deploy` 必须提供 `--script` 或
@@ -154,6 +153,8 @@ bin/netops cache status --exclude 'site=hq role=lab'
 脚本下发始终关闭持久会话录像。凭据与敏感命令不进入诊断或报告。
 
 `inventory list --offline` 读取环境清单或本地清单缓存。`inventory list --live` 刷新 Netdisco 来源。
+`collect --kind both` 分别判断运行命令和配置的新鲜度。预览中 `max_age_by_dimension.commands` 和 `max_age_by_dimension.configuration` 列出各自上限，`max_age` 保留两者较短值。自动复用模式下，失败连接按环境、模块和设备退避，默认 2 分钟。跳过连接不延长窗口，显式 `--max-age 0` 可强制采集。普通查询保持离线。
+
 `collect --command … --max-age` 只复用同一设备 ID、管理地址、平台和视图的运行态证据。
 `backup export` 与 `backup diff` 核对备份用途、原文字节数和摘要，跨批次比较时还核对设备身份与视图。
 
@@ -194,7 +195,7 @@ netops change --show "$PLAN_ID" --environment lab --json
 凭据文件须为 0600。静态清单查询、使用静态清单的 `backup plan`（CLI 方式）、采集状态与公开配置预检只读取公开设置。
 使用 Netdisco 缓存时，按来源、账号及可见范围配置独立的 `netdisco.cache_namespace` 或 `ND_CACHE_NAMESPACE`。`prefer` 的 `fallback_max_age` 只用于允许历史回退的读取。401、403、坏页、取消不会回退。过期清单仅供历史展示。刷新发现空数组会保留合法空集。实时采集不使用历史结果代替本轮数据。会话录像默认关闭，在凭据文件中设置 `EXPECT_RECORD=on` 可为支持录像的采集显式开启。
 
-普通校验报告 `scope=selected`、当前环境和环境文件。在 v3 根下，`settings validate --all-environments` 返回 `scope=managed`，逐个检查环境设置、设备清单和已安装的各业务模块公开配置。它与 `settings doctor` 均检查落盘配置，忽略 `NETOPS_PARALLEL` 等临时业务覆盖参数。每个模块使用自己的文档校验器，MCP 只检查清单、端点格式及路径边界。检查不会读取服务令牌或建立设备会话。业务联通性与授权另行验证。
+普通校验报告 `scope=selected`、当前环境和环境文件。在 v4 根下，`settings validate --all-environments` 返回 `scope=managed`，逐个检查环境设置、设备清单和已安装的各业务模块公开配置。它与 `settings doctor` 均检查落盘配置，忽略 `NETOPS_PARALLEL` 等临时业务覆盖参数。每个模块使用自己的文档校验器，MCP 只检查清单、端点格式及路径边界。检查不会读取服务令牌或建立设备会话。业务联通性与授权另行验证。
 
 `settings paths --transfer --environment lab --json` 枚举环境公开配置及工件等应保留的路径，按源根计算相对位置。先停止所有写入，核对未决执行和租约，对每个 SQLite 库完成完整性检查与 WAL 检查点。凭据和服务安全数据库分开交付。维护窗口内完成恢复与抽查，避免两份副本同时执行变更。旧版配置只用 `settings migrate --from-config DIR --dry-run` 预览，遇到符号链接需人工核实。
 
@@ -221,20 +222,20 @@ NETOPS_ARCHIVE_IDENTITY_FILE=...
 NETOPS_REMOTE_PASSWORD=...
 ```
 
-`NETOPS_<平台键>_*` 逐字段覆盖 `NETOPS_DEVICE_*`。公开环境变量包括
-`NETOPS_DIRECTORY`、`NETOPS_INVENTORY`、`NETOPS_PROTOCOL`、`NETOPS_TIMEOUT`（如 2m）、`NETOPS_LOGIN_TIMEOUT`、
-`NETOPS_PARALLEL`、`NETOPS_HOST_KEY_POLICY`、`NETOPS_KNOWN_HOSTS`、`NETOPS_JUMP_HOST`、
-`NETOPS_TFTP_SERVER`、`NETOPS_TFTP_ROOT`、`ND_URL`、`ND_CACHE_MODE`。
+`NETOPS_<平台键>_*` 逐字段覆盖 `NETOPS_DEVICE_*`。托管环境在根文件配置 `collect.parallel`、`collect.device_timeout`、`ssh.login_timeout` 和 `ssh.command_timeout`。原 `NETOPS_PARALLEL`、`NETOPS_TIMEOUT`、`NETOPS_LOGIN_TIMEOUT` 已停用。可在环境文件覆盖公共默认。
 其余 Netdisco 参数使用 `netdisco` YAML 节，直接采用 netops 的配置字段。
 
 静态清单示例：
 
 ```yaml
-# netops.yml
+# environments/lab/config/environment.yml
 inventory: devices.yml
-parallel: 4
+collect:
+  max_parallel: 50
+  modules:
+    fabric: {parallel: 20}
+    wireless: {parallel: 10}
 ssh:
-  protocol: ssh
   host_key_policy: strict
   connect_retries: 1
 ```
@@ -247,7 +248,7 @@ devices:
   - {name: sw1, mgmt: 192.0.2.1, role: access}
 ```
 
-SSH 默认为 strict。未指定主机密钥文件时，托管模式使用当前环境的 `config/known_hosts`，包括没有环境配置文件的独立 default 环境。首次连接需预先准备该文件或显式选择 `accept-new`。
+SSH 默认为 strict。未指定主机密钥文件时，托管模式使用当前环境的 `config/known_hosts`。采集要求所选环境具有 environment.yml。首次连接需预先准备该文件或显式选择 `accept-new`。
 受管入口拒绝 `replace`。旧算法仅可在配置中显式开启。
 仅认证前连接失败可重试，每个登录密码只发送一次。跳板机通过显式 jump_host 配置，
 不解释系统 ssh 配置或 ProxyCommand。
@@ -256,7 +257,7 @@ SSH 默认为 strict。未指定主机密钥文件时，托管模式使用当前
 
 `collect`、普通 CLI 备份和只读回显采集在 stderr 显示完成数、成功、失败、进行中数量和耗时。备份中已跳过和待核实的设备分别计数。成功时 stdout 打印一次采集目录；部分失败时显示逐设备报告路径。`--details` 展开逐设备结果。
 `collect --details` 的交互终端面板还会列出登录、采集及落盘阶段、并发和耗时最长的设备；重定向时显示逐设备进度。
-`--quiet` 隐藏进度，结果及报告路径仍写 stdout。`--format json` 与 `--json` 选择相同的结果格式。自动化可用 `netops --json --quiet collect`，这两个选项也支持写在子命令之后。
+`--quiet` 隐藏进度，结果及报告路径仍写 stdout。`--format json` 与 `--json` 选择相同的结果格式。自动化可用 `netops --json --quiet collect --select site=hq`，这两个选项也支持写在子命令之后。
 机器输出使用 `schema=gatework.operation.v2`，一次写一份 JSON。先核对 `operation`、`result_version` 和 `request_id`，再读 `status`、`result`、`issues`、`evidence` 和 `next_actions`。领域生命周期另看 `state`。批次 report.json 是持久化记录，结构独立于终端输出。
 成功退出 0，部分成功、失败或拒绝退出 1，参数错误退出 2，检查发现问题退出 3，待复核或需人工处理退出 4，中断退出 130。可能已发出设备命令时优先退出 4，按原执行 ID 复核。
 每个目标都有状态、稳定 failure.Code 与原因；没有把设备回显作为错误文本。

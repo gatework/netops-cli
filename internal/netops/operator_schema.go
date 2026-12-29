@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gatework/netops/v2/bootstrap"
 	settingscli "github.com/gatework/netops/v2/cli/settings"
 	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/snapshot"
@@ -15,8 +16,9 @@ import (
 
 type settingsResult struct {
 	settingscli.Locations
-	PathSources map[string]string `json:"path_sources,omitempty"`
-	Settings    settings          `json:"settings"`
+	Collection  *bootstrap.ResolvedCollection `json:"collection,omitempty"`
+	PathSources map[string]string             `json:"path_sources,omitempty"`
+	Settings    settings                      `json:"settings"`
 }
 
 type memberIntegrity struct {

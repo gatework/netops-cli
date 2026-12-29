@@ -23,6 +23,7 @@ type inspectionScope struct {
 	layout                bootstrap.Env
 	name, path, deviceKey string
 	timing                diagnosisTiming
+	observationTTL        time.Duration
 }
 
 func openInspection(ctx context.Context, args input) (inspectionScope, error) {
@@ -33,16 +34,28 @@ func openInspection(ctx context.Context, args input) (inspectionScope, error) {
 	if operator.DeviceAuthorization(ctx) != nil {
 		return s, operator.ErrDenied
 	}
-	layout, name, path, err := database(ctx, property(args, "environment"))
+	layout, name, path, profile, err := databaseProfile(ctx, property(args, "environment"))
 	if err != nil {
 		return s, err
 	}
-	_, _, profile, err := layout.SuiteProfile(ctx, name, "")
-	if err != nil {
-		return s, err
+	ttl := bootstrap.DefaultRuntimeTTL
+	if profile != nil && profile.RuntimeTTL > 0 {
+		ttl = profile.RuntimeTTL
 	}
-	return inspectionScope{layout: layout, name: name, path: path,
+	return inspectionScope{layout: layout, name: name, path: path, observationTTL: ttl,
 		deviceKey: property(args, "device_key"), timing: newDiagnosisTiming(profile, false)}, nil
+}
+
+// Pair checks assess the selected observations at one instant, even when
+// pinned. Interfaces and NTP use the regular runtime window. Access sessions
+// keep the short endpoint window and configuration keeps its own age bound.
+func (s inspectionScope) pairTiming(dim evidence.Dimension) diagnosisTiming {
+	timing := s.timing
+	switch dim {
+	case swtele.DimInterfaces, swtele.DimNTP:
+		timing.runtimeTTL = s.observationTTL
+	}
+	return timing
 }
 
 func (s inspectionScope) member(ctx context.Context, module, id string) (replay.Request, string, error) {
@@ -132,6 +145,7 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 		return err
 	}
 	ctx = store.WithPrivateEnvironment(ctx, s.name)
+	timing := s.pairTiming(dim)
 	*r = batchPair{Environment: s.name, DeviceKey: s.deviceKey, Selection: "pinned", ConfigurationID: property(args, "configuration_id"), RuntimeID: property(args, "runtime_id")}
 	sources := []portPin{{module: "baseline", id: r.ConfigurationID, dim: "configuration"}, {module: "swtele", id: r.RuntimeID, dim: dim}}
 	if args["current"] == true {
@@ -164,9 +178,9 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 		switch {
 		case gap != "":
 			t.gapAt(source.module+"."+gap, source.id, s.deviceKey)
-		case first.IsZero() || last.Before(first) || last.After(s.timing.asOf):
+		case first.IsZero() || last.Before(first) || last.After(timing.asOf):
 			t.gapAt(source.module+".time_unverified", source.id, s.deviceKey)
-		case s.timing.stale(source.module, first):
+		case timing.stale(source.module, first):
 			t.gapAt(source.module+".stale_evidence", source.id, s.deviceKey)
 		default:
 			sources[i].at = first

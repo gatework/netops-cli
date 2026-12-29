@@ -1,16 +1,19 @@
 package netops
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
+	xterm "golang.org/x/term"
 
 	"github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
@@ -19,33 +22,11 @@ import (
 	"github.com/gatework/netops/v2/term"
 )
 
-const rootTemplate = `layout_version: 3
-default_environment: %q
-logging:
-  file:
-    enabled: false
-    max_size_mb: 50
-    max_age_days: 14
-    max_backups: 10
-`
-
-const profileTemplate = `inventory: inventory.yml
-# env_file: ../secrets/devices.env
-config_ttl: 24h
-runtime_ttl: 10m
-ssh:
-  known_hosts: known_hosts
-  host_key_policy: strict
-  port: 22
-  login_timeout: 15s
-  command_timeout: 30s
-`
-
 var errOccupiedRoot = errors.New("旧配置或未知目录，先运行 netops settings migrate --from-config DIR --dry-run 并单独归档原目录")
 
 // initializeLayout refuses to adopt nonempty directories. Creating the marker
 // first makes an interrupted installation resumable without replacing a file.
-func initializeLayout(ctx context.Context, e bootstrap.Env) (string, error) {
+func initializeLayout(ctx context.Context, e bootstrap.Env, selected ...string) (string, error) {
 	l, err := bootstrap.ResolveLayout(e)
 	if err != nil {
 		return "", err
@@ -74,7 +55,7 @@ func initializeLayout(ctx context.Context, e bootstrap.Env) (string, error) {
 			return "", err
 		}
 		// A valid name such as "null" must remain a YAML string.
-		body := fmt.Sprintf(rootTemplate, name)
+		body := starterRoot(name)
 		if err = settingcli.InstallCopy(ctx, l.ConfigFile(), []byte(body), false, false); err != nil {
 			return "", err
 		}
@@ -87,16 +68,8 @@ func initializeLayout(ctx context.Context, e bootstrap.Env) (string, error) {
 	if err = l.CheckEnvironment(name); err != nil {
 		return "", err
 	}
-	type template struct{ name, body string }
-	files := []template{{"netops.yml", "parallel: 4\ntimeout: 2m\n"}}
-	// An unselected default must remain usable without an inventory.
-	if e.Environ["GATEWORK_ENVIRONMENT"] == "" {
-		files = append(files, template{"environment.yml.example", profileTemplate})
-	} else {
-		files = append(files, template{"inventory.yml", "devices: []\n"}, template{"environment.yml", profileTemplate})
-	}
-	for _, f := range files {
-		dest := filepath.Join(p.Config(), f.name)
+	for _, f := range starterFiles(selected) {
+		dest := filepath.Join(p.Dir, f.name)
 		if err = bootstrap.CheckManagedPath(l.Root(), dest); err != nil {
 			return "", err
 		}
@@ -263,11 +236,8 @@ func doctorReport(ctx context.Context, e bootstrap.Env) (locationsReport, error)
 	if err != nil {
 		return report, err
 	}
-	if profile != nil && profile.Inventory != "" {
-		st, statErr := os.Lstat(profile.Inventory)
-		if statErr != nil || !st.Mode().IsRegular() {
-			return report, bootstrap.FieldError("inventory")
-		}
+	if profile != nil {
+		return report, profile.CheckInventory()
 	}
 	return report, nil
 }
@@ -285,8 +255,10 @@ func (r Runtime) validateEnvironments(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if root.DefaultEnvironment != "" && !slices.Contains(names, root.DefaultEnvironment) {
-		return nil, bootstrap.FieldError("default_environment")
+	if root.DefaultEnvironment != "" {
+		if err := l.RequireEnvironment(root.DefaultEnvironment); err != nil {
+			return nil, err
+		}
 	}
 	r = r.layoutCheck()
 	for _, name := range names {
@@ -308,4 +280,74 @@ func (r Runtime) validateEnvironments(ctx context.Context) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+func (r Runtime) initSettings(c *cobra.Command, explicit string) (path, environment string, err error) {
+	env := r.env()
+	chosen, _ := c.Flags().GetStringArray("module")
+	interactive, _ := c.Flags().GetBool("interactive")
+	if !env.Managed() {
+		if interactive || len(chosen) > 0 {
+			return "", "", ncli.ErrUsage
+		}
+		path, err = initialize(c.Context(), env)
+		return path, "", err
+	}
+	env.Environ = maps.Clone(env.Environ)
+	if explicit != "" {
+		env.Environ["GATEWORK_ENVIRONMENT"] = explicit
+	}
+	var reader *bufio.Reader
+	if interactive {
+		machine, _ := c.Flags().GetBool("json")
+		f, ok := r.In.(*os.File)
+		format, _ := c.Flags().GetString("format")
+		if !ok || machine || format == "json" || !xterm.IsTerminal(int(f.Fd())) {
+			return "", "", fmt.Errorf("%w: --interactive 需要交互终端，不能使用 JSON", ncli.ErrUsage)
+		}
+		reader = bufio.NewReader(f)
+		ask := func(label string) (string, error) {
+			if _, err := fmt.Fprint(c.ErrOrStderr(), label); err != nil {
+				return "", err
+			}
+			text, err := reader.ReadString('\n')
+			return strings.TrimSpace(text), err
+		}
+		name, err := ask("环境名称 [" + env.EnvironmentName(nil) + "] ")
+		if err != nil {
+			return "", "", err
+		}
+		if name != "" {
+			env.Environ["GATEWORK_ENVIRONMENT"] = name
+		}
+		mods, err := ask("可选模块名，用空格分隔，回车跳过 ")
+		if err != nil {
+			return "", "", err
+		}
+		chosen = append(chosen, strings.Fields(mods)...)
+	}
+	for _, m := range chosen {
+		if !slices.ContainsFunc(modules(), func(s bootstrap.ModuleSpec) bool { return m == s.Name }) {
+			return "", "", ncli.WithIssue(ncli.ErrUsage, "module", "invalid_value")
+		}
+	}
+	layout, err := bootstrap.ResolveLayout(env)
+	if err != nil {
+		return "", "", err
+	}
+	name := env.EnvironmentName(nil)
+	if _, err = layout.Environment(name); err != nil {
+		return "", "", err
+	}
+	if reader != nil {
+		if _, err = fmt.Fprintf(c.ErrOrStderr(), "在 %s 创建环境 %s，模块 %v，保留已有文件。确认 [y/N] ", layout.Root(), name, chosen); err != nil {
+			return "", "", err
+		}
+		reply, err := reader.ReadString('\n')
+		if err != nil || !strings.EqualFold(strings.TrimSpace(reply), "y") {
+			return "", "", context.Canceled
+		}
+	}
+	path, err = initializeLayout(c.Context(), env, chosen...)
+	return path, name, err
 }

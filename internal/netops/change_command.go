@@ -19,6 +19,7 @@ type changeAction struct {
 	apply   string
 	verify  string
 	confirm string
+	keys    []string
 }
 
 func (r Runtime) changeCommand(base *options) *cobra.Command {
@@ -47,10 +48,8 @@ func (r Runtime) changeCommand(base *options) *cobra.Command {
 				return r.issuePlan(c, a.kind, selected)
 			case a.show != "":
 				return r.showChange(c, *base, a.show)
-			case a.apply != "":
-				return r.runChange(c, *base, a.apply, false)
 			default:
-				return r.runChange(c, *base, a.verify, true)
+				return r.runChange(c, *base, a)
 			}
 		},
 	}
@@ -61,6 +60,11 @@ func (r Runtime) changeCommand(base *options) *cobra.Command {
 	f.StringVar(&a.apply, "apply", "", "按已审 `PLAN_ID` 执行，并保存独立回执")
 	f.StringVar(&a.verify, "verify", "", "按 `EXECUTION_ID` 只读复核设备状态")
 	f.StringVar(&a.confirm, "confirm", "", "执行时须提供已审计划的完整 `DIGEST`")
+	if !r.linked && r.operatorEnvironment == nil {
+		f.StringArrayVar(&a.keys, "idempotency-key", nil, "仅限人工确认的独立保存计划，指定一次请求键（1 至 128 位，须由 cli 执行）")
+		ncli.SetFlagContract(f.Lookup("idempotency-key"), ncli.FlagContract{Requires: []string{"apply", "confirm"}, Effect: "operator"})
+		cmd.Example += "\n  netops change --apply SAVE_PLAN_ID --confirm SAVE_PLAN_ID --idempotency-key incident-123"
+	}
 	cmd.MarkFlagsMutuallyExclusive("plan", "show", "apply", "verify")
 	bindOptions(cmd, &o, "deploy")
 	bindTopologyEvidence(cmd, &o)
@@ -122,6 +126,28 @@ func (a *changeAction) validate(c *cobra.Command, args []string) error {
 			return fmt.Errorf("%w: 独立保存需要 --snapshot，不能附加 --save", ncli.ErrUsage)
 		}
 	}
+	if err := a.validateFlags(c); err != nil {
+		return err
+	}
+	if a.show != "" && !evidence.Digest(a.show).Valid() && !validAttemptID(a.show) {
+		return fmt.Errorf("%w: --show 需要完整计划摘要或 32 位执行 ID", ncli.ErrUsage)
+	}
+	if a.verify != "" && !validAttemptID(a.verify) {
+		return fmt.Errorf("%w: --verify 需要 32 位执行 ID", ncli.ErrUsage)
+	}
+	if a.apply != "" {
+		if c.Flags().Changed("idempotency-key") && (len(a.keys) != 1 || !validSaveKey(a.keys[0])) {
+			return ncli.WithIssue(fmt.Errorf("%w: --idempotency-key 仅可指定一次，长度 1 至 128，英文字母或数字开头，其余可含 . _ -", ncli.ErrUsage), "idempotency-key", "invalid_value")
+		}
+		if !evidence.Digest(a.apply).Valid() {
+			return fmt.Errorf("%w: --apply 和 --confirm 需要已审计划的完整摘要", ncli.ErrUsage)
+		}
+		return ncli.ConfirmDigest(evidence.Digest(a.apply), a.confirm)
+	}
+	return nil
+}
+
+func (a *changeAction) validateFlags(c *cobra.Command) error {
 	groups := []struct {
 		allowed bool
 		flags   string
@@ -129,7 +155,7 @@ func (a *changeAction) validate(c *cobra.Command, args []string) error {
 		{a.plan, "kind snapshot all parallel sample inventory hosts exclude-hosts name exclude-name name-match model exclude-model model-match vendor exclude-vendor platform select exclude save"},
 		{a.kind == "deploy", "script script-for backup stop-after-failures success-policy"},
 		{a.kind == "topology", "description-format full-port-names lowercase-ports offline live collect max-age"},
-		{a.apply != "", "confirm"},
+		{a.apply != "", "confirm idempotency-key"},
 	}
 	for _, g := range groups {
 		if g.allowed {
@@ -140,18 +166,6 @@ func (a *changeAction) validate(c *cobra.Command, args []string) error {
 				return fmt.Errorf("%w: --%s 不适用于所选变更操作", ncli.ErrUsage, flag)
 			}
 		}
-	}
-	if a.show != "" && !evidence.Digest(a.show).Valid() && !validAttemptID(a.show) {
-		return fmt.Errorf("%w: --show 需要完整计划摘要或 32 位执行 ID", ncli.ErrUsage)
-	}
-	if a.verify != "" && !validAttemptID(a.verify) {
-		return fmt.Errorf("%w: --verify 需要 32 位执行 ID", ncli.ErrUsage)
-	}
-	if a.apply != "" {
-		if !evidence.Digest(a.apply).Valid() {
-			return fmt.Errorf("%w: --apply 和 --confirm 需要已审计划的完整摘要", ncli.ErrUsage)
-		}
-		return ncli.ConfirmDigest(evidence.Digest(a.apply), a.confirm)
 	}
 	return nil
 }

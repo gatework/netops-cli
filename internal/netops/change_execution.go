@@ -32,7 +32,8 @@ import (
 	"github.com/gatework/netops/v2/term"
 )
 
-func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool) (resultErr error) {
+func (r Runtime) runChange(c *cobra.Command, o options, action changeAction) (resultErr error) {
+	ref, verify := cmp.Or(action.apply, action.verify), action.verify != ""
 	ctx := c.Context()
 	s, path, err := r.load(ctx, o)
 	if err != nil {
@@ -78,22 +79,37 @@ func (r Runtime) runChange(c *cobra.Command, o options, ref string, verify bool)
 	if err := p.checkInventory(ctx, inv); err != nil {
 		return err
 	}
-	d := r.Dialer
-	if d == nil {
-		env, err := credentials()
+	var key *saveReservation
+	if len(action.keys) > 0 {
+		key, err = r.reserveSaveKey(ctx, p, inv, root, ref, action.keys[0])
 		if err != nil {
 			return err
 		}
-		s.Timeout = p.Timeout
-		d, err = r.dialer(s, env, true)
-		if err != nil {
-			return err
+		defer func() { resultErr = errors.Join(resultErr, key.lock.Close()) }()
+		if key.binding.Attempt != "" {
+			return key.replay(c, root)
 		}
+	}
+	d, err := r.changeDialer(s, p, credentials)
+	if err != nil {
+		return err
 	}
 	if verify {
 		return r.verifyChange(c, p, j, summary, root, d)
 	}
-	return r.applyChange(c, p, root, ref, d)
+	return r.applyChange(c, p, root, ref, d, key)
+}
+
+func (r Runtime) changeDialer(s settings, p reviewedPlan, credentials credentialLoader) (ops.Dialer, error) {
+	if r.Dialer != nil {
+		return r.Dialer, nil
+	}
+	env, err := credentials()
+	if err != nil {
+		return nil, err
+	}
+	s.Timeout = p.Timeout
+	return r.dialer(s, env, true)
 }
 
 func (p reviewedPlan) checkConnection(ctx context.Context, e bootstrap.Env, s settings) error {
@@ -194,7 +210,18 @@ func (p reviewedPlan) validateSave() error {
 	return nil
 }
 
-func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string, d ops.Dialer) (resultErr error) {
+func startChangeAttempt(ctx context.Context, root, ref string, key *saveReservation) (*journal.Attempt, error) {
+	j, err := journal.StartAttempt(ctx, root, ref)
+	if err != nil || key == nil {
+		return j, err
+	}
+	if err := key.bind(ctx, j.ID); err != nil {
+		return nil, errors.Join(err, j.Close())
+	}
+	return j, nil
+}
+
+func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string, d ops.Dialer, key *saveReservation) (resultErr error) {
 	ctx := c.Context()
 	if err := p.validateBaselines(); err != nil {
 		return err
@@ -204,7 +231,7 @@ func (r Runtime) applyChange(c *cobra.Command, p reviewedPlan, root, ref string,
 		return err
 	}
 	manager := lease.NewManager(locks, nil)
-	j, err := journal.StartAttempt(ctx, root, ref)
+	j, err := startChangeAttempt(ctx, root, ref, key)
 	if err != nil {
 		return err
 	}

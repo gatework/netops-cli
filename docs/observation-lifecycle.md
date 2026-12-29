@@ -16,7 +16,7 @@
 
 `check` 和 `locate` 对可见成员核验私有回执。出现 `identity_conflict` 时不把该成员的正式记录解释成已确认的健康、位置或转发结论。固定批次仍可按原始身份回放和调查。
 
-检查当前状态时，`check` 同时校验批次完成时间和判断所引用的原始采样时间。基线使用 `config_ttl`，运行数据使用 `runtime_ttl`。出现 `stale_evidence` 或 `time_unverified` 时，保留原始判断和出处供调查，不能把旧的通过记录当作当前健康证明。`locate` 和 `path` 也会标出未来时间，先核对采集时钟再补采。
+检查当前状态时，`check` 同时校验批次完成时间和判断所引用的原始采样时间。基线使用 `freshness.running_config`，运行数据使用 `freshness.runtime`。出现 `stale_evidence` 或 `time_unverified` 时，保留原始判断和出处供调查，不能把旧的通过记录当作当前健康证明。`locate` 和 `path` 也会标出未来时间，先核对采集时钟再补采。
 
 按 IP 查询交换机位置时，ARP 和转发表可以来自不同设备，要求同一批次、观测时差不超过 5 分钟。分页后的转发记录仍携带可用的 ARP 引用。出现 `swtele.mixed_collection` 时，可单独按 MAC 查转发线索，确认 IP 到端口的关系需同批补采两种能力。
 
@@ -42,7 +42,7 @@ netops compare baseline "$BEFORE" "$AFTER" --environment lab --json
 
 `W`、`S`、`B` 取自各次回执的 `collection_id`。`KEY` 必须属于批次 `W`。判断变化使用两个不同的评估批次。选择与排除分别使用可重复的 `--select` 和 `--exclude`，禁止把空集当作全选。省略维度表示按提供者默认范围执行。Fabric 会带上配置依赖。SWTele 补采仅取原生设备，最多 50 台，多设备环境禁止补采全部。全量采集用相应模块的 `collect --all --dry-run` 先看目标与命令，再执行 `collect --all`。经授权的托管任务另走 MCP 批量流程。
 
-联合诊断在一个域内固定一个批次。不把不同设备的 `current` 拼成同一批次。不同域的运行数据最大时差为 5 分钟，基线配置与接入观测的时差不得超过环境 `config_ttl`。固定批次回放仍校验这些相对时差，跳过相对于当前时间的过期检查。遇到 `mixed_collection` 或 `runtime_time_skew` 时检查受影响域，定向补采后重新传入完整批次集合。整改由人工执行，复验使用新批次。
+联合诊断在一个域内固定一个批次。不把不同设备的 `current` 拼成同一批次。不同域的运行数据最大时差为 5 分钟，基线配置与接入观测的时差不得超过环境 `freshness.running_config`。固定批次回放仍校验这些相对时差，跳过相对于当前时间的过期检查。遇到 `mixed_collection` 或 `runtime_time_skew` 时检查受影响域，定向补采后重新传入完整批次集合。整改由人工执行，复验使用新批次。
 
 ## 历史保留与切换
 
@@ -50,18 +50,23 @@ netops compare baseline "$BEFORE" "$AFTER" --environment lab --json
 
 ```yaml
 history:
+  config_versions: 3
   full_days: 7
   daily_days: 30
 ```
 
-每项按显式命令行参数、环境配置、默认值的顺序取值，要求 `1 <= full_days <= daily_days <= 36500`。CLI 的 `history status`、`rehearse`、`prune`、`maintain` 和 MCP 的只读 `netops.history.status` 共用解析器。结果的 `policy_source` 分别标记两项来源为 `flag`、`environment` 或 `default`。长期维护进程执行前重新核对环境、路径、策略和来源，变化时跳过回收，需重新预览并重启维护进程。修改配置本身不会启用清理。
+`netops history versions --select id=leaf-a --json` 按环境、设备身份和视图展示最近的变化，含当前版本。`config_versions` 必须为正整数。连续相同只更新确认时间，A → B → A 计为三个版本。Cisco 和 Comware 系列按已有平台规则计算比较摘要，未知平台逐字节比较。原始证据和固定批次回放保持原样。只有已完成且身份核验通过的实采配置参与比较。缺少物理采集标识、采样时间晚于批次完成或写入、复用、降级、空响应和失败均不占用变化名额。
 
-升级时先更新所有读取此严格配置的二进制，再添加可选的 `history` 块。重新预览以获取 `retention-v4` 摘要。身份冲突的观测不再挤掉最近有效值或每日样本。回退时先停维护和写入，移除旧程序不识别的 `history` 块，恢复同一时间点的私有备份及外部引用。旧程序仅用于离线复核，禁止用旧轮替规则处理新数据。
+纯配置批次可以按版本数回收。混合批次还受时间窗口和其他设备的保留要求约束。只要一个成员仍被使用，整批继续保留。外部引用须登记 `hold`。状态结果 `summary.capacity` 列出数据库、WAL、托管备份、可复用页、正文去重和额外批次占用。逻辑大小包含共享正文，不能累加当作磁盘用量。常规操作不会运行 VACUUM。确需缩小文件时先停写，在专用目录保存新备份，再执行 `netops history compact --environment lab --writers-stopped --backup "$PRIVATE/before-compact.sqlite"`，压缩前后均核验完整性。
+
+每项按显式命令行参数、环境配置、默认值的顺序取值，要求 `1 <= full_days <= daily_days <= 36500`。CLI 的 `history status`、`rehearse`、`prune`、`maintain` 和 MCP 的只读 `netops.history.status` 共用解析器。结果的 `policy_source` 分别标记三项来源为 `flag`、`environment` 或 `default`。长期维护进程执行前重新核对环境、路径、策略和来源，变化时跳过回收，需重新预览并重启维护进程。修改配置本身不会启用清理。
+
+升级时先更新所有读取此严格配置的二进制，再添加可选的 `history` 块。重新预览以获取 `retention-v7` 摘要。身份冲突的观测不再挤掉最近有效值或每日样本。回退时先停维护和写入，移除旧程序不识别的 `history` 块，恢复同一时间点的私有备份及外部引用。旧程序仅用于离线复核，禁止用旧轮替规则处理新数据。
 
 以下命令作用于一个已有环境的私有 SQLite。旧版布局按[迁移说明](netops-cli.md)归档，无法校验的历史只读隔离。先在独立根目录演练，禁止让旧写入端继续操作已切换的环境。建议暂存空间能容纳私有备份、两个演练副本和 SQLite 工作文件。备份含敏感正文，使用只有所有者能访问的目录。
 
 1. 盘点所有写入者、后台任务、正式报告、计划、审计与外部工件。暂停旧写入，备份同一时间点的整个环境、服务状态和配置。记录旧记录的批次 ID，准备独立副本。不要直接复制运行中的 SQLite 主文件而遗漏 WAL。
-2. 先查状态和验证，再为旧工件逐个登记真实引用。新流程登记的 `hold` 可以重复提交。同一批次有多个所有者时，要全部撤销才会失去保护。`release` 只用于已确认撤销的一个工件。
+2. 新库使用私有索引 v3，旧库只读兼容。先停止全部写入，在副本执行 `netops history index --environment lab --dry-run`。核验预览摘要和引用后，用 `netops history index --environment lab --apply --digest HASH --writers-stopped --backup "$PRIVATE/before-index.sqlite"` 备份、核验并升级。保留 v2 已确认版本和首次时间。用 `netops history pending` 查看迟到且归属不明的证据及整批占用。内部保护不可通过普通 release 释放。
 3. 在副本演练回收及恢复，核对结果、正式判断及固定批次回放。切换所有写入者并登记正式环境的外部引用。无法确认时停在只读预览。
 4. 手工执行时必须使用当前预览的 `summary.digest` 和全新文件名。候选集、引用或候选正式判断变化导致摘要失效时，重新审查。无候选不执行删除。自动任务需单独启用。
 
@@ -114,4 +119,4 @@ netops compare fabric EARLY LATE --environment lab --before-evaluation-id OLD --
 
 - 实时诊断以及补采后重查对照同一个查询时钟。时间缺失或晚于当前时钟时报告 `time_unverified`。固定批次回放不套用当前时钟的过期判断，仍检查同批和关联时间窗口。
 - 四域的合法空预览为 `ok` 和 0 个目标。用于同步采集和托管派发时，空范围仍然无效。`unsupported_capability` 表示本地驱动或请求能力不适配。必需域只要有一个未通过，所有域均不派发。检查 `result.collection_previews`，修正平台或缩小范围后再预览，不可自动转为全量任务。
-- 历史维护改用 `retention-v4`。已有计划必须重新生成。校验完整回执和覆盖后才按权限裁剪，混合回退保留为尝试。恢复与回收对照批次实际包含的成员和关联明细，备份不全时拒绝删除。
+- 历史维护改用 `retention-v7`。已有计划必须重新生成。校验完整回执和覆盖后才按权限裁剪，混合回退保留为尝试。恢复与回收对照批次实际包含的成员和关联明细，备份不全时拒绝删除。
