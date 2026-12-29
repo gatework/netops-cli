@@ -24,7 +24,7 @@ func WithOperatorEnvironment(ctx context.Context, name string) context.Context {
 
 // OperatorCommands returns a fresh command tree for operation discovery.
 func OperatorCommands() *cobra.Command {
-	root := (Runtime{}).commands()
+	root := (Runtime{linked: true}).commands()
 	// The process version and retired save spelling are CLI-only.
 	for _, path := range [][]string{{"backup", "save"}, {"version"}} {
 		cmd, _, err := root.Find(path)
@@ -50,7 +50,7 @@ func RunOperation(ctx context.Context, args []string, out, errOut io.Writer) int
 }
 
 func operatorRuntime(ctx context.Context) Runtime {
-	var r Runtime
+	r := Runtime{linked: true}
 	if name, ok := ctx.Value(operatorEnvironmentKey{}).(string); ok {
 		r.operatorEnvironment = &name
 		r.Environ = bootstrap.Environ(os.Environ())

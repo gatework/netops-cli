@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/net-connector/profiles"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/operator"
@@ -25,9 +27,25 @@ type historyResult struct {
 	Backup       *store.ExportReceipt `json:"backup,omitempty"`
 }
 
+func describeHistoryFlags(cmd *cobra.Command, action string) {
+	flags := cmd.Flags()
+	switch action {
+	case "prune":
+		ncli.SetFlagContract(flags.Lookup("apply"), ncli.FlagContract{Effect: "operator", Requires: []string{"backup", "digest", "writers-migrated", "references-verified"}, Exclusive: []string{"dry-run"}})
+		ncli.SetFlagContract(flags.Lookup("dry-run"), ncli.FlagContract{Effect: "offline_read", Exclusive: []string{"apply"}})
+	case "rehearse":
+		ncli.SetFlagContract(flags.Lookup("backup"), ncli.FlagContract{Required: true})
+	case "hold", "release":
+		for _, name := range []string{"kind", "owner", "collection-id"} {
+			ncli.SetFlagContract(flags.Lookup(name), ncli.FlagContract{Required: true})
+		}
+	}
+
+}
+
 func historyCommand() *cobra.Command {
 	group := &cobra.Command{Use: "history", Short: "检查证据、保护引用和轮替普通采集批次", GroupID: "network"}
-	group.AddCommand(historySchedule(), historyHolds())
+	group.AddCommand(historySchedule(), historyHolds(), historyPending(), historyVersions(), historyIndex(), historyCompact())
 	for _, entry := range []struct{ action, help string }{
 		{"status", "只读预览轮替候选和可释放正文大小"},
 		{"verify", "校验所有私有成员、正文与关联完整性"},
@@ -59,6 +77,7 @@ func historyCommand() *cobra.Command {
 			flags.BoolVar(&reviewed, "references-verified", false, "已登记外部工件、正式报告和任务引用")
 			flags.StringVar(&digest, "digest", "", "只允许移除匹配预览摘要的候选集")
 		}
+		describeHistoryFlags(cmd, entry.action)
 		cmd.RunE = func(c *cobra.Command, _ []string) error {
 			ctx := c.Context()
 			explicit, _ := c.Flags().GetString("environment")
@@ -76,10 +95,7 @@ func historyCommand() *cobra.Command {
 				}
 			}
 			out, err := manageHistory(ctx, path, name, action, policy, h, backup, evidence.Digest(digest), time.Now().UTC())
-			if err != nil {
-				return err
-			}
-			return renderHistory(c, out)
+			return finishHistory(c, name, action, out, err)
 		}
 		group.AddCommand(cmd)
 	}
@@ -88,17 +104,55 @@ func historyCommand() *cobra.Command {
 
 func renderHistory(c *cobra.Command, out historyResult) error {
 	if machine(c) {
+		if out.Summary.CapacityReport == nil {
+			return ncli.WriteCommandResult(c, out.statusV1(), nil)
+		}
 		return ncli.WriteCommandResult(c, out, nil)
 	}
-	if _, err := fmt.Fprintf(c.OutOrStdout(), "完整保留 %d 天（%s），按日保留至第 %d 天（%s）\n", out.Policy.FullDays, out.PolicySource.FullDays, out.Policy.DailyDays, out.PolicySource.DailyDays); err != nil {
+	if _, err := fmt.Fprintf(c.OutOrStdout(), "配置保留 %d 版（%s），完整保留 %d 天（%s），按日保留至第 %d 天（%s）\n", out.Policy.ConfigVersions, out.PolicySource.ConfigVersions, out.Policy.FullDays, out.PolicySource.FullDays, out.Policy.DailyDays, out.PolicySource.DailyDays); err != nil {
 		return err
 	}
 	s := out.Summary
+	if err := renderHistoryCapacity(c.OutOrStdout(), out); err != nil {
+		return err
+	}
 	_, err := fmt.Fprintf(c.OutOrStdout(), "%s  %s  批次 %d  引用保护 %d  候选 %d  正文 %d B  移除 %d\n摘要 %s\n", out.Environment, out.Action, s.Collections, s.Held, s.Candidates, s.Reclaimable, s.Removed, s.Digest)
 	return err
 }
 
+func renderHistoryCapacity(w io.Writer, out historyResult) error {
+	sample := func(label string, usage *store.Capacity) error {
+		if usage == nil {
+			return nil
+		}
+		_, err := fmt.Fprintf(w, "%s  %s  代次 %s\n数据库 %d B  WAL %d B  已用页 %d B  可复用页 %d B  托管备份 %d B  正文 %d B  去重节省 %d B\n可见版本 %d  额外保留 %d 批  配置逻辑占用 %d B  原因 %v\n",
+			label, usage.MeasuredAt, usage.Generation, usage.DatabaseBytes, usage.WALBytes, usage.UsedBytes, usage.ReusableBytes, usage.BackupBytes, usage.BodyBytes, usage.DeduplicatedBytes,
+			usage.Versions, usage.ExtraRuns, usage.ExtraBytes, usage.Reasons)
+		return err
+	}
+	report := out.Summary.CapacityReport
+	if report == nil {
+		return sample("当前原库", out.Summary.Capacity)
+	}
+	source := "原库"
+	if out.Action == "rehearse" {
+		source = "演练副本"
+	}
+	if err := sample(source+"回收前", report.SourceBefore); err != nil {
+		return err
+	}
+	if err := sample("私有备份", report.Backup); err != nil {
+		return err
+	}
+	if report.AfterIssue != "" {
+		_, err := fmt.Fprintf(w, "%s回收事务已提交。%s 容量测量失败（%s），无需重复回收。\n", source, report.AfterAttemptedAt, report.AfterIssue)
+		return err
+	}
+	return sample(source+"回收后", report.SourceAfter)
+}
+
 func manageHistory(ctx context.Context, path, name, action string, p historyPolicy, h store.Hold, backup string, expected evidence.Digest, now time.Time) (historyResult, error) {
+	ctx = profiles.WithVersionDialects(ctx)
 	out := historyResult{Environment: name, Policy: p.Retention, PolicySource: p.source, Action: action}
 	if p.FullDays < 1 || p.DailyDays < p.FullDays || p.DailyDays > 36500 {
 		return out, ncli.ErrUsage
@@ -122,7 +176,11 @@ func manageHistory(ctx context.Context, path, name, action string, p historyPoli
 		if err = errors.Join(db.SetHolds(ctx, []store.Hold{h}, action == "hold"), db.Close()); err != nil {
 			return out, err
 		}
-	case "status", "prune", "rehearse":
+	case "prune", "rehearse":
+		if err := store.CheckHistoryWriter(ctx, path, name); err != nil {
+			return out, err
+		}
+	case "status":
 	default:
 		return out, ncli.ErrUsage
 	}
@@ -146,7 +204,12 @@ func manageHistory(ctx context.Context, path, name, action string, p historyPoli
 	}
 	out.Backup = &receipt
 	if action == "prune" {
+		// The preview predates creation of the temporary managed backup.
+		before := out.Summary.Capacity
 		out.Summary, err = store.PruneHistory(ctx, path, name, backup, p.Retention, now, out.Summary.Digest)
+		if report := out.Summary.CapacityReport; report != nil {
+			report.SourceBefore = before
+		}
 		return out, err
 	}
 	return rehearseHistory(ctx, backup, name, p.Retention, now, out)
@@ -188,7 +251,7 @@ func rehearseHistory(ctx context.Context, backup, name string, p store.Retention
 func historyOperation() operator.Operation {
 	return operator.Operation{ID: "netops.history.status", Effect: "read", Description: "预览普通批次轮替范围和保留引用计数", Route: []string{"netops", "history", "status"}, Usage: "netops history status",
 		InputSchema:  input{"type": "object", "properties": input{"environment": environmentInput()}, "additionalProperties": false},
-		OutputSchema: taskSchema(operator.ResultSchemaFor[historyResult]()),
+		OutputSchema: taskSchema(operator.ResultSchemaFor[historyStatusV1]()),
 		Invoke: func(ctx context.Context, in input) (input, error) {
 			if operator.DeviceAuthorization(ctx) != nil {
 				return nil, operator.ErrDenied
@@ -202,7 +265,21 @@ func historyOperation() operator.Operation {
 				return nil, err
 			}
 			doc := newOutcome("history.status").document()
-			doc["result"] = out
+			doc["result"] = out.statusV1()
 			return doc, nil
 		}}
+}
+
+func finishHistory(c *cobra.Command, name, action string, out historyResult, err error) error {
+	if action == "verify" && errors.Is(err, store.ErrConfigIndexMissing) {
+		if machine(c) {
+			return ncli.WriteCommandResult(c, input{"environment": name, "action": action, "verified": true, "index_required": true, "next_command": "netops history index --environment " + name + " --dry-run"}, nil)
+		}
+		_, err = fmt.Fprintf(c.OutOrStdout(), "原始证据核验通过。预览轮替前请运行 netops history index --environment %s --dry-run\n", name)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	return renderHistory(c, out)
 }

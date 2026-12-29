@@ -226,11 +226,6 @@ func prepare(ctx context.Context, root string, f frame) (p *prepared, err error)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if f.Fixed {
-		if _, err = disk.WriteFile(ctx, quarantine, []byte(f.Run+"\n")); err != nil {
-			return nil, err
-		}
-	}
 	if info, statErr := files.Lstat(f.File); statErr == nil {
 		if !info.Mode().IsRegular() {
 			return nil, protocolError("unsafe_staging")
@@ -238,6 +233,13 @@ func prepare(ctx context.Context, root string, f frame) (p *prepared, err error)
 		return nil, protocolError("stale_staging")
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, statErr
+	}
+	// Only quarantine destinations admitted for this upload. A failed
+	// preflight must never authorize Recover to delete pre-existing data.
+	if f.Fixed {
+		if _, err = disk.WriteFile(ctx, quarantine, []byte(f.Run+"\n")); err != nil {
+			return nil, err
+		}
 	}
 	return &prepared{root: root, request: f, files: files, lock: lock, quarantine: quarantine}, nil
 }

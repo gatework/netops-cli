@@ -9,12 +9,12 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	domain "github.com/gatework/fabric"
 	fabric "github.com/gatework/fabric/operator"
+	"github.com/gatework/netops/v2/bootstrap"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -210,9 +210,12 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	ttl := 24 * time.Hour
+	ttl := bootstrap.DefaultFastTTL
 	if profile != nil {
 		ttl = profile.RuntimeTTL
+		if profile.Paths.Dir != "" {
+			ttl = profile.FastAge()
+		}
 	}
 	if _, ok := refs["fabric"]; ok && len(q.Pins) == 0 {
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)

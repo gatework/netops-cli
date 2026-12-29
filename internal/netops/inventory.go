@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"path"
 	"path/filepath"
@@ -175,12 +176,24 @@ func (s settings) netdiscoSource() (inventory.Netdisco, error) {
 	return inventory.Netdisco{Config: s.Netdisco, Environment: s.Environment, Classifier: vendors.Builtin()}, nil
 }
 
+// Report a missing managed inventory with the same recovery action as
+// doctor. An explicit alternative or injected source keeps its own error.
+func (s settings) readInventoryFile(ctx context.Context) (*device.Inventory, error) {
+	inv, err := inventory.ReadFile(ctx, s.Inventory)
+	if errors.Is(err, fs.ErrNotExist) && s.profile != nil && s.profile.Paths.Dir != "" && s.profile.Inventory == s.Inventory {
+		if check := s.profile.CheckInventory(); check != nil {
+			return nil, check
+		}
+	}
+	return inv, err
+}
+
 func (r Runtime) validateSource(ctx context.Context, s settings) error {
 	if r.Source != nil {
 		return nil
 	}
 	if s.Inventory != "" {
-		_, err := inventory.ReadFile(ctx, s.Inventory)
+		_, err := s.readInventoryFile(ctx)
 		return err
 	}
 	source, err := s.netdiscoSource()
@@ -207,7 +220,7 @@ func (r Runtime) inventoryWithReports(ctx context.Context, s settings, credentia
 	source := r.Source
 	if source == nil {
 		if s.Inventory != "" {
-			return inventory.ReadFile(ctx, s.Inventory)
+			return s.readInventoryFile(ctx)
 		}
 		n, err := s.netdiscoSource()
 		if err != nil {

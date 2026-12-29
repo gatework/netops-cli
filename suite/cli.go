@@ -33,6 +33,8 @@ func Register(root *cobra.Command) {
 	routeChange(root)
 	for _, cmd := range root.Commands() {
 		switch cmd.Name() {
+		case "jobs":
+			cmd.AddCommand(jobsStatusCommand())
 		case "evidence", "diagnose", "path", "check", "locate", "compare":
 			cmd.PreRunE = validateSuiteSettings
 		}

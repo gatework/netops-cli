@@ -68,7 +68,7 @@ func assemble(ops []operator.Operation) []operator.Operation {
 	for _, spec := range inspections {
 		ops = append(ops, spec.operation())
 	}
-	ops = append(ops, historyOperation(), compareOperation(), diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
+	ops = append(ops, diagnosticOperation("settings.explain"), diagnosticOperation("jobs.status"), sampleStatusOperation(), historyOperation(), compareOperation(), diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
 	routeChangeOperations(ops)
 	slices.SortFunc(ops, func(a, b operator.Operation) int { return cmp.Compare(a.ID, b.ID) })
 	return ops

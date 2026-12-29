@@ -43,7 +43,7 @@ func TestFabricCompliancePinnedSources(t *testing.T) {
 	publish("fabric", "fabric-batch", nxos.RunningConfig+"\r\n"+body, at)
 	publish("baseline", "policy-batch", body, at)
 	publish("baseline", "other", body+"\nshutdown", at)
-	publish("baseline", "old", body, at.Add(-25*time.Hour))
+	publish("baseline", "old", body, at.Add(-49*time.Hour))
 	rows := []assess.Observation{{DeviceKey: key, Subject: "subject-sealed", Rule: "rule-sealed", Policy: "policy-sealed", Status: "fail", Severity: "high", ObservedAt: at, ObservationID: store.ObservationID("policy-batch", key, 0)}}
 	if err := store.PublishOutcomes(t.Context(), root, "lab", "policy-batch", rows); err != nil {
 		t.Fatal(err)

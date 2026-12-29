@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
@@ -41,18 +43,23 @@ type backupDialer struct {
 }
 type backupSession struct {
 	ops.Session
-	dev      device.Device
-	text     string
-	observed time.Time
+	dev     device.Device
+	read    archive.ReadResult
+	managed bool
 }
 
 func (s *backupSession) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	if s.managed {
+		read, raw, err := collection.ReadVerifiedCapture(ctx, s.dev, s.Session)
+		s.read = read
+		return read.Text, raw, err
+	}
 	text, raw, err := ops.CaptureConfig(ctx, s.Session)
 	raw, err = ops.BindCapture(s.dev, raw, err)
 	if err != nil {
 		return "", raw, err
 	}
-	s.text, s.observed = text, raw.RecordedAt()
+	s.read = archive.ReadResult{Text: text, ObservedAt: raw.RecordedAt()}
 	return text, raw, nil
 }
 func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(context.Context, ops.Session) error) (error, error) {
@@ -63,25 +70,26 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 			return failure.New(failure.CodeUnsupported, "backup: config reader")
 		}
 		d.progress.stage(dev, backupCollect, time.Now())
-		wrapped = &backupSession{Session: s, dev: dev}
+		wrapped = &backupSession{Session: s, dev: dev, managed: d.shared != nil}
 		return fn(ctx, wrapped)
 	})
 	pc, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var at time.Time
-	var text string
+	var read archive.ReadResult
 	if wrapped != nil {
-		text, at = wrapped.text, wrapped.observed
+		read = wrapped.read
 	}
+	read.CloseErr = closeErr
 	if d.shared != nil {
-		_, storeErr := d.shared.ObserveSession(pc, dev, dev.Labels["view"], cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
-			return archive.ReadResult{Text: text, ObservedAt: at, CloseErr: closeErr}, op
+		_, storeErr := d.shared.ObserveVerified(pc, dev, dev.Labels["view"], cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+			return read, op
 		})
 		op = errors.Join(op, storeErr)
 	}
-	if text != "" {
+	if read.Text != "" {
 		d.progress.stage(dev, backupStore, time.Now())
-		receipt, err := backup.Save(pc, d.st, dev, []byte(text), at, cache.SourceCollected)
+		receipt, err := backup.Save(pc, d.st, dev, []byte(read.Text), read.ObservedAt, cache.SourceCollected)
+		receipt.SessionIdentity, receipt.CollectionID = read.Identity, read.CollectionID
 		d.mu.Lock()
 		d.receipts = append(d.receipts, receipt)
 		d.mu.Unlock()
@@ -90,14 +98,10 @@ func (d *backupDialer) Open(ctx context.Context, dev device.Device, fn func(cont
 	return op, closeErr
 }
 func dialect(d device.Device) config.Dialect {
-	switch d.Platform {
-	case "h3c", "h3c_wireless", "huawei":
-		return profiles.Comware()
-	case "cisco_ios", "cisco_nxos", "centec", "hillstone":
-		return profiles.Cisco()
-	default:
-		return config.Dialect{Name: d.Platform}
+	if v := profiles.VersionDialect(d.Platform); v.Name != "" {
+		return v
 	}
+	return config.Dialect{Name: d.Platform}
 }
 func (r Runtime) backup(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, st *store.Store, result *runResult) error {
 	started := r.Now()
@@ -183,7 +187,14 @@ func (r Runtime) reuseConfigurations(ctx context.Context, ds []device.Device, ru
 	}
 	var live []device.Device
 	for _, dev := range ds {
-		body, at, ok, err := prior.Reuse(ctx, dev, r.Now(), maxAge)
+		var body string
+		var record backup.Record
+		var ok bool
+		if r.profile != nil && r.profile.Paths.Dir != "" {
+			body, record, ok, err = prior.ReuseVerified(ctx, dev, r.Now(), maxAge)
+		} else {
+			body, record.CapturedAt, ok, err = prior.Reuse(ctx, dev, r.Now(), maxAge)
+		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -191,7 +202,8 @@ func (r Runtime) reuseConfigurations(ctx context.Context, ds []device.Device, ru
 			live = append(live, dev)
 			continue
 		}
-		rec, err := backup.Save(ctx, st, dev, []byte(body), at, cache.SourceReused)
+		rec, err := backup.Save(ctx, st, dev, []byte(body), record.CapturedAt, cache.SourceReused)
+		rec.SessionIdentity, rec.CollectionID = record.SessionIdentity, record.CollectionID
 		if err != nil {
 			return nil, err
 		}
@@ -210,10 +222,7 @@ func (r Runtime) collect(ctx context.Context, ds []device.Device, d ops.Dialer, 
 	if err != nil {
 		return err
 	}
-	policy := cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}
-	if o.maxAge > 0 {
-		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
-	}
+	policy := s.acquisitionPolicy(o.maxAge)
 	req := ops.RefreshRequest{Devices: ds, Dimensions: []evidence.Dimension{"commands"}, Probes: ops.CommandSet{"commands": commands}, Dialer: d, Snapshots: snap, RequireIdentity: true, Workers: s.Parallel, Timeout: s.Timeout, Policy: policy, Now: r.Now}
 	c := environment.NewCollection("netops", r.Now())
 	data, err := r.collectRuntime(ctx, req, "采集设备回显")
@@ -325,7 +334,7 @@ func (r Runtime) publishBackups(ctx context.Context, st *store.Store, s settings
 	layout := r.env()
 	if root := layout.DatabaseTarget(layout.EnvironmentName(s.profile)); root != "" {
 		var saveErr error
-		result.CollectionID, saveErr = environment.PublishBackup(persist, root, layout.EnvironmentName(s.profile), "netops", st.Root(), started, r.Now())
+		result.CollectionID, saveErr = environment.PublishBackup(profiles.WithVersionDialects(persist), root, layout.EnvironmentName(s.profile), "netops", st.Root(), started, r.Now())
 		if saveErr != nil {
 			return saveErr
 		}
@@ -350,4 +359,45 @@ func (r Runtime) publishReceipts(ctx context.Context, s settings, c environment.
 		result.CollectionID = c.ID
 	}
 	return nil
+}
+
+// collectBoth uses the same frozen inventory, caller limits and publication
+// lease. The two stores issue independent evidence IDs. A failed component
+// cannot be masked by the subsequent successful read.
+func (r Runtime) collectBoth(ctx context.Context, ds []device.Device, d ops.Dialer, s settings, o options, commands []string, st *store.Store, out *runResult) error {
+	configs := runResult{Targets: slices.Clone(out.Targets), Success: true}
+	configOptions := o
+	if o.maxAge > 0 && o.configAge > 0 && o.runtimeAge > 0 {
+		configOptions.maxAge, o.maxAge = o.configAge, o.runtimeAge
+	}
+	configErr := r.backup(ctx, ds, d, s, configOptions, st, &configs)
+	if ctx.Err() != nil {
+		*out = runResult{Operation: out.Operation, Targets: configs.Targets, CollectionID: configs.CollectionID, Directory: out.Directory, Concurrency: out.Concurrency, Backups: configs.Backups, Artifacts: configs.Artifacts, Success: false}
+		return errors.Join(ctx.Err(), configErr)
+	}
+	runtimeErr := r.collect(ctx, ds, d, s, o, commands, st, out)
+	out.Collections = map[string]string{"running_config": configs.CollectionID, "runtime": out.CollectionID}
+	out.CollectionID = ""
+	out.Components = map[string]any{"running_config": configs.Batch, "runtime": out.Batch}
+	out.Batch = nil
+	out.Artifacts = append(out.Artifacts, configs.Artifacts...)
+	out.Backups = configs.Backups
+	out.Success = out.Success && configs.Success && configErr == nil && runtimeErr == nil
+	for i, c := range configs.Targets {
+		if c.Status != "succeeded" && out.Targets[i].Status == "succeeded" {
+			out.Targets[i] = c
+		}
+	}
+	return errors.Join(configErr, runtimeErr)
+}
+
+func (s settings) acquisitionPolicy(age time.Duration) cache.Policy {
+	policy := cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}
+	if age > 0 {
+		policy.Mode, policy.DefaultTTL = cache.ModeAuto, age
+		if s.profile != nil {
+			policy.Backoff = s.profile.RetryWindow()
+		}
+	}
+	return policy
 }

@@ -20,6 +20,8 @@ func TestArchiveCommandChannelsAndWireVersion(t *testing.T) {
 		want string
 	}{
 		{"help", []string{"--help"}, "", 0, "--recover"},
+		{"machine help", []string{"--help", "--json"}, "", 0, "https://github.com/gatework"},
+		{"machine help only", []string{"--json", "--root", placeholder}, "", 2, ""},
 		{"default help", nil, "", 0, "--root"},
 		{"release and protocol", []string{"--version"}, "", 0, "(archive protocol 3)\n"},
 		{"extra operand", []string{"--root", placeholder, "unexpected"}, "", 2, ""},

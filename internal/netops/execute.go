@@ -11,9 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/netops/v2/collection"
+
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/cli/cachecmd"
 
+	ncbootstrap "github.com/gatework/net-connector/bootstrap"
 	"github.com/gatework/net-connector/connector"
 	"github.com/gatework/net-connector/terminal"
 	"github.com/gatework/net-connector/transport"
@@ -27,6 +30,7 @@ import (
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/ops"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/backup"
@@ -35,20 +39,23 @@ import (
 )
 
 type runResult struct {
-	Inventory    []inventoryStatus     `json:"inventory,omitempty"`
-	CollectionID string                `json:"collection_id,omitempty"`
-	Scripts      []scriptResult        `json:"scripts,omitempty"`
-	Freshness    []cache.Freshness     `json:"-"`
-	Topology     []topologyObservation `json:"topology,omitempty"`
-	Receipts     []cache.Receipt       `json:"receipts,omitempty"`
-	Backups      []backup.FileReceipt  `json:"backups,omitempty"`
-	Operation    string                `json:"operation"`
-	Reason       string                `json:"reason,omitempty"`
-	Directory    string                `json:"directory,omitempty"`
-	Success      bool                  `json:"success"`
-	Targets      []target              `json:"targets"`
-	Batch        any                   `json:"batch,omitempty"`
-	Artifacts    []artifact            `json:"artifacts,omitempty"`
+	Concurrency  *bootstrap.ResolvedCollection `json:"concurrency,omitempty"`
+	Collections  map[string]string             `json:"collections,omitempty"`
+	Components   map[string]any                `json:"components,omitempty"`
+	Inventory    []inventoryStatus             `json:"inventory,omitempty"`
+	CollectionID string                        `json:"collection_id,omitempty"`
+	Scripts      []scriptResult                `json:"scripts,omitempty"`
+	Freshness    []cache.Freshness             `json:"-"`
+	Topology     []topologyObservation         `json:"topology,omitempty"`
+	Receipts     []cache.Receipt               `json:"receipts,omitempty"`
+	Backups      []backup.FileReceipt          `json:"backups,omitempty"`
+	Operation    string                        `json:"operation"`
+	Reason       string                        `json:"reason,omitempty"`
+	Directory    string                        `json:"directory,omitempty"`
+	Success      bool                          `json:"success"`
+	Targets      []target                      `json:"targets"`
+	Batch        any                           `json:"batch,omitempty"`
+	Artifacts    []artifact                    `json:"artifacts,omitempty"`
 }
 type artifact struct {
 	ObservedAt time.Time `json:"observed_at,omitzero"`
@@ -84,7 +91,21 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		return err
 	}
 	r.profile = s.profile
-	if action == "run" && (group == "backup" || group == "exec") {
+	if s.profile != nil && s.profile.Paths.Dir != "" && (o.maxAge > 0 || o.automaticAge) {
+		policy, _ := s.profile.ResolveCollection("netops", 0)
+		runtime := group == "topology" || group == "exec"
+		config := group == "backup" || o.kind == "both" || group == "topology" && action == "plan"
+		if o.automaticAge {
+			o.maxAge = s.profile.AutomaticAge(false, false)
+		}
+		o.configAge = policy.ReuseAge(o.maxAge, false, true)
+		o.runtimeAge = policy.ReuseAge(o.maxAge, true, false)
+		o.maxAge = policy.ReuseAge(o.maxAge, runtime, config)
+	}
+	if o.preview {
+		s.Netdisco.CacheMode = string(inventory.CacheOnly)
+	}
+	if !o.preview && action == "run" && (group == "backup" || group == "exec") {
 		r.emit("正在读取采集目标…\n")
 	}
 	var reports []inventoryStatus
@@ -108,6 +129,20 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		_ = r.render(result, o)
 		return err
 	}
+	if o.localCollection() || group == "exec" || group == "backup" || group == "topology" {
+		if err := collection.ValidateTargets(ctx, devices); err != nil {
+			return err
+		}
+	}
+	if o.preview {
+		return r.previewCollection(ctx, s, o, devices)
+	}
+	return r.executeTargets(ctx, group, action, o, s, credentials, scripts, devices, result)
+}
+
+// executeTargets starts only after target selection and command validation.
+// Preview stops before any credential lookup or admission.
+func (r Runtime) executeTargets(ctx context.Context, group, action string, o options, s settings, credentials credentialLoader, scripts map[string][]string, devices []device.Device, result runResult) error {
 	env, err := o.prepareAccess(group, action, devices, s, credentials)
 	if err != nil {
 		return err
@@ -120,19 +155,99 @@ func (r Runtime) execute(ctx context.Context, group, action string, o options, a
 		_ = r.render(result, o)
 		return &exitError{term.ExitError}
 	}
-	dialer := r.operationDialer(group, o, s, credentials)
-	batchStore, err := store.NewBatch(s.Directory, r.Now())
+	if s.profile != nil && s.profile.Paths.Dir != "" && o.needsAdmission(group, action) {
+		policy, err := o.collectionPolicy(ctx, s, len(devices))
+		if err != nil {
+			return err
+		}
+		s.Timeout, s.Parallel = policy.DeviceTimeout, policy.Parallel
+		result.Concurrency = &policy
+		var limited context.Context
+		var finish func()
+		if o.localCollection() {
+			limited, finish, err = bootstrap.BeginRefresh(ctx, s.profile, "netops", s.Parallel, o.maxAge > 0)
+		} else {
+			limited, finish, err = bootstrap.BeginCollection(ctx, s.profile, "netops", "netops", s.Parallel)
+		}
+		if err != nil {
+			return err
+		}
+		defer finish()
+		ctx = limited
+	}
+	ctx, batchStore, err := r.startBatch(ctx, &s, o.localCollection(), len(devices), &result)
 	if err != nil {
 		return err
 	}
-	result.Directory = batchStore.Root()
-	if o.localCollection() {
-		r.emit("采集目标 %d 台，并发 %d\n", len(devices), min(s.Parallel, len(devices)))
-	} else {
-		r.emit("开始 %s：%d 台，并发 %d\n", result.Operation, len(devices), s.Parallel)
-	}
+	dialer := r.operationDialer(group, o, s, credentials)
 	err = r.runOperation(ctx, group, action, devices, dialer, s, env, o, scripts, batchStore, &result)
+	result.Concurrency.Observe(ctx)
 	return r.finish(ctx, o, batchStore, &result, err)
+}
+
+func (o options) needsAdmission(group, action string) bool {
+	return o.localCollection() || o.collect || group == "backup" && (action == "run" || action == "tftp" || action == "remote") ||
+		group == "exec" && action == "run" || group == "topology" && !o.storedTopology(group)
+}
+
+func (o options) collectionPolicy(ctx context.Context, s settings, targets int) (bootstrap.ResolvedCollection, error) {
+	policy, err := s.profile.ResolveCollection("netops", o.parallel)
+	if err != nil {
+		return policy, err
+	}
+	policy.Limit(operator.LimitParallel(ctx, policy.Parallel, policy.ModuleParallel), "caller")
+	policy.Limit(targets, "targets")
+	return policy, nil
+}
+
+func (r Runtime) previewCollection(ctx context.Context, s settings, o options, devices []device.Device) error {
+	policy, err := o.collectionPolicy(ctx, s, len(devices))
+	if err != nil {
+		return err
+	}
+	dims := []string{"configuration"}
+	switch o.kind {
+	case "runtime":
+		dims = []string{"commands"}
+	case "both":
+		dims = append(dims, "commands")
+	}
+	if devices == nil {
+		devices = []device.Device{}
+	}
+	if o.json {
+		preview := map[string]any{"kind": o.kind, "targets": devices, "dimensions": dims, "concurrency": policy, "max_age": o.maxAge.String()}
+		if o.kind == "both" && s.profile != nil && s.profile.Paths.Dir != "" {
+			preview["max_age_by_dimension"] = map[string]string{"configuration": o.configAge.String(), "commands": o.runtimeAge.String()}
+		}
+		return ncli.WriteResult(r.Out, "netops.collect.preview.v1", preview, nil)
+	}
+	return term.Printf(r.Out, "设备 %d 台，并发上限 %d，采集维度 %v，复用时效 %s\n", len(devices), policy.Parallel, dims, o.maxAge)
+}
+
+// Use one worker count for admission, progress and the actual device batch.
+func (r Runtime) startBatch(ctx context.Context, s *settings, collect bool, targets int, result *runResult) (context.Context, *store.Store, error) {
+	var err error
+	if collect {
+		s.Parallel = min(targets, operator.LimitParallel(ctx, s.Parallel, 0))
+		if r.ForegroundCollection {
+			ctx, err = ncbootstrap.LocalCollection(ctx, s.Parallel)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	batchStore, err := store.NewBatch(s.Directory, r.Now())
+	if err != nil {
+		return nil, nil, err
+	}
+	result.Directory = batchStore.Root()
+	if collect {
+		r.emit("采集目标 %d 台，并发 %d\n", targets, s.Parallel)
+	} else {
+		r.emit("开始 %s：%d 台，并发 %d\n", result.Operation, targets, s.Parallel)
+	}
+	return ctx, batchStore, nil
 }
 
 // Preflight definite network access before starting a batch. When reuse is
@@ -242,6 +357,9 @@ func (r Runtime) runOperation(ctx context.Context, group, action string, devices
 			err = r.transfer(ctx, devices, dialer, s, env, o, batchStore, result)
 		}
 	case "exec":
+		if o.kind == "both" {
+			return r.collectBoth(ctx, devices, dialer, s, o, scripts[""], batchStore, result)
+		}
 		err = r.collect(ctx, devices, dialer, s, o, scripts[""], batchStore, result)
 	case "topology":
 		err = r.topology(ctx, action, devices, dialer, s, o, result)
@@ -395,7 +513,7 @@ func (r Runtime) dialer(s settings, env map[string]string, disableRecording bool
 		}
 		tr = d
 	}
-	opts := connector.Options{LoginTimeout: s.SSH.LoginTimeout, Registry: vendors.Builtin(), Credentials: credential.Env{Prefix: "NETOPS", Environ: env}, Transport: transport.Retrying{Dialer: tr, Retries: s.SSH.Retries}, Port: s.SSH.Port, Timeout: s.Timeout}
+	opts := connector.Options{LoginTimeout: s.SSH.LoginTimeout, Registry: vendors.Builtin(), Credentials: credential.Env{Prefix: "NETOPS", Environ: env}, Transport: transport.Retrying{Dialer: tr, Retries: s.SSH.Retries}, Port: s.SSH.Port, Timeout: cmp.Or(s.commandTimeout, s.Timeout)}
 	if !disableRecording {
 		open, err := (recording.Target{Root: r.env().DataRoot(), Home: r.Home}).Recorder(env)
 		if err != nil {
@@ -528,18 +646,54 @@ func (r Runtime) resolveTopologySource(ctx context.Context, s settings, o *optio
 	o.fixed = set
 	return nil
 }
-func admitCommands(group string, devices []device.Device, scripts map[string][]string, result *runResult) ([]device.Device, error) {
-	if group == "exec" {
-		for _, dev := range devices {
-			drv, err := vendors.Builtin().Lookup(dev.Platform)
-			if err != nil {
-				return nil, err
-			}
-			for _, cmd := range scripts[""] {
+
+// A single command list is shared by every selected device. Validate each
+// platform once and report failures before admitting any member of the batch.
+func validateReadCommands(devices []device.Device, commands []string, result *runResult) error {
+	reasons := make(map[string]string)
+	var first error
+	for _, d := range devices {
+		if _, seen := reasons[d.Platform]; seen {
+			continue
+		}
+		reasons[d.Platform] = ""
+		drv, err := vendors.Builtin().Lookup(d.Platform)
+		if err != nil {
+			reasons[d.Platform] = "unsupported_platform"
+		} else {
+			for _, cmd := range commands {
 				if !connector.ReadOnly(drv, cmd) {
-					return nil, failure.New(failure.CodeUnsupported, "exec").Because("command_not_readonly")
+					reasons[d.Platform] = "command_not_readonly"
+					err = failure.New(failure.CodeUnsupported, "exec").Because("command_not_readonly")
+					break
 				}
 			}
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if first != nil {
+		result.Reason = "command_rejected"
+		for i := range result.Targets {
+			row := &result.Targets[i]
+			if row.Status != "ready" {
+				continue
+			}
+			if why := reasons[row.Device.Platform]; why != "" {
+				row.Status, row.Reason = "rejected", why
+			} else {
+				row.Status, row.Reason = "not_started", "batch_rejected"
+			}
+		}
+	}
+	return first
+}
+
+func admitCommands(group string, devices []device.Device, scripts map[string][]string, result *runResult) ([]device.Device, error) {
+	if group == "exec" {
+		if err := validateReadCommands(devices, scripts[""], result); err != nil {
+			return nil, err
 		}
 	}
 	if group != "deploy" {

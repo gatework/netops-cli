@@ -98,9 +98,15 @@ func TestWorkerRejectsUnsafeAndStaleDestinations(t *testing.T) {
 				}
 			}
 			var out bytes.Buffer
-			err := Serve(context.Background(), root, strings.NewReader("{\"version\":3,\"op\":\"prepare\",\"run\":\"r\",\"file\":\"test.cfg\"}\n"), &out)
+			err := Serve(context.Background(), root, strings.NewReader("{\"version\":3,\"op\":\"prepare\",\"run\":\"r\",\"file\":\"test.cfg\",\"fixed\":true}\n"), &out)
 			if err == nil || strings.Contains(out.String(), "private") {
 				t.Fatalf("%s %v", out.String(), err)
+			}
+			if err := Recover(t.Context(), root, "test.cfg"); err == nil {
+				t.Fatal("failed prepare authorized recovery")
+			}
+			if _, err := os.Lstat(filepath.Join(root, "test.cfg")); err != nil {
+				t.Fatal("pre-existing staging lost", err)
 			}
 		})
 	}

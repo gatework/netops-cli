@@ -77,6 +77,9 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if s.emptyLocalInventory(ctx, inv, sel) {
+			return r.emptyCacheStatus(cmd, s.profile, base.json)
+		}
 		status, err := r.observations(ctx, s.Directory, inv, sel)
 		if err == nil && inv.Len() > 0 {
 			err = status.coverage(ctx, inv, sel, s.profile)
@@ -84,21 +87,42 @@ func (r Runtime) cacheStatus(base *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if base.json {
-			err = ncli.WriteCommandResult(cmd, status, nil)
-		} else {
-			err = status.render(cmd.OutOrStdout())
-		}
-		if err != nil {
-			return err
-		}
-		if status.incomplete() {
-			return &exitError{term.ExitError}
-		}
-		return nil
+		return status.write(cmd, base.json)
 	}}
 	cmd.Flags().StringVar(&root, "collection-dir", "", "本工具批次与采集目录")
 	return cmd
+}
+
+func (s *collectionObservations) write(cmd *cobra.Command, machine bool) error {
+	var err error
+	if machine {
+		err = ncli.WriteCommandResult(cmd, *s, nil)
+	} else {
+		err = s.render(cmd.OutOrStdout())
+	}
+	if err != nil {
+		return err
+	}
+	if s.incomplete() {
+		return &exitError{term.ExitError}
+	}
+	return nil
+}
+
+// A valid, empty local inventory is normal just after init. An empty
+// selection or a restricted view does not establish that the inventory is empty.
+func (s settings) emptyLocalInventory(ctx context.Context, inv *device.Inventory, sel device.Selector) bool {
+	return s.profile != nil && s.profile.Paths.Dir != "" && inv.Len() == 0 && sel.Empty() &&
+		s.Netdisco.URL == "" && operator.DeviceAuthorization(ctx) == nil
+}
+
+func (r Runtime) emptyCacheStatus(cmd *cobra.Command, profile *bootstrap.Environment, machine bool) error {
+	if machine {
+		return ncli.WriteCommandResult(cmd, collectionObservations{
+			Directory: r.latest(), Environment: profile.Name, Devices: []coverageRow{},
+		}, nil)
+	}
+	return term.Printf(cmd.OutOrStdout(), "环境 %s 的清单为空，请先在 %s 添加设备。\n", profile.Name, term.SingleLine(profile.Inventory))
 }
 
 func (s *collectionObservations) coverage(ctx context.Context, inv *device.Inventory, sel device.Selector, profile *bootstrap.Environment) error {

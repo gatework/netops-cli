@@ -121,9 +121,12 @@ type diagnosisTiming struct {
 }
 
 func newDiagnosisTiming(profile *bootstrap.Environment, historical bool) diagnosisTiming {
-	t := diagnosisTiming{configTTL: 24 * time.Hour, runtimeTTL: 24 * time.Hour}
+	t := diagnosisTiming{configTTL: bootstrap.DefaultConfigTTL, runtimeTTL: bootstrap.DefaultFastTTL}
 	if profile != nil {
 		t.configTTL, t.runtimeTTL = profile.ConfigTTL, profile.RuntimeTTL
+		if profile.Paths.Dir != "" {
+			t.runtimeTTL = profile.FastAge()
+		}
 	}
 	if !historical {
 		t.asOf = time.Now()

@@ -31,7 +31,7 @@ def initialize(home):
     settings = root / "environments/default/config"
     settings.mkdir(parents=True, mode=0o700)
     marker = root / "gatework.yml"
-    marker.write_text("layout_version: 3\n")
+    marker.write_text("layout_version: 4\n")
     marker.chmod(0o600)
     return settings
 
@@ -145,7 +145,7 @@ def check_selection(run, work, peer):
                     ]
                     database = home / DATA / "environment.sqlite"
                     initial = evidence_counts(database)
-                    all_scope = [] if tool == "netops" else ["--all"]
+                    all_scope = ["--all"]
                     for scope, codes in empty_scopes:
                         doc = run(tool, ["collect", *all_scope, *live_flags, *scope], codes=codes, home=home)
                         assert not (directory / "connections").exists() and forward.accepted == 0, (tool, scope)
@@ -157,7 +157,9 @@ def check_selection(run, work, peer):
                         assert not doc["evidence"] and not doc.get("freshness"), (tool, scope)
                         assert evidence_counts(database) == initial, (tool, scope)
                     expect(["collect", *mixed, *live_flags], both, False)
-                    sessions = 2 if tool == "swtele" else 1
+                    # The native Swtele round shares one authenticated session across
+                    # configuration and probes unless a transport is interrupted.
+                    sessions = 1
                     assert (directory / "connections").read_text().splitlines() == ["1"] * (2 * sessions), (tool, forward.accepted)
                     assert forward.accepted == sessions, (tool, "unexpected IPv6 session count", forward.accepted)
 
@@ -248,6 +250,8 @@ def operation(tool, args, code, output):
     if tool == "wireless" and args[0]=="health" and "--collect" in args:
         commands = ["health","collect"]
     expected = args[1] if args[0] == "evidence" else ".".join([tool, *commands])
+    if args[:2] == ["history", "index"] and "--dry-run" in args:
+        expected = "netops.history.index.preview"
     assert doc["schema"] == "gatework.operation.v2" and doc["operation"] == expected, details
     # Evidence is the provider envelope verbatim. It has no CLI render clock.
     assert doc["request_id"] and "result" in doc and "evidence" in doc, details
@@ -425,13 +429,56 @@ def check(binary_dir, work, netops_bin):
         assert current["result"]["rows"] and all(
             row["attempt_id"] and row["dimension"] for row in current["result"]["rows"]
         ), (provider, current)
+    versions = run("netops", ["history", "versions", "--select", "127.0.0.1"])["result"]
+    with open_evidence(work / DATA / "environment.sqlite") as db:
+        indexed = {row[0] for row in db.execute("SELECT module FROM private_config_samples_v3 JOIN collections USING(collection_id)")}
+        assert {"netops", "baseline", "fabric", "wireless"} <= indexed, indexed
+    assert versions["config_versions"] == 3 and versions["versions"], versions
+    assert all(v["raw_digest"] and v["normalized_digest"] and "raw" not in v for v in versions["versions"])
+    assert run("netops", ["history", "versions", "--select", "127.0.0.2"])["result"]["versions"] == []
     before = run("netops", ["history", "verify"])["result"]["summary"]
+    assert before["capacity"]["visible_config_versions"] == len(versions["versions"])
+    assert before["capacity"]["used_page_bytes"] > 0
+    run("netops", ["history", "compact"], (2,))
+    run("netops", ["history", "index"], (2,))
     copy = work / "before-rehearsal.sqlite"
     rehearsed = run("netops", ["history", "rehearse", "--backup", str(copy)])["result"]
     assert copy.is_file() and rehearsed["summary"]["digest"] == before["digest"]
     assert run("netops", ["history", "prune", "--dry-run"])["result"]["summary"] == before
     run("netops", ["history", "prune", "--apply"], (2,))
     print("per-dimension evidence and private copy rehearsal passed", flush=True)
+    # Simulate a pre-index private environment entirely on an exported copy.
+    legacy = work / "pre-index"
+    conf = initialize(legacy)
+    (conf / "environment.yml").write_text("inventory: inventory.yml\n")
+    (conf / "inventory.yml").write_text("devices: []\n")
+    old = legacy / DATA / "environment.sqlite"
+    old.parent.mkdir(mode=0o700, exist_ok=True)
+    shutil.copy(copy, old)
+    with closing(sqlite3.connect(old)) as db:
+        db.execute("DROP TABLE private_config_pending_v3")
+        db.execute("ALTER TABLE private_config_samples_v3 RENAME TO private_config_samples_v1")
+        db.execute("DROP TABLE private_config_cutoff_v2")
+        db.commit()
+    backup = work / "before-index.sqlite"
+    run("netops", ["history", "index", "--backup", str(backup)], (2,), home=legacy)
+    assert not backup.exists()
+    preview = run("netops", ["history", "index", "--dry-run"], home=legacy)["result"]
+    assert preview["target_version"] == 3
+    result = run("netops", ["history", "index", "--apply", "--digest", preview["digest"],
+                            "--writers-stopped", "--backup", str(backup)], home=legacy)["result"]
+    assert result["index_version"] == 3
+    with open_evidence(backup) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='private_config_samples_v3'").fetchall()
+        assert db.execute("SELECT count(version_id) FROM private_config_samples_v1").fetchone()[0]>0
+    with open_evidence(old) as db:
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='private_config_samples_v1'").fetchall()
+    for phase in ("index", "compact"):
+        if phase == "compact":
+            run("netops", ["history", "compact", "--backup", str(work / "compact.sqlite"), "--writers-stopped"], home=legacy)
+        assert run("netops", ["history", "versions", "--select", "127.0.0.1"], home=legacy)["result"] == versions, phase
+        run("netops", ["history", "verify"], home=legacy)
+    print("legacy private backup, version backfill and offline compaction passed", flush=True)
     check_exports(run, work)
     check_selection(run, work, peer)
 

@@ -22,18 +22,19 @@ import (
 )
 
 type settings struct {
-	Environments map[string]bootstrap.Environment `yaml:"environments,omitempty" json:"environments,omitempty"`
-	profile      *bootstrap.Environment
-	sources      map[string]string
-	Environment  string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
-	Snapshot     string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
-	Inventory    string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
-	Netdisco     inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
-	Directory    string                   `yaml:"directory" json:"directory"`
-	Parallel     int                      `yaml:"parallel" json:"parallel"`
-	Timeout      time.Duration            `yaml:"timeout" json:"timeout"`
-	SSH          sshSettings              `yaml:"ssh" json:"ssh"`
-	TFTP         transferSettings         `yaml:"tftp" json:"tftp"`
+	Environments   map[string]bootstrap.Environment `yaml:"environments,omitempty" json:"environments,omitempty"`
+	profile        *bootstrap.Environment
+	commandTimeout time.Duration
+	sources        map[string]string
+	Environment    string                   `yaml:"environment,omitempty" json:"environment,omitempty"`
+	Snapshot       string                   `yaml:"snapshot,omitempty" json:"snapshot,omitempty"`
+	Inventory      string                   `yaml:"inventory,omitempty" json:"inventory,omitempty"`
+	Netdisco       inventory.NetdiscoConfig `yaml:"netdisco" json:"netdisco"`
+	Directory      string                   `yaml:"directory" json:"directory"`
+	Parallel       int                      `yaml:"parallel" json:"parallel"`
+	Timeout        time.Duration            `yaml:"timeout" json:"timeout"`
+	SSH            sshSettings              `yaml:"ssh" json:"ssh"`
+	TFTP           transferSettings         `yaml:"tftp" json:"tftp"`
 }
 type sshSettings struct {
 	LoginTimeout time.Duration `yaml:"login_timeout" json:"login_timeout"`
@@ -134,14 +135,14 @@ func (r Runtime) loadDocument(ctx context.Context, o options, document bootstrap
 	if err := bootstrap.DecodeYAML(document.Body, &configured); err != nil {
 		return s, path, bootstrap.ErrConfig
 	}
-	if e.Managed() && (o.directory != "" || configured.Directory != "" || configured.Netdisco.CacheDirectory != "" || e.Environ["NETOPS_DIRECTORY"] != "" || configured.Environment != "" || len(configured.Environments) > 0) {
+	if e.Managed() && (e.Environ["NETOPS_PARALLEL"] != "" || e.Environ["NETOPS_TIMEOUT"] != "" || e.Environ["NETOPS_LOGIN_TIMEOUT"] != "" || o.directory != "" || configured.Directory != "" || configured.Netdisco.CacheDirectory != "" || e.Environ["NETOPS_DIRECTORY"] != "" || configured.Environment != "" || len(configured.Environments) > 0) {
 		return s, path, fmt.Errorf("%w: 使用 gatework.yml 选择环境，托管目录由布局决定", bootstrap.ErrConfig)
 	}
 	profile, err := r.readProfile(ctx, o, configured.Environment, document)
 	if err != nil {
 		return s, path, err
 	}
-	return r.resolveDocument(o, document, configured, profile)
+	return r.resolveDocument(o, document, configured, profile.WithModuleParallel("netops", configured.Parallel))
 }
 
 func (r Runtime) resolveDocument(o options, document bootstrap.SettingsFile, configured settings, profile *bootstrap.Environment) (settings, string, error) {
@@ -357,7 +358,10 @@ func applyProfile(s *settings, e bootstrap.Env, profile *bootstrap.Environment) 
 		}
 		s.SSH.Policy = cmp.Or(profile.SSH.HostKeyPolicy, s.SSH.Policy)
 		s.SSH.Legacy, s.SSH.Retries = profile.SSH.Legacy, profile.SSH.ConnectRetries
-		s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
+		s.commandTimeout = profile.SSH.CommandTimeout
+		if !e.Managed() {
+			s.Timeout = cmp.Or(profile.SSH.CommandTimeout, s.Timeout)
+		}
 	}
 
 }

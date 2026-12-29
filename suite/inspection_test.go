@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/v2/operator"
+	store "github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele"
 )
 
@@ -139,4 +142,77 @@ func TestUplinkExplicitClearDespiteGrowingCounters(t *testing.T) {
 	b.errors += "\n  Last clearing of \"show interface\" counters 00:00:10"
 	args := publishUplink(t, a, b)
 	requireUplinkGap(t, args, "counter_reset")
+}
+
+// The CLI and operator read the same managed profile and stored evidence.
+// A 60-minute interface or clock observation is still fresh at the defaults,
+// but a 60-minute access session is not.
+func TestInspectionManagedFreshness(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GATEWORK_HOME", root)
+	t.Setenv("GATEWORK_ENVIRONMENT", "lab")
+	t.Setenv("GATEWORK_MODULE", "netops")
+	dir := filepath.Join(root, "environments", "lab", "config")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, "gatework.yml"), "layout_version: 4\ndefault_environment: lab\n")
+	write(filepath.Join(dir, "inventory.yml"), "devices: []\n")
+	settings := filepath.Join(dir, "environment.yml")
+	const inventory = "inventory: inventory.yml\n"
+	write(settings, inventory)
+	ctx := t.Context()
+	layout, name, _, _, err := databaseProfile(ctx, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(-time.Hour)
+	cfg := portSample{"b1", "baseline", "running-config", inspectionConfig, "configuration", at}
+	ntp := portSample{"time", "swtele", "show ntp status", ntpSync, swtele.DimNTP, at}
+	auth := portSample{"sessions", "swtele", "show authentication sessions", sessionHeader + sessionAuth, swtele.DimAccessSessions, at}
+	port := portTelemetry(at, "s1", portUp)
+	for _, batch := range []store.Collection{cfg.collection(), ntp.collection(), auth.collection(), port} {
+		if err := store.Publish(ctx, layout.DatabaseTarget(name), name, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ name, settings, portStatus, sessionStatus, portGap string }{
+		{"default", "", "ok", "partial", ""},
+		{"explicit fast", "freshness: {fast: 90m}\n", "ok", "ok", ""},
+		{"tight runtime", "freshness: {runtime: 45m}\n", "partial", "partial", "swtele.stale_evidence"},
+		{"tight configuration", "freshness: {running_config: 45m}\n", "partial", "partial", "baseline.stale_evidence"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(settings, inventory+tc.settings)
+			args := input{"environment": "lab", "port": "Gi1/0/1", "device_key": port.Devices[0].Receipt.DeviceKey(), "configuration_id": "b1", "runtime_id": "s1"}
+			for _, in := range []input{args, currentPortArgs(args)} {
+				got := callPortCheck(t, in)
+				if got.Status != tc.portStatus || (tc.portGap != "" && (len(got.Issues) != 1 || got.Issues[0].Code != tc.portGap)) {
+					t.Errorf("port %s: %+v", got.Result.Selection, got)
+				}
+				if in["current"] != true {
+					in["runtime_id"] = "sessions"
+				}
+				if doc := inspectFixture(t, "access", in); doc["status"] != tc.sessionStatus {
+					t.Errorf("access: %+v", doc)
+				}
+				if in["current"] != true {
+					in["runtime_id"] = "time"
+				}
+				delete(in, "port")
+				if doc := inspectFixture(t, "clock", in); doc["status"] != tc.portStatus {
+					t.Errorf("clock: %+v", doc)
+				}
+			}
+		})
+	}
 }

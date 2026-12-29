@@ -112,10 +112,7 @@ func (r Runtime) topologyEvidence(ctx context.Context, action string, ds []devic
 	if err != nil {
 		return nil, err
 	}
-	policy := cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}
-	if o.maxAge > 0 {
-		policy.Mode, policy.DefaultTTL = cache.ModeAuto, o.maxAge
-	}
+	policy := s.acquisitionPolicy(o.maxAge)
 	req := ops.RefreshRequest{Devices: ds, Probes: probes, Dimensions: dims, Dialer: d, Snapshots: snaps, RequireIdentity: true, Policy: policy, Workers: s.Parallel, Timeout: s.Timeout, Now: r.Now}
 	req.Eligible = func(ctx context.Context, dev device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
 		_, err := neighborsFrom(ctx, c, dev.Platform)

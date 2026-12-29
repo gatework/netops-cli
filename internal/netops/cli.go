@@ -1,6 +1,7 @@
 package netops
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,9 +31,12 @@ type Runtime struct {
 	delivery *ncli.Delivery
 	// Extend installs cross-domain operations in the suite executable.
 	Extend func(*cobra.Command)
+	// ForegroundCollection is set only by the standalone collect entry point.
+	ForegroundCollection bool
 
 	profile             *bootstrap.Environment
 	operatorEnvironment *string
+	linked              bool // Even unbound linked invocations must omit human-only write controls.
 	collectionRoot      string
 	quiet               bool
 	outputErr           *error
@@ -45,18 +49,22 @@ type Runtime struct {
 	Now                 func() time.Time
 }
 type options struct {
-	reports           *[]inventoryStatus
-	environment       string
-	offline           bool
-	fixed             *snapshot.Set
-	selection         device.Selector
-	selectionSnapshot string
-	snapshot          string
-	maxAge            time.Duration
-	acquire           bool
-	collect           bool
-	failOn            string
-	canonical         string
+	reports               *[]inventoryStatus
+	environment           string
+	offline               bool
+	fixed                 *snapshot.Set
+	selection             device.Selector
+	selectionSnapshot     string
+	snapshot              string
+	maxAge                time.Duration
+	configAge, runtimeAge time.Duration
+	automaticAge          bool
+	acquire               bool
+	collect               bool
+	failOn                string
+	canonical             string
+	kind                  string
+	preview               bool
 
 	noSettings                                                                                                             bool
 	details                                                                                                                bool
@@ -154,11 +162,22 @@ func (r Runtime) Commands() *cobra.Command {
 	if r.operatorEnvironment == nil {
 		if group, _, err := root.Find([]string{"settings"}); err == nil {
 			r.addLayoutCommands(group)
+			r.addControls(root, group)
 		}
 	}
 	if r.Extend != nil {
 		r.Extend(root)
 	}
+	(ncli.Workflows{
+		Query:    []string{"inventory", "topology", "locate", "path"},
+		Inspect:  []string{"access-check", "clock-check", "port-check", "uplink-check", "check", "diagnose", "compare"},
+		Collect:  []string{"collect", "exec", "jobs", "schedule"},
+		Evidence: []string{"cache", "snapshot", "history", "evidence", "export", "backup"},
+		Change:   []string{"change"},
+		Settings: []string{"settings", "doctor"},
+		Modules:  []string{"swtele", "fabric", "baseline", "wireless", "firemon", "bam"},
+		Tools:    []string{"suite", "version", "describe"},
+	}).Apply(root)
 	ncli.Configure(root)
 	return root
 }
@@ -193,6 +212,12 @@ func (e *exitError) ExitStatus() int { return e.code }
 
 func (e *exitError) Error() string { return "命令未完成" }
 func safeError(err error) string {
+	if issue, ok := term.IssueOf(err); ok && issue.Code == "operation_failed" && issue.Reason == "sample_active" {
+		return "该环境的同模块采样正在运行。请用 netops schedule sample status --id 执行ID --environment 原环境 查看原任务，结束后再启动"
+	}
+	if issue, ok := errors.AsType[saveIssueError](err); ok {
+		return issue.Error()
+	}
 	if errors.Is(err, errOccupiedRoot) {
 		return errOccupiedRoot.Error()
 	}
@@ -292,11 +317,7 @@ func (r Runtime) commands() *cobra.Command {
 	for _, group := range []string{"backup", "inventory", "exec", "topology"} {
 		root.AddCommand(r.operationGroup(group, &base))
 	}
-	ncli.ApplySections(root,
-		ncli.Section{ID: "collection", Title: "设备与采集", Commands: []string{"inventory", "collect", "exec", "backup"}},
-		ncli.Section{ID: "network", Title: "拓扑与变更", Commands: []string{"topology", "change"}},
-		ncli.Section{ID: "evidence", Title: "证据与设置", Commands: []string{"cache", "snapshot", "settings", "version"}},
-	)
+
 	return root
 }
 
@@ -308,6 +329,9 @@ func (r Runtime) operationGroup(group string, base *options) *cobra.Command {
 		c := &cobra.Command{Use: action, Short: groupDescription(group) + "：" + action, Args: cobra.NoArgs}
 		c.RunE = func(c *cobra.Command, args []string) error {
 			selected := o.withGlobals(base)
+			if c.Flags().Changed("parallel") && (selected.parallel < 1 || selected.parallel > 500) {
+				return ncli.WithIssue(ncli.ErrUsage, "parallel", "invalid_value")
+			}
 			if c.Flags().Lookup("select") != nil {
 				sel, err := ncli.DeviceSelector(c)
 				if err != nil {
@@ -393,6 +417,51 @@ func (o options) withGlobals(base *options) options {
 	return o
 }
 
+func resolveCollection(o *options, c *cobra.Command, managed bool) error {
+	var err error
+	o.kind, err = ncli.CollectionKind(c)
+	if err != nil {
+		return err
+	}
+	if c.Flags().Changed("dimension") {
+		values, _ := c.Flags().GetStringArray("dimension")
+		if len(values) != 1 {
+			return ncli.WithIssue(ncli.ErrUsage, "dimension", "invalid_value")
+		}
+		switch values[0] {
+		case "configuration":
+			o.kind = "running-config"
+		case "commands":
+			o.kind = "runtime"
+		default:
+			return ncli.WithIssue(ncli.ErrUsage, "dimension", "unsupported")
+		}
+	}
+	if managed {
+		if c.Flags().Changed("sample") {
+			return ncli.WithIssue(ncli.ErrUsage, "sample", "retired")
+		}
+		selectSet := c.Flags().Changed("select")
+		if o.all && selectSet || !o.preview && !o.all && !selectSet {
+			return ncli.WithIssue(ncli.ErrUsage, "select", "choose_all_or_select")
+		}
+	}
+	hasCommands := c.Flags().Changed("command") || c.Flags().Changed("commands-file")
+	if hasCommands && o.kind == "running-config" || !hasCommands && (o.kind == "runtime" || o.kind == "both") {
+		return ncli.WithIssue(ncli.ErrUsage, "command", "kind_requires_matching_commands")
+	}
+	if o.kind == "" {
+		o.kind = "running-config"
+		if hasCommands {
+			o.kind = "runtime"
+		}
+	}
+	if err := ncli.ValidateCollection(true, o.maxAge); err != nil {
+		return err
+	}
+	return nil
+}
+
 // collectCommand uses the same read-only workflows and reports as backup run
 // and exec run. An explicit command always goes through the driver's admission.
 func (r Runtime) collectCommand(base *options) *cobra.Command {
@@ -407,11 +476,12 @@ func (r Runtime) collectCommand(base *options) *cobra.Command {
 			}
 			o.selection = sel
 			o.canonical = "netops.collect"
-			if err := ncli.ValidateCollection(true, o.maxAge); err != nil {
+			o.automaticAge = !c.Flags().Changed("max-age") && operator.DeviceAuthorization(c.Context()) == nil
+			if err = resolveCollection(&o, c, r.env().Managed()); err != nil {
 				return err
 			}
 			group := "backup"
-			if c.Flags().Changed("command") || c.Flags().Changed("commands-file") {
+			if o.kind != "running-config" {
 				group = "exec"
 			}
 			r.Out = c.OutOrStdout()
@@ -419,6 +489,13 @@ func (r Runtime) collectCommand(base *options) *cobra.Command {
 		},
 	}
 	bindOptions(cmd, &o, "collect")
+	ncli.KindFlag(cmd)
+	cmd.Flags().StringArray("dimension", nil, "按 configuration 或 commands 选择采集维度")
+	ncli.SetChoices(cmd.Flags().Lookup("dimension"), "configuration", "commands")
+	cmd.Flags().BoolVar(&o.preview, "dry-run", false, "使用本地清单预览目标、并发和执行范围")
+	ncli.SetPreviewSchema(cmd, "netops.collect.preview.v1")
+	cmd.Flags().Lookup("all").Usage = "显式选择清单中的全部设备，与 --select 互斥"
+	_ = cmd.Flags().MarkHidden("sample")
 	ncli.CollectionFlags(cmd.Flags(), nil, &o.maxAge)
 	cmd.Flags().BoolVar(&o.details, "details", false, "显示逐设备结果与批次报告路径")
 	return cmd
@@ -507,24 +584,56 @@ func (r Runtime) settingsCommand(base *options) *cobra.Command {
 	show.Short = "显示设置来源和实际生效的公开设置"
 	show.RunE = validator.show
 	defaultCmd := &cobra.Command{Use: "defaults", Short: "显示内置设置", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+		if preview, _ := c.Flags().GetBool("templates"); preview {
+			env := r.env()
+			files := starterPreview(cmp.Or(base.environment, env.EnvironmentName(nil)))
+			if json, _ := c.Flags().GetBool("json"); json {
+				return ncli.WriteCommandResult(c, map[string]any{"templates": files}, nil)
+			}
+			return term.Printf(c.OutOrStdout(), "%s", templateText(files))
+		}
 		return r.printSettings(c, defaults(r.env()), bootstrap.SettingsFile{})
 	}}
-	initCmd := &cobra.Command{Use: "init", Short: "创建用户默认设置，保留已有文件", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
-		path, err := initialize(c.Context(), r.env())
-		if err != nil {
-			return err
-		}
-		json, _ := c.Flags().GetBool("json")
-		if json {
-			return ncli.WriteCommandResult(c, map[string]string{"path": path}, nil)
-		}
-		return term.Printf(c.OutOrStdout(), "配置文件：%s\n", path)
-	}}
+	defaultCmd.Flags().Bool("templates", false, "预览起步文件及可选项的注释，不读取现有凭据")
+	initCmd := &cobra.Command{Use: "init", Short: "创建带注释的项目、环境、模块、清单和凭据模板，保留已有文件",
+		Example: "  netops settings defaults --templates\n  netops settings init --environment prd --module baseline\n  netops settings validate --all-environments", Args: cobra.NoArgs, RunE: func(c *cobra.Command, _ []string) error {
+			path, name, err := r.initSettings(c, base.environment)
+			if err != nil {
+				return err
+			}
+			json, _ := c.Flags().GetBool("json")
+			if json {
+				return ncli.WriteCommandResult(c, map[string]string{"path": path}, nil)
+			}
+			if name == "" {
+				return term.Printf(c.OutOrStdout(), "配置文件：%s\n", path)
+			}
+			return term.Printf(c.OutOrStdout(), `配置文件：%s
+环境目录：environments/%s/（已有文件保留）
+请先核对 config/inventory.yml、可信主机和 secrets/devices.env，再运行 netops settings validate --all-environments。
+可用 netops settings defaults --templates 查看全部起步示例。
+`, path, name)
+		}}
+	initCmd.Flags().Bool("interactive", false, "在终端选择环境和模块，确认后创建")
+	initCmd.Flags().StringArray("module", nil, "补建指定模块设置，可重复")
+	var names []string
+	for _, spec := range modules() {
+		names = append(names, spec.Name)
+	}
+	ncli.SetChoices(initCmd.Flags().Lookup("module"), names...)
 	group.AddCommand(defaultCmd, initCmd)
 	return group
 }
 
 func (r Runtime) publicSettings(s settings, doc bootstrap.SettingsFile) settingsResult {
+	// Publish the same read defaults used by collect. Leave the mutation
+	// and transfer settings held by the runtime untouched.
+	var collection *bootstrap.ResolvedCollection
+	if r.env().Managed() {
+		policy, _ := s.profile.ResolveCollection("netops", 0)
+		collection = &policy
+		s.Parallel, s.Timeout, s.SSH.LoginTimeout = policy.Parallel, policy.DeviceTimeout, policy.LoginTimeout
+	}
 	if e := r.env(); e.Managed() && s.SSH.KnownHosts == "" {
 		// settings defaults describes paths without opening the files.
 		s.SSH.KnownHosts = e.Paths("").KnownHosts()
@@ -546,7 +655,7 @@ func (r Runtime) publicSettings(s settings, doc bootstrap.SettingsFile) settings
 	if s.profile == nil && s.Inventory != "" && r.Environ["NETOPS_INVENTORY"] != "" {
 		locations.InventorySource = "NETOPS_INVENTORY"
 	}
-	return settingsResult{Locations: locations, Settings: s, PathSources: s.sources}
+	return settingsResult{Locations: locations, Collection: collection, Settings: s, PathSources: s.sources}
 }
 
 func (r Runtime) printSettings(c *cobra.Command, s settings, doc bootstrap.SettingsFile) error {
