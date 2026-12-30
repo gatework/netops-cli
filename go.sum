@@ -98,8 +98,8 @@ github.com/gatework/netparse v0.6.0 h1:8wpeCNfQNHvcI4cdMAuE5zT0vise1s81FmR8omMvf
 github.com/gatework/netparse v0.6.0/go.mod h1:D/xNQj0CPW8xjXNNQ/36sgw3MDpjFTH20KP/aAjF5yI=
 github.com/gatework/swtele v0.28.0 h1:lMySymYBgrv7V6Nd/wC1OLMo4nHbRx4WZpiNJxOQPJM=
 github.com/gatework/swtele v0.28.0/go.mod h1:2K5yT4u/RdFeRTphwXmrAQFvR9EWvXwULsdRbXruumQ=
-github.com/gatework/wireless v0.30.0 h1:K9iX4Sjf8HIs4Aq5525XE0Sg+mlAUL/TchO/wck80Ys=
-github.com/gatework/wireless v0.30.0/go.mod h1:kY1Zg/RrEdsxqNjMBL39dnQITl7Q6yi+hvWg7yBYC4Q=
+github.com/gatework/wireless v0.31.0 h1:ba18vfiI9lh+jYoeA+gBxxggxVm0hPssgDcmH3WIJnw=
+github.com/gatework/wireless v0.31.0/go.mod h1:kY1Zg/RrEdsxqNjMBL39dnQITl7Q6yi+hvWg7yBYC4Q=
 github.com/gliderlabs/ssh v0.3.8 h1:a4YXD1V7xMF9g5nTkdfnja3Sxy1PVDCj1Zg4Wb8vY6c=
 github.com/gliderlabs/ssh v0.3.8/go.mod h1:xYoytBv1sV0aL3CavoDuJIQNURXkkfPA/wxQ1pL1fAU=
 github.com/gobwas/glob v1.1.0 h1:CS8tIr7+5fu50N+tKsQy3osOU5jmhjHv0/ildcKAn2Q=

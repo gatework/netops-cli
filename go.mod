@@ -82,7 +82,7 @@ require (
 	github.com/gatework/net-connector v0.32.0
 	github.com/gatework/netops/v2 v2.12.0
 	github.com/gatework/swtele v0.28.0
-	github.com/gatework/wireless v0.30.0
+	github.com/gatework/wireless v0.31.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
 	go.yaml.in/yaml/v3 v3.0.6

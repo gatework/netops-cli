@@ -46,7 +46,7 @@ func evidenceRoute(op operator.Operation) bool {
 		return module == "baseline" && op.Effect == "collect"
 	case "collections", "members", "model", "current":
 		return op.Effect == "read"
-	case "controller.list", "controller.get", "ap.list", "ap.get", "ap.check", "radio.list", "bss.list", "config.aps", "config.services", "service.check", "radio.check",
+	case "collection.resolve", "ap.peers", "risk.summary", "controller.list", "controller.get", "ap.list", "ap.get", "ap.check", "radio.list", "bss.list", "config.aps", "config.services", "service.check", "radio.check",
 		"client.list", "client.associations", "auth.sessions", "client.diagnose", "assessment.list":
 		return module == "wireless" && op.Effect == "read"
 	case "risk.list", "risk.compare", "reproject":
@@ -69,7 +69,7 @@ func wireFlagName(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 
 func evidenceDeclaration() *cobra.Command {
 	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、基线偏差、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
-		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.config.aps --collection-id ID --device-key KEY\n  netops evidence wireless.ap.check --collection-id ID --device-key KEY\n  netops evidence wireless.radio.check --collection-id ID --device-key KEY --ap-key AP --radio-id 1\n  netops evidence wireless.service.check --collection-id ID --device-key KEY --target 02:00:5e:20:00:11\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.baseline.evaluate --collection-id ID --subject-id REF\n  netops evidence netops.fabric.compliance --fabric-collection-id ID --baseline-collection-id BASE --subject-id REF\n  netops evidence fabric.refresh.one --collection-id ID --subject-id REF --dimension configuration"}
+		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.collection.resolve --operation ap.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY --ap-id 3 --inventory-only\n  netops evidence wireless.ap.peers --collection-id ID --device-key KEY --ap-key AP\n  netops evidence wireless.risk.summary --collection-id ID --confirmation needs_verification\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.config.aps --collection-id ID --device-key KEY\n  netops evidence wireless.ap.check --collection-id ID --device-key KEY\n  netops evidence wireless.radio.check --collection-id ID --device-key KEY --ap-key AP --radio-id 1\n  netops evidence wireless.service.check --collection-id ID --device-key KEY --target 02:00:5e:20:00:11\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.baseline.evaluate --collection-id ID --subject-id REF\n  netops evidence netops.fabric.compliance --fabric-collection-id ID --baseline-collection-id BASE --subject-id REF\n  netops evidence fabric.refresh.one --collection-id ID --subject-id REF --dimension configuration"}
 	f := c.Flags()
 	// Operator.CommandLine emits literal wire names such as collection_id.
 	// Normalize these aliases to the hyphenated flags shown by --help.
@@ -80,13 +80,7 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("baseline-collection-id", "", "已有独立 Baseline 策略结果的批次")
 	f.String("device-key", "", "该批次中的设备键")
 	f.String("table", "", "模型表名，见 describe 模块.model")
-	f.String("ap-key", "", "控制器内的 AP 关联键")
-	f.Int("radio-id", 0, "射频编号，从 1 开始")
-	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
-	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
-	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
-	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
-	f.Bool("weak", false, "筛选弱信号终端")
+	addWirelessEvidenceFlags(f)
 	f.String("rule", "", "无线巡检规则 ID 或基线规则目录返回的引用")
 	f.String("severity", "", "风险级别")
 	f.String("before", "", "上一页的 next_before、无线较早批次 ID 或 Fabric 较早评估 ID")
@@ -120,6 +114,22 @@ func evidenceDeclaration() *cobra.Command {
 	f.StringArray("select", nil, "刷新时必须显式选择设备，可重复")
 	f.StringArray("exclude", nil, "从刷新范围排除设备，可重复")
 	return c
+}
+
+func addWirelessEvidenceFlags(f *pflag.FlagSet) {
+	f.String("operation", "", "选择批次的目标查询，如 ap.list")
+	f.String("mgmt-ip", "", "无线控制器管理 IP")
+	f.Int("ap-id", 0, "无线 AP 编号")
+	f.String("ap-ip", "", "无线 AP 地址")
+	f.Bool("inventory-only", false, "只查 AP 清单，不读取终端表")
+	f.String("confirmation", "", "无线风险核实状态 observed 或 needs_verification")
+	f.String("ap-key", "", "控制器内的 AP 关联键")
+	f.Int("radio-id", 0, "射频编号，从 1 开始")
+	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
+	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
+	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
+	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
+	f.Bool("weak", false, "筛选弱信号终端")
 }
 
 func addBaselineEvidenceFlags(f *pflag.FlagSet) {
@@ -166,6 +176,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	var err error
 	for _, name := range []string{
 		"environment", "collection-id", "previous-collection-id", "fabric-collection-id", "baseline-collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
+		"operation", "mgmt-ip", "ap-id", "ap-ip", "inventory-only", "confirmation",
 		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
 		"report", "topic", "platform", "objects", "finding-id", "snapshot-id", "revision",
 		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
@@ -176,9 +187,9 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		}
 		key := strings.ReplaceAll(name, "-", "_")
 		switch name {
-		case "weak", "objects":
+		case "weak", "objects", "inventory-only":
 			fields[key], err = f.GetBool(name)
-		case "limit", "offset", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
+		case "limit", "offset", "ap-id", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
 		case "fields":
 			fields[key], err = f.GetStringSlice(name)
