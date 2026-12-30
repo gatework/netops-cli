@@ -77,10 +77,10 @@ require (
 require (
 	github.com/gatework/bam-cli v0.11.0
 	github.com/gatework/baseline v0.27.0
-	github.com/gatework/fabric v0.35.0
+	github.com/gatework/fabric v0.36.0
 	github.com/gatework/firemon v0.36.0
 	github.com/gatework/net-connector v0.32.0
-	github.com/gatework/netops/v2 v2.14.0
+	github.com/gatework/netops/v2 v2.15.0
 	github.com/gatework/swtele v0.31.0
 	github.com/gatework/wireless v0.32.0
 	github.com/spf13/cobra v1.10.2

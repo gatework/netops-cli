@@ -39,8 +39,12 @@ func completeControllers(record wireless.AssociationReport) bool {
 }
 
 func (r *pathReport) associations(ctx context.Context, path string, q pathRequest, ref pathCollection, doc *taskResult, in input) error {
-	for _, address := range []string{q.Source, q.Destination} {
-		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{DBPath: path, CollectionID: ref.ID, Subject: address, Selector: q.Selector})
+	for i, address := range []string{q.Source, q.Destination} {
+		selector := q.regionalSelector()
+		if site := []string{q.SrcScope.Region, q.DstScope.Region}[i]; site != "" {
+			selector = q.Selector.WithSites(site)
+		}
+		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{DBPath: path, CollectionID: ref.ID, Subject: address, Selector: selector})
 		if err != nil {
 			return err
 		}

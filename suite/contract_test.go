@@ -211,12 +211,15 @@ func checkHandoff(t *testing.T, module string) {
 		}
 		Status string
 	}
-	confirm := ref
+	want := []string{module, "change", "--show", ref, "--environment", "lab"}
 	if module == "firemon" {
-		confirm = "CONFIRM_DIGEST"
+		want = []string{module, "change", "--apply", ref, "--confirm", "CONFIRM_DIGEST", "--environment", "lab"}
 	}
-	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Status != "requires_operator" || !slices.Equal(doc.Result.CLI, []string{module, "change", "--apply", ref, "--confirm", confirm, "--environment", "lab"}) {
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Status != "requires_operator" || !slices.Equal(doc.Result.CLI, want) {
 		t.Fatalf("incomplete handoff: %v %s", err, &out)
+	}
+	if module == "fabric" && (!strings.Contains(doc.Result.Usage, "--show "+ref) || strings.Contains(doc.Result.Usage, "--apply") || strings.Contains(doc.Result.Usage, "--confirm")) {
+		t.Fatalf("Fabric handoff must start with review: %v", doc.Result.Usage)
 	}
 	if module == "firemon" && (!strings.Contains(doc.Result.Usage, "--confirm-scope") || !strings.Contains(doc.Result.Usage, "--environment lab")) {
 		t.Fatalf("incomplete approval instructions: %v", doc.Result.Usage)

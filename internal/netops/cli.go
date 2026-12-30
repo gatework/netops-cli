@@ -212,6 +212,9 @@ func (e *exitError) ExitStatus() int { return e.code }
 
 func (e *exitError) Error() string { return "命令未完成" }
 func safeError(err error) string {
+	if issue, ok := term.IssueOf(err); ok && issue.Code == "operation_failed" && issue.Reason == "fabric_identity" {
+		return "无法建立 Fabric 查询身份。请核对环境和已配置的 GATEWORK_IDENTITY_KEY_FILE 或该环境的默认身份密钥及读取权限"
+	}
 	if issue, ok := term.IssueOf(err); ok && issue.Code == "operation_failed" && issue.Reason == "sample_active" {
 		return "该环境的同模块采样正在运行。请用 netops schedule sample status --id 执行ID --environment 原环境 查看原任务，结束后再启动"
 	}
