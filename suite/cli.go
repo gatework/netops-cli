@@ -298,7 +298,11 @@ func renderNotices(c *cobra.Command, doc input) error {
 		if argv[0] != "netops" {
 			argv = append([]string{"netops"}, argv...)
 		}
-		if _, err := fmt.Fprintf(w, "需授权补采  %s\n", term.ShellCommand(argv)); err != nil {
+		title := "需授权补采"
+		if next["operation"] == "baseline.assess" {
+			title = "只读复查"
+		}
+		if _, err := fmt.Fprintf(w, "%s  %s\n", title, term.ShellCommand(argv)); err != nil {
 			return err
 		}
 	}

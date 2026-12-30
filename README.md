@@ -12,6 +12,10 @@
 
 以上命令均读取本地记录。可加 `--environment lab` 切换环境。
 
+用 `netops baseline check --offline --save shift-001` 固定报告，再用 `netops baseline issues list --from shift-001` 查看未结偏差，`netops baseline issues gaps --from shift-001` 排查缺证。使用配套 Baseline 候选版本。脚本仍可用 `netops evidence baseline.findings --report shift-001 --json` 获取原子数据。
+
+接班时用 `netops baseline issues reports` 找到报告，再用 `netops baseline issues handoff --before morning --after evening` 核对新增、持续、缺证和待复验项。追加 `--json` 获取结构化结果。后次通过仍需独立配置证据复验。
+
 ## 首次配置与定时采集
 
 `netops settings defaults --templates` 显示所有起步模板。显式执行 `netops settings init --environment prd` 写入带注释的项目设置、环境设置、清单、模块参考文件和仅含注释的设备凭据文件。已有文件保留。编辑清单、配置可信主机及私有凭据后，执行 `netops settings validate --all-environments`。
@@ -57,11 +61,45 @@ netops port-check --environment lab --device-key "$KEY" --port Gi1/0/1 \
   --configuration-id "$CFG" --runtime-id "$RUN" --json
 ```
 
+使用配套 Baseline 版本时，`port-check` 和 `access-check` 还可用配置模型或问题诊断返回的物理接口 `object_key`。同时指定两份已授权的独立批次。此方式与 `--port`、`--current` 互斥。只有原批次中可以唯一定位的对象才会参与联查，运行观测不得早于配置观测。接口别名冲突、对象缺失或证据不足时保留未知。
+
+```sh
+netops port-check --environment lab --device-key "$KEY" --object-key "$OBJ" \
+  --configuration-id "$CFG" --runtime-id "$RUN" --json
+netops access-check --environment lab --device-key "$KEY" --object-key "$OBJ" \
+  --configuration-id "$CFG" --runtime-id "$SESSIONS" --json
+```
+
 结果的 `selection` 标记 `pinned` 或 `current`。后者只查该设备的配置和接口维度。若最新尝试失败、复用历史、迟到或与回读索引不符，保留可信侧事实并报告缺口。只有查到的批次才返回 ID。保存这对 ID 后可按第一份证据复盘。
 
 `admin_comparison` 对照配置与实测管理状态，`link_observation` 只说明链路。时间跨度超过五分钟、来源不可信或跨越任一侧变更时，核对 `issues` 和 `next_step`。本操作不连接设备、不销项，`service_recovery` 恒为 `not_verified`。
 
 ## 基线原子问答
+
+从交接班开始时，先取正式报告目录中的 `report_ref`。下例 `BEFORE`、`AFTER` 对应两份不同报告，`GROUP` 取自本次汇总的 `group_ref`。续页保留全部筛选项，使用 `--revision` 和 `--offset` 传回查询版本与 `next_offset`。
+
+```sh
+export GATEWORK_ENVIRONMENT=lab
+netops evidence baseline.report.list --json
+netops evidence baseline.risk.compare --before-ref "$BEFORE" --after-ref "$AFTER" --state new --severity high --json
+netops evidence baseline.findings --report-ref "$AFTER" --group-by site --json
+netops evidence baseline.findings --report-ref "$AFTER" --group-ref "$GROUP" --state open --json
+netops evidence baseline.gaps --report-ref "$AFTER" --group-ref "$GROUP" --json
+```
+
+核对正式标准和单项整改时用同一份报告。设备键和问题 ID 取自该报告，关联对象须由操作员确认。
+
+```sh
+netops evidence baseline.standard.explain --report-ref "$AFTER" --device-key "$DEVICE" --rule ntp.servers --json
+netops evidence baseline.finding.repair_preview --report-ref "$AFTER" --device-key "$DEVICE" --finding-id "$FINDING" --json
+netops baseline check --snapshot "$SNAPSHOT" --policy proposed.yml --impact --offline --json
+```
+
+巡检若提供 `baseline.findings` 后续查询，保留 `--patrol-ref`、设备键、规则和原采集批次。找不到原对象时需核对批次与策略。
+
+明确要求最近两份时才使用 `baseline.report.list --latest`。范围一致且次序唯一时才会建议比较。生成时间只决定目录顺序。比较结果包含可比设备检查项数量，`observed_pass` 仍需独立复验。
+
+单设备动态检查可在 `baseline.assess`、`baseline.findings` 和 `baseline.gaps` 上使用 `--view compact`。读取结果时兼顾页级公共设备和证据引用。后续查询或诊断传回 `--assessment-ref`，保留同一固定配置、设备和规则范围，遇到 `assessment_changed` 时重新评估。
 
 先选定环境和固定证据。报告使用环境 `artifacts/` 下的相对名称。设备键取自同批次或同快照的成员。每条命令均可独立调用。
 

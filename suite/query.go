@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	policy "github.com/gatework/baseline/operator"
@@ -19,6 +20,7 @@ import (
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/operator"
 	store "github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
 )
 
 // database resolves the same environment used by the professional CLIs.
@@ -68,7 +70,7 @@ func readAssessments(ctx context.Context, in input) (*taskResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	missing := map[string][]string{}
+	missing := &assessmentGaps{collect: map[string][]string{}}
 	timing := newDiagnosisTiming(profile, property(in, "collection") != "")
 	doc.environment = env
 	ctx = store.WithPrivateEnvironment(ctx, env)
@@ -77,37 +79,63 @@ func readAssessments(ctx context.Context, in input) (*taskResult, error) {
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		doc.gap("environment_missing")
-		if property(in, "collection") == "" {
-			doc.suggest("baseline.check.collect", env, in)
-			doc.suggest("wireless.health.collect", env, in)
-		}
 		return doc, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if len(missing) > 0 || doc.total == 0 {
+	if missing.any || doc.total == 0 {
 		doc.gap("assessment_unavailable")
 	}
-	if doc.total == 0 && property(in, "collection") == "" {
-		doc.suggest("baseline.check.collect", env, in)
-		doc.suggest("wireless.health.collect", env, in)
+	doc.status = term.AssessmentStatus(len(doc.issues) > 0, doc.status == "findings", false)
+	missing.suggest(doc, env, selected.exclude, property(in, "collection") != "")
+	return doc, nil
+}
+
+// A collection exists separately from its evaluation. Replay indexed
+// configuration evidence first. No live recommendation can widen the
+// authorized, observed scope to the caller's entire selection.
+type assessmentGaps struct {
+	any     bool
+	replay  []store.MemberRef
+	collect map[string][]string
+}
+
+var baselineReplay = sync.OnceValue(func() operator.Operation {
+	ops := policy.AtomicOperations()
+	bindEvidenceReads(ops)
+	op, _ := lookup(ops, "baseline.assess")
+	return op
+})
+
+func (g *assessmentGaps) suggest(doc *taskResult, env string, exclude []string, pinned bool) {
+	for _, ref := range g.replay {
+		doc.addAction(baselineReplay(), input{"environment": env, "collection_id": ref.CollectionID, "device_key": ref.DeviceKey})
 	}
-	if property(in, "collection") != "" {
-		return doc, nil
+	if pinned {
+		return
 	}
-	for _, module := range slices.Sorted(maps.Keys(missing)) {
+	for _, module := range slices.Sorted(maps.Keys(g.collect)) {
 		action := assessmentAction(module)
 		if action != "" {
-			scope := input{"select": selected.include, "exclude": selected.exclude, "collection": in["collection"]}
-			if len(selected.include) == 0 {
-				doc.suggestTargets(action, env, scope, missing[module])
-				continue
-			}
-			doc.suggest(action, env, scope)
+			doc.suggestTargets(action, env, input{"exclude": exclude}, g.collect[module])
 		}
 	}
-	return doc, nil
+}
+
+func (g *assessmentGaps) record(doc *taskResult, ref store.MemberRef, d device.Device, module string, replay bool) {
+	g.any = true
+	if replay {
+		// A single-device operation is useful only for a row on this page.
+		// Bound the number of suggestions independently of the number of checks.
+		if doc.total > doc.offset && doc.total <= doc.offset+doc.limit && len(g.replay) < 3 && !slices.Contains(g.replay, ref) {
+			g.replay = append(g.replay, ref)
+		}
+		return
+	}
+	if d.Validate() == nil {
+		g.collect[module] = append(g.collect[module], "id="+d.ID+",ip="+d.Mgmt.String())
+	}
 }
 
 func assessmentAction(module string) string {
@@ -243,7 +271,7 @@ func (t diagnosisTiming) assessmentIssue(module, finished, observed string) stri
 	return ""
 }
 
-func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing map[string][]string) error {
+func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection string, sel device.Selector, doc *taskResult, missing *assessmentGaps) error {
 	claims, err := authorizedClaims(ctx, db, sel, "WHERE r.rank=1", collection)
 	if err != nil {
 		return err
@@ -262,10 +290,15 @@ func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection 
 	// second ranking and a private device JSON decode for every finding.
 	rows, err := db.QueryContext(ctx, `SELECT r.collection_id,c.module,r.failure,r.device_key,
  f.rule,f.status,f.severity,f.observation_id,c.finished_at,
- CASE WHEN coalesce(f.observation_id,'')='' THEN c.finished_at ELSE o.observed_at END FROM json_each(?) j
+ CASE WHEN coalesce(f.observation_id,'')='' THEN coalesce(cfg.observed_at,c.finished_at) ELSE o.observed_at END,
+ cfg.observed_at FROM json_each(?) j
  JOIN v1_members r ON r.collection_id=json_extract(j.value,'$.collection_id') AND r.device_key=json_extract(j.value,'$.device_key')
  JOIN v1_collections c USING(collection_id) JOIN v1_devices d USING(device_key)
  LEFT JOIN v1_findings f USING(collection_id,device_key)
+ LEFT JOIN v1_coverage cfg ON c.module='baseline' AND cfg.collection_id=r.collection_id AND cfg.device_key=r.device_key
+ AND cfg.dimension='configuration' AND cfg.status='complete' AND cfg.source IN ('stored','collected','reused')
+ AND EXISTS(SELECT 1 FROM v1_observations raw WHERE raw.collection_id=r.collection_id AND raw.device_key=r.device_key
+ AND raw.sequence=0 AND raw.observed_at=cfg.observed_at AND raw.status='complete' AND raw.bytes>0)
  LEFT JOIN v1_observations o ON o.collection_id=r.collection_id AND o.device_key=r.device_key AND o.observation_id=f.observation_id
  ORDER BY d.device_id,c.module,r.device_key,f.rule,f.status,f.severity,f.observation_id`, string(refs))
 	if err != nil {
@@ -274,23 +307,20 @@ func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection 
 	defer rows.Close()
 	for rows.Next() {
 		var collection, module, failure, key string
-		var rule, status, severity, obs, finished, observed sql.NullString
-		if err := rows.Scan(&collection, &module, &failure, &key, &rule, &status, &severity, &obs, &finished, &observed); err != nil {
+		var rule, status, severity, obs, finished, observed, configAt sql.NullString
+		if err := rows.Scan(&collection, &module, &failure, &key, &rule, &status, &severity, &obs, &finished, &observed, &configAt); err != nil {
 			return err
 		}
 		ref := store.MemberRef{CollectionID: collection, DeviceKey: key}
 		d := claims.devices[ref]
 		if claims.conflicts[ref] {
-			missing[module] = append(missing[module], d.Mgmt.String())
+			missing.any = true
 			doc.gapAt("identity_conflict", collection, key)
 			continue
 		}
 		reason := t.assessmentIssue(module, finished.String, observed.String)
 		if reason != "" {
 			doc.gapAt(reason, collection, key)
-		}
-		if reason != "" || !rule.Valid || failure != "" || needsAssessment(status.String) {
-			missing[module] = append(missing[module], d.Mgmt.String())
 		}
 		if status.String == "fail" || status.String == "findings" {
 			doc.status = "findings"
@@ -306,6 +336,10 @@ func (t diagnosisTiming) readChecks(ctx context.Context, db *sql.DB, collection 
 			}
 		}
 		doc.addRow(input{"collection_id": collection, "module": module, "device_id": d.ID, "status": state, "rule": rule.String, "severity": severity.String, "observation_id": obs.String, "failure": failure}, collection, obs.String)
+		if reason != "" || !rule.Valid || failure != "" || needsAssessment(status.String) {
+			replay := configAt.Valid && failure == "" && t.assessmentIssue(module, finished.String, configAt.String) == ""
+			missing.record(doc, ref, d, module, replay)
+		}
 	}
 	return errors.Join(rows.Err())
 }

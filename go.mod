@@ -76,7 +76,7 @@ require (
 
 require (
 	github.com/gatework/bam-cli v0.11.0
-	github.com/gatework/baseline v0.27.0
+	github.com/gatework/baseline v0.28.0
 	github.com/gatework/fabric v0.36.0
 	github.com/gatework/firemon v0.36.0
 	github.com/gatework/net-connector v0.32.0

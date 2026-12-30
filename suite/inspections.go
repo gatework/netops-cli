@@ -25,7 +25,15 @@ var inspections = []inspectionSpec{
 	{"uplink", "对同一物理口的两批独立 SWTele 观测核对重启、邻居和聚合连续性，计算 CRC 与输入错误增量。只读，不能证明业务恢复。", operator.ResultSchemaFor[uplinkCheck], checkUplink},
 }
 
+func (s inspectionSpec) supportsObject() bool {
+	_, available := resolveObject("")
+	return available && (s.name == "port" || s.name == "access")
+}
+
 func (s inspectionSpec) required() string {
+	if s.supportsObject() {
+		return "device_key"
+	}
 	switch s.name {
 	case "uplink":
 		return "device_key port previous_id runtime_id"
@@ -39,6 +47,9 @@ func (s inspectionSpec) required() string {
 func (s inspectionSpec) flags() string {
 	if s.name == "uplink" {
 		return s.required()
+	}
+	if s.supportsObject() {
+		return s.required() + " port object_key configuration_id runtime_id"
 	}
 	return s.required() + " configuration_id runtime_id"
 }
@@ -72,6 +83,13 @@ func (s inspectionSpec) operation() operator.Operation {
 	usage := "netops " + s.name + "-check --device-key KEY"
 	if s.name == "clock" {
 		delete(props, "port")
+	} else if s.supportsObject() {
+		props["object_key"] = input{"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "基线诊断或配置模型中的物理接口对象键。与 port 互斥，仅限固定的 configuration_id 和 runtime_id。"}
+		schema["allOf"] = []input{{"oneOf": []input{
+			{"required": []string{"port"}},
+			{"required": []string{"object_key"}},
+		}}, {"not": input{"required": []string{"object_key", "current"}}}}
+		usage += " (--port PORT --current | (--port PORT | --object-key KEY) --configuration-id ID --runtime-id ID)"
 	} else {
 		usage += " --port PORT"
 	}
@@ -83,7 +101,9 @@ func (s inspectionSpec) operation() operator.Operation {
 		usage += " --previous-id ID --runtime-id ID"
 	} else {
 		flags += " current"
-		usage += " (--current | --configuration-id ID --runtime-id ID)"
+		if !s.supportsObject() {
+			usage += " (--current | --configuration-id ID --runtime-id ID)"
+		}
 	}
 	validate := operator.InputValidator(schema)
 	op := operator.Operation{ID: "netops." + s.name + ".check", Usage: usage, Effect: "read", Description: s.description,
@@ -154,6 +174,12 @@ func (s inspectionSpec) declaration() *cobra.Command {
 		c.MarkFlagsRequiredTogether("configuration-id", "runtime-id")
 		c.MarkFlagsOneRequired("current", "configuration-id")
 		c.MarkFlagsMutuallyExclusive("current", "configuration-id")
+	}
+	if s.supportsObject() {
+		c.Flags().String("object-key", "", "基线接口对象键，替代 --port，须指定两份固定批次")
+		c.MarkFlagsOneRequired("port", "object-key")
+		c.MarkFlagsMutuallyExclusive("port", "object-key")
+		c.MarkFlagsMutuallyExclusive("object-key", "current")
 	}
 	for key := range strings.FieldsSeq(s.required()) {
 		_ = c.MarkFlagRequired(key)
