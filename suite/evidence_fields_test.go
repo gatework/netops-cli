@@ -51,12 +51,17 @@ func TestEvidenceBaselineAtomicRoutes(t *testing.T) {
 func checkBaselineArguments(t *testing.T, op operator.Operation) {
 	t.Helper()
 	samples := input{
+		"finding_ids": []string{strings.Repeat("a", 64), strings.Repeat("b", 64)},
 		"environment": "lab", "device_key": strings.Repeat("a", 64), "collection_id": "sample",
 		"snapshot_id": strings.Repeat("b", 64), "report": "audit/report.json",
-		"finding_id": strings.Repeat("c", 64), "revision": strings.Repeat("d", 64),
+		"patrol_ref": strings.Repeat("f", 64), "finding_id": strings.Repeat("c", 64), "revision": strings.Repeat("d", 64),
 		"limit": 1, "offset": 0, "objects": false, "before": "earlier",
 		"dimension": []string{"config", "interfaces"}, "table": "interfaces",
 		"topic": "nac", "platform": "h3c", "rule": "nac.ports",
+		"before_ref": strings.Repeat("a", 64), "after_ref": strings.Repeat("b", 64),
+		"group_ref": strings.Repeat("c", 64), "assessment_ref": strings.Repeat("d", 64),
+		"view": "compact", "state": "all", "severity": "high",
+		"target": "SW01", "latest": true, "report_ref": strings.Repeat("e", 64), "group_by": "site",
 	}
 	args := input{}
 	for key := range op.InputSchema["properties"].(input) {
@@ -66,6 +71,39 @@ func checkBaselineArguments(t *testing.T, op operator.Operation) {
 		}
 		args[key] = value
 	}
+	if args["patrol_ref"] != nil {
+		checkEvidenceRoundTrip(t, op, input{"device_key": args["device_key"], "rule": args["rule"], "collection_id": "sample", "patrol_ref": args["patrol_ref"]})
+		delete(args, "patrol_ref")
+	}
+	if op.ID == "baseline.standard.explain" {
+		checkEvidenceRoundTrip(t, op, input{"device_key": args["device_key"], "rule": args["rule"], "report_ref": args["report_ref"]})
+		delete(args, "report_ref")
+	}
+	if args["finding_ids"] != nil {
+		checkEvidenceRoundTrip(t, op, input{"report_ref": args["report_ref"], "finding_ids": args["finding_ids"]})
+		delete(args, "finding_ids")
+		delete(args, "rule")
+		delete(args, "severity")
+	}
+	if args["group_ref"] != nil {
+		byGroup := input{"report_ref": args["report_ref"], "group_ref": args["group_ref"]}
+		checkEvidenceRoundTrip(t, op, byGroup)
+		delete(args, "group_ref")
+	}
+	// Dynamic assessment contexts must not be added to historical reports.
+	assessmentRef := args["assessment_ref"]
+	delete(args, "assessment_ref")
+	// Exercise the digest variant independently of the legacy path.
+	if args["report_ref"] != nil && args["report"] != nil {
+		byRef := maps.Clone(args)
+		delete(byRef, "report")
+		delete(byRef, "collection_id")
+		if op.ID != "baseline.compare" && op.ID != "baseline.finding.recheck" {
+			delete(byRef, "snapshot_id")
+		}
+		checkEvidenceRoundTrip(t, op, byRef)
+		delete(args, "report_ref")
+	}
 	// A report is a separate source except when comparing or rechecking.
 	if args["report"] != nil && op.ID != "baseline.compare" && op.ID != "baseline.finding.recheck" {
 		report := maps.Clone(args)
@@ -73,6 +111,9 @@ func checkBaselineArguments(t *testing.T, op operator.Operation) {
 		delete(report, "snapshot_id")
 		checkEvidenceRoundTrip(t, op, report)
 		delete(args, "report")
+	}
+	if assessmentRef != nil {
+		args["assessment_ref"] = assessmentRef
 	}
 	if args["snapshot_id"] != nil {
 		snapshot := maps.Clone(args)

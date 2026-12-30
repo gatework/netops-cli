@@ -52,19 +52,19 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	}
 	args := map[string]any{"select": []string{"site=hq"}, "exclude": []string{"role=lab"}, "limit": 1, "offset": 1}
 	doc, err := reg.Call(t.Context(), "netops.check", args, read)
-	if err != nil || doc["status"] != "findings" {
+	if err != nil || doc["status"] != "partial" {
 		t.Fatalf("mixed scope and pagination: %#v %v", doc, err)
 	}
 	var stdout bytes.Buffer
 	cli := native.Runtime{Extend: suite.Register, Out: &stdout, Err: io.Discard}
-	if code := cli.Run(t.Context(), []string{"check", "--select", "site=hq", "--exclude", "role=lab", "--environment", "lab", "--offset", "1", "--limit", "1", "--json"}); code != 3 {
+	if code := cli.Run(t.Context(), []string{"check", "--select", "site=hq", "--exclude", "role=lab", "--environment", "lab", "--offset", "1", "--limit", "1", "--json"}); code != 1 {
 		t.Fatalf("native mixed exit %d, output %s", code, &stdout)
 	}
 	var output struct {
 		Status string
 		Issues []map[string]any
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &output); err != nil || output.Status != "findings" || len(output.Issues) == 0 {
+	if err := json.Unmarshal(stdout.Bytes(), &output); err != nil || output.Status != "partial" || len(output.Issues) == 0 {
 		t.Fatalf("native mixed output: %v %s", err, &stdout)
 	}
 	next := doc["next_actions"].([]map[string]any)
@@ -72,14 +72,14 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 		t.Fatalf("wrong follow-up %v", next)
 	}
 	scope := next[0]["arguments"].(map[string]any)
-	if scope["environment"] != "lab" || scope["select"].([]string)[0] != "site=hq" || scope["exclude"].([]string)[0] != "role=lab" {
+	if scope["environment"] != "lab" || !slices.Equal(scope["select"].([]string), []string{"id=missing,ip=192.0.2.2"}) || scope["exclude"].([]string)[0] != "role=lab" {
 		t.Fatalf("scope changed: %v", scope)
 	}
 	argv, ok := next[0]["cli"].([]string)
 	if !ok || len(argv) < 2 || argv[0] != "baseline" || !slices.Contains(argv, "--collect") {
 		t.Fatalf("follow-up has no native collection command: %v", argv)
 	}
-	for _, value := range []string{"lab", "site=hq", "role=lab"} {
+	for _, value := range []string{"lab", "id=missing,ip=192.0.2.2", "role=lab"} {
 		if !slices.ContainsFunc(argv, func(arg string) bool { return arg == value || strings.HasSuffix(arg, "="+value) }) {
 			t.Fatalf("native follow-up dropped %s: %v", value, argv)
 		}
@@ -89,7 +89,7 @@ func TestVisibleOperationsAndMixedCoverage(t *testing.T) {
 	}
 	args["collection"] = c.ID
 	pinned, err := reg.Call(t.Context(), "netops.check", args, read)
-	if err != nil || pinned["status"] != "findings" || len(pinned["next_actions"].([]map[string]any)) != 0 {
+	if err != nil || pinned["status"] != "partial" || len(pinned["next_actions"].([]map[string]any)) != 0 {
 		t.Fatalf("historical gap offered a live refresh: %#v %v", pinned, err)
 	}
 	session, closeSession := suite.Session()

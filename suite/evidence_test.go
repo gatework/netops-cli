@@ -383,3 +383,29 @@ func TestWirelessReplayArgumentsRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestBaselineRuleTextContinuation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GATEWORK_HOME", "")
+	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
+	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
+	t.Setenv("GATEWORK_ENVIRONMENT", "other")
+	run := func(args ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		cli := native.Runtime{Extend: suite.Register, Out: &out, Err: &diag}
+		if code := cli.Run(t.Context(), args); code != 0 {
+			t.Fatalf("%v exited %d: %s %s", args, code, &out, &diag)
+		}
+		return out.String()
+	}
+	first := run("evidence", "baseline.rules", "--environment", "lab", "--limit", "1")
+	_, tail, ok := strings.Cut(first, "下一页 netops ")
+	if !ok || !strings.Contains(first, "检查项") || !strings.Contains(tail, "--revision=") || !strings.Contains(tail, "--environment=lab") || strings.Contains(tail, "--json") {
+		t.Fatalf("first page: %s", first)
+	}
+	next, _, _ := strings.Cut(tail, "\n")
+	if got := run(strings.Fields(next)...); !strings.Contains(got, "第 2–2 条") {
+		t.Fatalf("next page: %s", got)
+	}
+}

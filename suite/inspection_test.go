@@ -3,12 +3,16 @@ package suite
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	native "github.com/gatework/netops-cli/internal/netops"
 	"github.com/gatework/netops/v2/operator"
 	store "github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/swtele"
@@ -214,5 +218,111 @@ func TestInspectionManagedFreshness(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestInspectionObjectSelector(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Minute)
+	cfg := portSample{"b1", "baseline", "running-config", inspectionConfig, "configuration", at}
+	access := portSample{"sessions", "swtele", "show authentication sessions", sessionHeader + sessionAuth, swtele.DimAccessSessions, at}
+	args := publishPortSamples(t, cfg.collection(), access.collection(), portTelemetry(at, "s1", portUp))
+	for _, spec := range inspections {
+		t.Run(spec.name, func(t *testing.T) {
+			op := spec.operation()
+			_, declared := op.InputSchema["properties"].(input)["object_key"]
+			if !spec.supportsObject() {
+				if declared || spec.declaration().Flag("object-key") != nil {
+					t.Fatal("cannot advertise an unavailable selector")
+				}
+				return
+			}
+			if !declared || spec.declaration().Flag("object-key") == nil {
+				t.Fatal("missing object selector")
+			}
+			named := maps.Clone(args)
+			if spec.name == "access" {
+				named["runtime_id"] = "sessions"
+			}
+			want := inspectFixture(t, spec.name, named)
+			if want["status"] != "ok" {
+				t.Fatalf("unexpected name lookup %v", want)
+			}
+			configuration := want["result"].(input)["configuration"].(input)
+			key := property(configuration, "object_key")
+			pinned := maps.Clone(named)
+			delete(pinned, "port")
+			pinned["object_key"] = key
+			got := inspectFixture(t, spec.name, pinned)
+			if !reflect.DeepEqual(got["result"], want["result"]) || !reflect.DeepEqual(got["evidence"], want["evidence"]) || got["status"] != "ok" {
+				t.Fatalf("object lookup differs from exact port lookup: %v", got)
+			}
+			argv, err := op.CommandLine(pinned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out, diag bytes.Buffer
+			cli := native.Runtime{Extend: Register, Out: &out, Err: &diag}
+			code := cli.Run(t.Context(), argv[1:])
+			var actual input
+			if err := json.Unmarshal(out.Bytes(), &actual); code != 0 || err != nil || !reflect.DeepEqual(actual["result"], want["result"]) {
+				t.Fatalf("CLI failed: %d %v %s %s", code, err, &out, &diag)
+			}
+			for _, secret := range []string{"GigabitEthernet1/0/1", "Gi1/0/1", "private.example", "0200.0000."} {
+				if strings.Contains(out.String()+diag.String(), secret) {
+					t.Fatal("private port or observation leaked")
+				}
+			}
+			bound, err := lookup(ForEnvironment("lab", ""), op.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if doc, err := bound.Invoke(t.Context(), pinned); err == nil || doc != nil {
+				t.Fatalf("accepted environment override: %v %v", doc, err)
+			}
+			local := maps.Clone(pinned)
+			delete(local, "environment")
+			if doc, err := bound.Invoke(t.Context(), local); err != nil || doc["status"] != "ok" {
+				t.Fatalf("bound lookup failed %v %v", doc, err)
+			}
+			for _, tc := range []struct {
+				name string
+				edit func(input)
+			}{
+				{"both selectors", func(in input) { in["port"] = "Gi1/0/1" }},
+				{"no selector", func(in input) { delete(in, "object_key") }},
+				{"malformed", func(in input) { in["object_key"] = "bad" }},
+				{"missing runtime", func(in input) { delete(in, "runtime_id") }},
+				{"missing configuration", func(in input) { delete(in, "configuration_id") }},
+				{"unfixed", func(in input) { delete(in, "runtime_id"); delete(in, "configuration_id"); in["current"] = true }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					in := maps.Clone(pinned)
+					tc.edit(in)
+					if _, err := op.Invoke(t.Context(), in); !errors.Is(err, operator.ErrArguments) {
+						t.Fatalf("invalid selector: %v", err)
+					}
+				})
+			}
+			pinned["object_key"] = strings.Repeat("a", 64)
+			gap := inspectFixture(t, spec.name, pinned)
+			if gap["status"] != "partial" || gap["result"].(input)["runtime"] != nil || gap["result"].(input)["next_step"] != "verify_interface_mapping" {
+				t.Fatalf("unknown object could reach runtime %v", gap)
+			}
+		})
+	}
+}
+
+func TestObjectInspectionRequiresNewerRuntime(t *testing.T) {
+	if !portSpec.supportsObject() {
+		t.Skip("linked Baseline lacks object lookup")
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	args := publishPortSamples(t, portConfiguration(at, "no shutdown"), portTelemetry(at.Add(-time.Second), "s1", portUp))
+	config := callPortCheck(t, args).Result.Configuration
+	delete(args, "port")
+	args["object_key"] = config.ObjectKey
+	got := callPortCheck(t, args)
+	if got.Status != "partial" || got.Result.LinkObservation != "unknown" || got.Result.NextStep != "align_observations" {
+		t.Fatalf("runtime predates fixed configuration %+v", got)
 	}
 }
