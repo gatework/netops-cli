@@ -1,7 +1,10 @@
 package main
 
 import (
+	"os"
+	"os/exec"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +41,27 @@ func TestDomainRouting(t *testing.T) {
 		args := []string{"evidence", "--environment", "lab", action, "--json"}
 		if run, tail := route(args); run == nil || !slices.Equal(args, tail) {
 			t.Errorf("lost %q", args)
+		}
+	}
+}
+
+func TestSwitchSuiteHelp(t *testing.T) {
+	if action := os.Getenv("GATEWORK_TEST_SWITCH_HELP"); action == "impact" || action == "review" {
+		run, args := route([]string{"help", "swtele", action})
+		os.Exit(run(args))
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	for _, tc := range []struct{ action, flag string }{{"impact", "--maintenance"}, {"review", "--before"}} {
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestSwitchSuiteHelp$")
+		cmd.Env = []string{"HOME=" + home, "GATEWORK_HOME=" + home, "GATEWORK_TEST_SWITCH_HELP=" + tc.action, "GOMAXPROCS=2"}
+		cmd.Dir = home
+		output, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(output), "netops swtele "+tc.action) || !strings.Contains(string(output), tc.flag) {
+			t.Fatalf("missing suite command example for %s: %v %s", tc.action, err, output)
 		}
 	}
 }

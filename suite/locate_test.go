@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"net/netip"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -360,6 +361,7 @@ func TestLocateSwitchBindingEvidence(t *testing.T) {
 		t.Helper()
 		m := f.member(t, id, "192.0.2.1", "", "", 0)
 		m.Locations[0].Kind = "arp_binding"
+		m.Locations[0].VLAN, m.Locations[1].VLAN = 100, 100
 		m.Locations[0].Location = "00:11:22:33:aa:bb"
 		m.Locations[1].Subject = m.Locations[0].Location
 		cmds := m.Receipt.Dimensions[0].Commands
@@ -390,4 +392,214 @@ func TestLocateSwitchBindingEvidence(t *testing.T) {
 	locateRows(t.Context(), t, input{"target": locateMAC}, "ok", 1)
 	locateRows(t.Context(), t, input{"target": locateIP, "collection": "paired"}, "ok", 2)
 	locateRows(t.Context(), t, input{"target": locateIP}, "partial", 1, "swtele.mixed_collection")
+}
+
+func TestLocateSwitchScopeCandidates(t *testing.T) {
+	f := newLocationFixture(t)
+	var members []store.Member
+	for i, site := range []string{"west", "east"} {
+		m := f.member(t, "paired", []string{"192.0.2.1", "192.0.2.2"}[i], site, "blue", 0)
+		m.Locations[0].Kind = "arp_binding"
+		m.Locations[0].VLAN, m.Locations[1].VLAN = 100, 100
+		m.Locations[0].Location = "00:11:22:33:aa:bb"
+		m.Locations[1].Subject = m.Locations[0].Location
+		cmds := m.Receipt.Dimensions[0].Commands
+		m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("arp", cmds[:1]), cache.SummarizeCommands("mac", cmds[1:])}
+		members = append(members, m)
+	}
+	if err := store.Publish(t.Context(), f.root, "lab", store.Collection{ID: "paired", Module: "swtele", Started: f.at, Finished: f.at, Devices: members}); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{locateIP, locateMAC} {
+		in := input{"target": target, "collection": "paired", "limit": 1}
+		rows, _ := locateRows(t.Context(), t, in, "partial", 1, "scope_ambiguous")
+		doc, err := locate(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actions := doc["next_actions"].([]input)
+		if len(actions) != 1 || actions[0]["operation"] != "netops.locate" {
+			t.Fatalf("must offer only visible page: %v", actions)
+		}
+		args := actions[0]["arguments"].(input)
+		if args["site"] != rows[0]["site"] || args["collection"] != "paired" || args["vrf"] != "blue" || args["vlan"] != 100 || args["environment"] != "lab" || !slices.Contains(actions[0]["cli"].([]string), "--site="+property(rows[0], "site")) {
+			t.Fatalf("wrong continuation: %v", actions)
+		}
+		locateRows(t.Context(), t, args, "ok", 1)
+	}
+	filter := input{"target": locateIP, "site": "west", "vrf": "blue"}
+	rows, _ := locateRows(t.Context(), t, filter, "ok", 2)
+	if rows[1]["device_id"] != "192.0.2.1" || rows[1]["location"] != "Eth1/1" {
+		t.Fatal(rows)
+	}
+	visible := (operator.Operation{}).WithDeviceAuthorization(t.Context(), func(module string, d device.Device) bool { return module == "swtele" && d.Site == "west" })
+	locateRows(visible, t, input{"target": locateIP}, "ok", 2)
+}
+
+func TestSwitchBindingScopeMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		site, vrf, issue string
+		rows             int
+	}{
+		{"west", "blue", "", 1},
+		{"east", "blue", "swtele.scope_conflict", 0},
+		{"west", "red", "swtele.scope_conflict", 0},
+		{"west", "", "swtele.scope_incomplete", 1},
+		{"", "blue", "swtele.scope_incomplete", 1},
+	} {
+		q := locationQuery{doc: newOutcome("locate"), switchBindings: map[string][]switchBinding{}}
+		now := time.Now()
+		q.bindSwitch(locationFact{key: "core", vlan: 100, id: "run", site: "west", scope: locationScope{vrf: "blue"}, location: locateMAC}, now)
+		q.forwardSwitch(q.macs[0], locationFact{key: "edge", vlan: 100, id: "run", site: tc.site, scope: locationScope{vrf: tc.vrf}}, input{}, now, netip.Addr{})
+		if q.doc.total != tc.rows || tc.issue != "" && (len(q.doc.issues) != 1 || q.doc.issues[0]["code"] != tc.issue) || tc.issue == "" && len(q.doc.issues) != 0 {
+			t.Errorf("%+v got rows %d issues %v", tc, q.doc.total, q.doc.issues)
+		}
+	}
+}
+
+func TestSwitchPreviewDoesNotBroaden(t *testing.T) {
+	doc := newOutcome("locate")
+	oversized := make([]string, 51)
+	for i := range oversized {
+		oversized[i] = "id=sw" + strconv.Itoa(i)
+	}
+	for _, scope := range []input{nil, {"select": []string{"id=sw1"}, "collection": "historical"}, {"select": oversized}} {
+		doc.suggest("swtele.collect", "lab", scope)
+	}
+	if len(doc.next) != 0 {
+		t.Fatalf("unexpected suggestions %v", doc.next)
+	}
+	doc.suggest("swtele.collect", "lab", input{"select": []string{"192.0.2.5"}, "dimension": []string{"mac", "arp"}})
+	if len(doc.next) != 1 {
+		t.Fatalf("expected one preview: %v", doc.next)
+	}
+	argv := doc.next[0]["cli"].([]string)
+	if len(argv) < 3 || !slices.Equal(argv[:3], []string{"netops", "swtele", "collect"}) || !slices.Contains(argv, "--dry-run") || !slices.Contains(argv, "--dimension=mac") || !slices.Contains(argv, "--dimension=arp") {
+		t.Fatalf("preview lost its scope: %v", argv)
+	}
+}
+
+func TestLocateSwitchVLANWitness(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		vlan   int
+		status string
+		count  int
+		issue  string
+	}{
+		{"matching", 100, "ok", 2, ""},
+		{"other VLAN", 200, "partial", 1, "swtele.vlan_conflict"},
+		{"missing", 0, "partial", 2, "swtele.vlan_unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLocationFixture(t)
+			m := f.switchMember(t, "run")
+			m.Locations[1].VLAN = tc.vlan
+			f.publishSwitch(t, "run", m)
+			var issues []string
+			if tc.issue != "" {
+				issues = append(issues, tc.issue)
+			}
+			rows, _ := locateRows(t.Context(), t, input{"target": locateIP, "vrf": "blue"}, tc.status, tc.count, issues...)
+			if tc.vlan == 0 && rows[1]["incomplete"] != true {
+				t.Fatal("missing VLAN shown as proven")
+			}
+			if tc.vlan == 100 {
+				locateRows(t.Context(), t, input{"target": locateIP, "vlan": 100, "vrf": "blue"}, "ok", 2)
+				locateRows(t.Context(), t, input{"target": locateIP, "vlan": 200}, "partial", 0, "no_published_location")
+			}
+		})
+	}
+}
+
+func (f locationFixture) switchMember(t *testing.T, id string) store.Member {
+	t.Helper()
+	m := f.member(t, id, "192.0.2.1", "west", "blue", 0)
+	m.Locations[0].Kind = "arp_binding"
+	m.Locations[0].Location = "00:11:22:33:aa:bb"
+	m.Locations[0].VLAN = 100
+	m.Locations[1].Subject = m.Locations[0].Location
+	m.Locations[1].VRF = ""
+	m.Locations[1].VLAN = 100
+	cmds := m.Receipt.Dimensions[0].Commands
+	m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("arp", cmds[:1]), cache.SummarizeCommands("mac", cmds[1:])}
+	return m
+}
+
+func (f locationFixture) publishSwitch(t *testing.T, id string, m store.Member) {
+	t.Helper()
+	if err := store.Publish(t.Context(), f.root, "lab", store.Collection{ID: id, Module: "swtele", Started: f.at, Finished: f.at, Devices: []store.Member{m}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLocateSwitchVLANLegacy(t *testing.T) {
+	f := newLocationFixture(t)
+	f.publishSwitch(t, "run", f.switchMember(t, "run"))
+	ctx := t.Context()
+	path, err := store.Path(f.root, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, drop := range []string{"DROP VIEW v3_locations", "DROP VIEW v2_locations"} {
+		if err := db.Write(ctx, func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, drop); return err }); err != nil {
+			t.Fatal(err)
+		}
+		rows, _ := locateRows(ctx, t, input{"target": locateIP}, "partial", 2, "swtele.vlan_unverified")
+		if rows[1]["vlan"] != nil || rows[1]["incomplete"] != true {
+			t.Fatal("legacy VLAN invented", rows)
+		}
+		if (rows[0]["vrf"] == "blue") != (drop == "DROP VIEW v3_locations") {
+			t.Fatal("wrong view", rows)
+		}
+		locateRows(ctx, t, input{"target": locateIP, "vlan": 100}, "partial", 0, "swtele.vlan_unverified")
+	}
+}
+
+func TestLocateSwitchVLANAmbiguity(t *testing.T) {
+	f := newLocationFixture(t)
+	m := f.switchMember(t, "run")
+	other := slices.Clone(m.Locations)
+	other[0].VLAN, other[1].VLAN = 200, 200
+	m.Locations = append(m.Locations, other...)
+	f.publishSwitch(t, "run", m)
+	for _, target := range []string{locateIP, locateMAC} {
+		in := input{"target": target, "site": "west"}
+		locateRows(t.Context(), t, in, "partial", 2, "scope_ambiguous")
+		doc, err := locate(t.Context(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actions := doc["next_actions"].([]input)
+		if len(actions) != 2 {
+			t.Fatal("missing VLAN choices", doc)
+		}
+		for _, a := range actions {
+			args := a["arguments"].(input)
+			vlan := args["vlan"].(int)
+			if !slices.Contains(a["cli"].([]string), "--vlan="+strconv.Itoa(vlan)) {
+				t.Fatal(a)
+			}
+			want := 1
+			if target == locateIP {
+				want = 2
+			}
+			rows, _ := locateRows(t.Context(), t, args, "ok", want)
+			for _, row := range rows {
+				if row["vlan"] != vlan {
+					t.Fatal("wrong VLAN", row)
+				}
+			}
+		}
+	}
+	for _, vlan := range []int{0, 4095} {
+		if _, err := locate(t.Context(), input{"target": locateIP, "vlan": vlan}); err == nil {
+			t.Fatalf("accepted invalid VLAN %d", vlan)
+		}
+	}
 }

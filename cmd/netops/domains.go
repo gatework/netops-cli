@@ -25,7 +25,7 @@ var domains = []struct {
 	main          entry
 	tree          func() *cobra.Command
 }{
-	{"swtele", "交换网络运行检查、配置发现和证据恢复", swtele.Main, swtele.Commands},
+	{"swtele", "交换网络拓扑、端口、冗余与维护影响评估", swtele.MainSuite, swtele.Commands},
 	{"fabric", "数据中心 Fabric 采集与一致性检查", fabric.Main, fabric.Commands},
 	{"wireless", "无线控制器、AP 和终端诊断", wireless.Main, wireless.Commands},
 	{"baseline", "配置基线核验和审阅", baseline.Main, baseline.Commands},
@@ -78,7 +78,7 @@ func routeDomain(prefix, args []string) (entry, []string) {
 	var run entry
 	tail := args
 	if evidenceAction(args) {
-		run = swtele.Main
+		run = swtele.MainSuite
 	} else {
 		for _, domain := range domains {
 			if domain.name == args[0] {

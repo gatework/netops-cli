@@ -92,11 +92,7 @@ func check(ctx context.Context, in input) (input, error) {
 		if action != "" {
 			scope := input{"select": selected.include, "exclude": selected.exclude, "collection": in["collection"]}
 			if len(selected.include) == 0 {
-				slices.Sort(missing[module])
-				for targets := range slices.Chunk(slices.Compact(missing[module]), 256) {
-					scope["select"] = targets
-					doc.suggest(action, env, scope)
-				}
+				doc.suggestTargets(action, env, scope, missing[module])
 				continue
 			}
 			doc.suggest(action, env, scope)

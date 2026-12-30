@@ -57,9 +57,7 @@ func validateSuiteSettings(c *cobra.Command, _ []string) error {
 
 func registerQueries(root *cobra.Command) {
 	for _, action := range []string{"locate", "check"} {
-		var collection, region, vrf string
-		var vni int
-		var limit, offset int
+		var opts queryOptions
 		var selection, exclusion []string
 		op := queryOperation("check", "按设备查看巡检结果", check)
 		use := "check"
@@ -71,18 +69,10 @@ func registerQueries(root *cobra.Command) {
 		}
 		cmd := &cobra.Command{Use: use, Short: op.Description, Args: validate, GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 			env, _ := c.Flags().GetString("environment")
-			argsIn := input{"environment": env, "collection": collection, "limit": limit, "offset": offset}
+			argsIn := input{"environment": env, "collection": opts.collection, "limit": opts.limit, "offset": opts.offset}
 			if action == "locate" {
 				argsIn["target"] = args[0]
-				if region != "" {
-					argsIn["region"] = region
-				}
-				if vrf != "" {
-					argsIn["vrf"] = vrf
-				}
-				if c.Flags().Changed("vni") {
-					argsIn["vni"] = vni
-				}
+				opts.addLocationScope(c, argsIn)
 			} else {
 				argsIn["select"], argsIn["exclude"] = selection, exclusion
 			}
@@ -95,19 +85,26 @@ func registerQueries(root *cobra.Command) {
 			}
 			return reportedStatus(doc)
 		}}
-		cmd.Flags().IntVar(&limit, "limit", defaultQueryRows, "每页行数（1 至 1000）")
-		cmd.Flags().IntVar(&offset, "offset", 0, "跳过的结果行数")
-		cmd.Flags().StringVar(&collection, "collection", "", "固定采集 ID")
-		if action == "locate" {
-			cmd.Flags().StringVar(&region, "region", "", "Fabric 区域")
-			cmd.Flags().StringVar(&vrf, "vrf", "", "Fabric VRF")
-			cmd.Flags().IntVar(&vni, "vni", 0, "Fabric VNI")
-		}
+		opts.bind(cmd)
 		if action == "check" {
 			cmd.Flags().StringArrayVar(&selection, "select", nil, "纳入设备，可重复")
 			cmd.Flags().StringArrayVar(&exclusion, "exclude", nil, "排除设备，可重复")
 		}
 		root.AddCommand(cmd)
+	}
+}
+
+func (o *queryOptions) addLocationScope(c *cobra.Command, argsIn input) {
+	for name, value := range map[string]string{"site": o.site, "region": o.region, "vrf": o.vrf} {
+		if value != "" {
+			argsIn[name] = value
+		}
+	}
+	if c.Flags().Changed("vlan") {
+		argsIn["vlan"] = o.vlan
+	}
+	if c.Flags().Changed("vni") {
+		argsIn["vni"] = o.vni
 	}
 }
 
@@ -235,6 +232,35 @@ func machine(c *cobra.Command) bool {
 	return j || f == "json"
 }
 
+func queryRowText(r input) string {
+	cols := []string{}
+	for _, k := range []string{"module", "device_id", "subject", "kind", "location", "observed_at", "rule", "severity", "status", "collection_id"} {
+		if s := safeField(r[k]); s != "" {
+			if k == "kind" && r["module"] == "swtele" {
+				switch s {
+				case "arp_binding":
+					s = "ARP 绑定"
+				case "mac_forwarding_port":
+					s = "MAC 学习口"
+				}
+			}
+			cols = append(cols, term.SingleLine(s))
+		}
+	}
+	for _, field := range []struct{ key, label string }{{"site", "站点"}, {"vlan", "VLAN"}, {"region", "区域"}, {"vrf", "VRF"}, {"vni", "VNI"}} {
+		if v := safeField(r[field.key]); v != "" {
+			cols = append(cols, field.label+" "+term.SingleLine(v))
+		}
+	}
+	if r["stale"] == true {
+		cols = append(cols, "时效待核")
+	}
+	if r["incomplete"] == true {
+		cols = append(cols, "仅供核查")
+	}
+	return strings.Join(cols, "  ")
+}
+
 func render(c *cobra.Command, doc input) error {
 	w := c.OutOrStdout()
 	if machine(c) {
@@ -242,13 +268,7 @@ func render(c *cobra.Command, doc input) error {
 	}
 	rows, _ := doc["result"].([]input)
 	for _, r := range rows {
-		cols := []string{}
-		for _, k := range []string{"module", "device_id", "subject", "kind", "location", "observed_at", "rule", "severity", "status", "collection_id"} {
-			if s := safeField(r[k]); s != "" {
-				cols = append(cols, term.SingleLine(s))
-			}
-		}
-		if _, err := fmt.Fprintln(w, strings.Join(cols, "  ")); err != nil {
+		if _, err := fmt.Fprintln(w, queryRowText(r)); err != nil {
 			return err
 		}
 	}
@@ -259,7 +279,7 @@ func render(c *cobra.Command, doc input) error {
 	}
 	issues, _ := doc["issues"].([]input)
 	for _, issue := range issues {
-		if _, err := fmt.Fprintf(w, "证据不足（%v）。\n", issue["code"]); err != nil {
+		if _, err := fmt.Fprintln(w, locationIssue(property(issue, "code"))); err != nil {
 			return err
 		}
 	}

@@ -148,6 +148,8 @@ func queryOperation(action, description string, run func(context.Context, input)
 	if action == "locate" {
 		properties["target"] = input{"type": "string", "minLength": 1}
 		required = append(required, "target")
+		properties["vlan"] = input{"type": "integer", "minimum": 1, "maximum": maxLocationVLAN}
+		properties["site"] = input{"type": "string", "minLength": 1}
 		properties["region"] = input{"type": "string", "minLength": 1}
 		properties["vrf"] = input{"type": "string", "minLength": 1}
 		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": maxFabricVNI}
@@ -156,7 +158,7 @@ func queryOperation(action, description string, run func(context.Context, input)
 			properties[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}}
 		}
 	}
-	return operator.Operation{
+	op := operator.Operation{
 		ID:           "netops." + action,
 		Route:        []string{"netops", action},
 		Description:  description,
@@ -165,6 +167,10 @@ func queryOperation(action, description string, run func(context.Context, input)
 		OutputSchema: queryResultSchema(action),
 		Invoke:       run,
 	}
+	if action == "locate" {
+		return bindLocationRoute(op)
+	}
+	return op
 }
 
 func queryResultSchema(action string) input {
@@ -174,7 +180,7 @@ func queryResultSchema(action string) input {
 	required := []string{"module"}
 	keys := "module collection_id device_id rule severity status observation_id failure"
 	if action == "locate" {
-		keys = "module collection_id device_key view site region subject kind location observed_at observation_id lookup_id server network_cidr ip mac port vrf remote coverage"
+		keys = "module collection_id device_key device_id view site region subject kind location observed_at observation_id lookup_id server network_cidr ip mac port vrf remote coverage"
 		required = append(required, "subject", "kind", "observed_at", "stale")
 		row["configuration_id"] = input{"type": "integer"}
 		row["vlan"] = input{"type": "integer"}
@@ -270,9 +276,23 @@ func (d *taskResult) gapAt(code, collectionID, deviceKey string) {
 // CLI follow-ups use the same bindings as direct calls to the owning provider.
 var followUpOperations = sync.OnceValue(func() []operator.Operation { return domainOperations(wireless.Operations()) })
 
+func (d *taskResult) suggestTargets(operation, env string, scope input, targets []string) {
+	slices.Sort(targets)
+	targets = slices.Compact(targets)
+	if operation == "swtele.collect" {
+		scope["select"] = targets
+		d.suggest(operation, env, scope)
+		return
+	}
+	for devices := range slices.Chunk(targets, 256) {
+		scope["select"] = devices
+		d.suggest(operation, env, scope)
+	}
+}
+
 func (d *taskResult) suggest(operation, env string, scope input) {
 	if operation == "swtele.collect" {
-		operation = "swtele.refresh"
+		operation = "swtele.collect.preview"
 	}
 	target, err := lookup(followUpOperations(), operation)
 	if err != nil {
@@ -288,6 +308,15 @@ func (d *taskResult) suggest(operation, env string, scope input) {
 		if len(values) > 0 {
 			args[key] = values
 		}
+	}
+	if operation == "swtele.collect.preview" {
+		// Keep the exact selector together. Splitting an oversized request
+		// would conceal the scope limit from the operator.
+		selected, _ := args["select"].([]string)
+		if len(selected) == 0 || len(selected) > swtele.MaxQueryRefresh {
+			return
+		}
+		switchPreviewOptions(args)
 	}
 	if target.Effect == "collect" && args["select"] == nil {
 		return
@@ -315,6 +344,9 @@ func (d *taskResult) addAction(target operator.Operation, args input) {
 	action, err := operator.NextAction(target, args)
 	if err != nil {
 		return
+	}
+	if argv, ok := action["cli"].([]string); ok && len(argv) > 0 && argv[0] == "swtele" {
+		action["cli"] = append([]string{"netops"}, argv...)
 	}
 	if !slices.ContainsFunc(d.next, func(existing input) bool { return reflect.DeepEqual(existing, action) }) {
 		d.next = append(d.next, action)

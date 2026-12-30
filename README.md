@@ -92,6 +92,24 @@ netops export -o observations.sqlite
 
 定位与巡检读取当前环境的本地证据。按采集 ID 复核时加 `--collection ID`，读取下一页时加 `--offset N`。
 
+### 交换机、端口和检修
+
+只有终端地址时先用 `netops locate 192.0.2.20`。同一地址跨站点或转发域时，先按返回的候选范围重查，例如 `netops locate 192.0.2.20 --site west --vlan 100`。同一 MAC 出现在不同 VLAN 时不跨 VLAN 关联。没有 VLAN 的历史观测以及缺少站点或 VRF 的跨设备记录只能作为线索。需要复现原查询时保留环境、采集 ID 和范围。
+
+已知交换机时，可直接评估一根链路、整个聚合口或整机检修。下面的命令只读已发布台账。
+
+```sh
+netops swtele impact core01 --port GE1/0/1 --maintenance --vlan 100
+netops swtele redundancy core01 --port Bridge-Aggregation1
+netops swtele dependencies core01 --direction downstream
+netops swtele impact core01 --maintenance
+netops swtele review --before "$OLD" --after "$NEW" --json
+```
+
+省略 `--port` 会推演整机退出。按输出的 `--batch` 查看同批证据，必要时加 `--detail`，用 `--compare` 指定较早批次。剩余链路线速不保证可用带宽。离线结果不能证明业务可达或代替停机批准。缺证时先看限定范围的 `collect --dry-run`，实际补采需要单独授权。
+
+交接时用 `netops swtele review` 核对交换台账。需要固定批次时，将 `OLD` 和 `NEW` 分别替换为检修前后的台账 ID。交接记录应列出未覆盖的设备与端口，业务恢复需另行验证。
+
 ## Firemon 变更交接
 
 使用 `netops describe firemon.search --json` 核对当前提供方声明。访问查询由 `firemon search --snapshot ID --src 10.0.0.5 --dst 198.51.100.20 --service tcp/80 --strict --no-design --json` 执行。需要按前提推断时，人工查询可以省略 `--strict`。

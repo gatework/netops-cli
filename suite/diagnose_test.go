@@ -423,7 +423,7 @@ func TestScopedDiagnosticActions(t *testing.T) {
 		}
 		for _, a := range actions {
 			args := a["arguments"].(input)
-			if !slices.Contains(a["cli"].([]string), "--select=site=hq") || args["environment"] != "lab" || a["operation"] != "swtele.refresh" || args["max-age"] != nil || args["native-only"] != nil || !slices.Equal(args["select"].([]string), tc.req.Select) {
+			if !slices.Contains(a["cli"].([]string), "--select=site=hq") || args["environment"] != "lab" || a["operation"] != "swtele.collect.preview" || args["max-age"] != "0s" || args["native-only"] != true || !slices.Contains(a["cli"].([]string), "--dry-run") || !slices.Equal(args["select"].([]string), tc.req.Select) {
 				t.Fatal("inconsistent collection", args)
 			}
 		}
