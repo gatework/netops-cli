@@ -3,12 +3,12 @@ package suite
 import (
 	"context"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/patrol"
 )
 
 type schedulePlan struct {
@@ -19,14 +19,15 @@ type schedulePlan struct {
 }
 
 type collectionTask struct {
-	Name        string    `json:"name"`
-	Period      string    `json:"period"`
-	Source      string    `json:"period_source"`
-	Offset      string    `json:"offset_utc"`
-	Timeout     string    `json:"timeout"`
-	Next        time.Time `json:"next_utc"`
-	Args        []string  `json:"argv"`
-	Last        []job.Run `json:"last,omitempty"`
+	Name        string        `json:"name"`
+	Period      string        `json:"period"`
+	Source      string        `json:"period_source"`
+	Offset      string        `json:"offset_utc"`
+	Timeout     string        `json:"timeout"`
+	Next        time.Time     `json:"next_utc"`
+	Args        []string      `json:"argv"`
+	Last        []job.Run     `json:"last,omitempty"`
+	Receipt     *patrol.Round `json:"regular_receipt,omitempty"`
 	publication chan struct{}
 	scope       evidence.Digest
 	spec        job.Spec
@@ -98,15 +99,7 @@ func makeSchedule(p *bootstrap.Environment, now time.Time) (schedulePlan, error)
 // each clause do not matter, but moving a term between clauses can change scope.
 // Retiming a job must not reset its cooldown.
 func scheduleScope(environment, module string, local *bootstrap.ModuleSchedule) evidence.Digest {
-	clauses := make([]string, 0, len(local.Select))
-	for _, expr := range local.Select {
-		terms := strings.FieldsFunc(expr, func(r rune) bool { return strings.ContainsRune(", \t\n\r", r) })
-		slices.Sort(terms)
-		clauses = append(clauses, strings.Join(slices.Compact(terms), ","))
-	}
-	return evidence.NewHasher("schedule-scope-v1").
-		String("environment", environment).String("module", module).
-		Bool("all", local.All).Set("select", clauses).Sum()
+	return patrol.ScheduleScope(environment, module, local)
 }
 
 func period(local, project *time.Duration, fallback time.Duration) (time.Duration, string) {

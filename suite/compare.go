@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/fabric/observation"
+	fabricop "github.com/gatework/fabric/operator"
 	"github.com/gatework/netops/v2/assess"
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
@@ -48,6 +47,14 @@ func compareEvaluations(ctx context.Context, q Comparison) (Comparison, error) {
 	if err != nil {
 		return Comparison{}, err
 	}
+	q.Environment = name
+	if module == "fabric" {
+		q.Changes, err = fabricop.CompareOutcomes(ctx, path, name, before, after, q.BeforeEvaluation, q.AfterEvaluation)
+		if err != nil {
+			return Comparison{}, err
+		}
+		return q, nil
+	}
 	read := func(id, version string) ([]assess.Observation, error) {
 		return store.EvaluatedOutcomes(ctx, path, store.CollectionRef{Environment: name, Module: module, ID: id}, version, nil)
 	}
@@ -59,14 +66,7 @@ func compareEvaluations(ctx context.Context, q Comparison) (Comparison, error) {
 	if err != nil {
 		return Comparison{}, fmt.Errorf("读取较晚批次的对象评估: %w", err)
 	}
-	q.Environment = name
 	q.Changes = assess.Compare(a, b)
-	if module == "fabric" {
-		now := time.Now()
-		for i, t := range q.Changes {
-			q.Changes[i] = t.Current(now, observation.RiskMaxAge)
-		}
-	}
 	return q, nil
 }
 
@@ -87,7 +87,10 @@ func (r Comparison) document() input {
 }
 
 func compareOperation() operator.Operation {
-	props := input{"environment": environmentInput(), "module": input{"type": "string", "enum": defaultRetention().Modules}}
+	// Keep the published module vocabulary independent of private retention
+	// namespaces. A point-query receipt has no pair of evaluations.
+	modules := []string{"baseline", "fabric", "swtele", "wireless"}
+	props := input{"environment": environmentInput(), "module": input{"type": "string", "enum": modules}}
 	for _, k := range []string{"before", "after", "before_evaluation_id", "after_evaluation_id"} {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 160}
 	}

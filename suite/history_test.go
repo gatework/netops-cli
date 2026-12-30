@@ -39,7 +39,7 @@ func TestHistoryCutover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h := store.Hold{Kind: "plan", Owner: "lab-test", CollectionID: "old"}
+	h := store.Hold{Kind: "fabric_risk", Owner: "lab-test", CollectionID: "old"}
 	run := func(action, dest string) historyResult {
 		t.Helper()
 		got, err := manageHistory(ctx, path, "lab", action, p, h, dest, "", now)
@@ -50,6 +50,10 @@ func TestHistoryCutover(t *testing.T) {
 	}
 	if got := run("hold", ""); got.Summary.Candidates != 0 || got.Summary.Held != 1 {
 		t.Fatal(got)
+	} else if _, ok := any(got.Summary.Capacity).(interface {
+		HeldUsage(kind string) (int, int64)
+	}); ok {
+		checkHistoryLabels(t, got, "引用保护 1 批", "Fabric 未结风险 1 批、0 B")
 	}
 	if got := run("release", ""); got.Summary.Candidates != 1 {
 		t.Fatal(got)

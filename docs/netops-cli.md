@@ -10,7 +10,7 @@ Cobra 负责命令树，业务调用组合 netops 的现有用例。
 
 ## 无线排障
 
-用 `netops describe wireless.controller.list --json` 确认当前二进制提供该入口。可用 `netops evidence wireless.current --environment lab` 核对观测。
+本版支持 Wireless v0.32.0 的 21 项无线对象查询。用 `netops describe wireless.controller.list --json` 确认当前二进制提供该入口。可用 `netops evidence wireless.current --environment lab` 核对观测。
 
 使用 Wireless v0.26.0 后，固定模型还支持控制器汇总表和七项可组合筛选。显式传入的零利用率下限仍是一项筛选，会排除未测量的射频。终端 RSSI 使用控制器的正值读数。保留同一批次、设备键、表和条件，将 `next_offset` 用作下一页的 `--offset`。SDK 可以从声明的模型参数生成等价的 `netops evidence` 命令。
 
@@ -36,6 +36,7 @@ netops evidence wireless.risk.summary --environment lab --collection-id "$BATCH"
 也可先运行 `netops evidence wireless.controller.list --environment lab --json`，按终端维度的有效批次选取 `collection_id` 和 `device_key`。保留该次采样时间，检查最近尝试和回退标记。以下命令的变量取自查询结果。
 
 ```sh
+netops evidence wireless.collection.resolve --environment lab --operation client.associations --json
 netops evidence wireless.controller.get --environment lab --collection-id "$BATCH" --device-key "$AC"
 netops evidence wireless.client.associations --environment lab --collection-id "$BATCH" --target 192.0.2.10
 netops evidence wireless.client.diagnose --environment lab --collection-id "$BATCH" --target 192.0.2.10
@@ -43,6 +44,7 @@ netops evidence wireless.auth.sessions --environment lab --collection-id "$BATCH
 netops evidence wireless.ap.list --environment lab --collection-id "$BATCH" --device-key "$AC"
 netops evidence wireless.client.list --environment lab --collection-id "$BATCH" --device-key "$AC" --ap-key "$AP" --radio-id 1 --weak
 netops evidence wireless.assessment.list --environment lab
+netops evidence wireless.risk.summary --environment lab --collection-id "$AFTER" --confirmation needs_verification
 netops evidence wireless.risk.list --environment lab --collection-id "$AFTER"
 netops evidence wireless.risk.compare --environment lab --before "$BEFORE" --after "$AFTER"
 ```

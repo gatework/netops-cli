@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	bam "github.com/gatework/bam-cli/operator"
+	firemon "github.com/gatework/firemon/operator"
 	"github.com/gatework/netops/v2/bootstrap"
 )
 
@@ -161,6 +163,12 @@ func starterFiles(selected []string) []starterFile {
 			name += ".example"
 		}
 		files = append(files, starterFile{name, moduleTemplate(spec.Name)})
+		switch spec.Name {
+		case "bam":
+			files = append(files, starterFile{"config/bam/patrol.yml", bam.PatrolTemplate})
+		case "firemon":
+			files = append(files, starterFile{"config/firemon/patrol.yml", firemon.PatrolTemplate})
+		}
 	}
 	return files
 }

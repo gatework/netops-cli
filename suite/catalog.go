@@ -20,10 +20,21 @@ import (
 	network "github.com/gatework/netops-cli/operator"
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/patrol"
 	swtele "github.com/gatework/swtele/operator"
 	wireless "github.com/gatework/wireless/operator"
 )
 
+func patrolSources() []patrol.Provider {
+	return []patrol.Provider{
+		{Module: "fabric", Read: fabric.ReadPatrol},
+		{Module: "swtele", Read: swtele.ReadPatrol},
+		{Module: "wireless", Read: wireless.ReadPatrol},
+		{Module: "baseline", Read: baseline.ReadPatrol},
+		{Module: "bam", Read: bam.ReadPatrol},
+		{Module: "firemon", Read: firemon.ReadPatrol},
+	}
+}
 func domainOperations(wirelessOps []operator.Operation) []operator.Operation {
 	return withBaseline(wirelessOps, baseline.Operations())
 }
@@ -64,7 +75,7 @@ func buildWithWireless(wirelessOps []operator.Operation) []operator.Operation {
 }
 
 func assemble(ops []operator.Operation) []operator.Operation {
-	ops = append(ops, queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
+	ops = append(ops, patrol.OverviewOperation(patrolSources()), queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
 	for _, spec := range inspections {
 		ops = append(ops, spec.operation())
 	}

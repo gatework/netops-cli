@@ -6,12 +6,27 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	ncli "github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
 	store "github.com/gatework/netops/v2/store/environment"
 )
+
+func TestHistoryRetainsAndRotatesFabricPoints(t *testing.T) {
+	t.Parallel()
+	if operator.InputValidator(compareOperation().InputSchema)(map[string]any{"module": "fabric-route", "before": "a", "after": "b"}) == nil {
+		t.Fatal("private point receipt advertised as comparable module")
+	}
+	p := defaultRetention()
+	for _, module := range []string{"fabric", "fabric-route"} {
+		if !slices.Contains(p.Modules, module) {
+			t.Errorf("missing %s maintenance policy", module)
+		}
+	}
+}
 
 func TestHistoryPolicyAllEntrypoints(t *testing.T) {
 	f := newLocationFixture(t)

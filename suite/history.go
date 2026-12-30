@@ -125,6 +125,16 @@ func renderHistoryCapacity(w io.Writer, out historyResult) error {
 		if usage == nil {
 			return nil
 		}
+		// Keep the independently pinned CLI build compatible with older kernels.
+		if held, ok := any(usage).(interface {
+			HeldUsage(kind string) (int, int64)
+		}); ok {
+			batches, size := held.HeldUsage("")
+			risk, amount := held.HeldUsage("fabric_risk")
+			if _, err := fmt.Fprintf(w, "%s 引用保护 %d 批，整批正文逻辑占用 %d B，其中 Fabric 未结风险 %d 批、%d B\n", label, batches, size, risk, amount); err != nil {
+				return err
+			}
+		}
 		_, err := fmt.Fprintf(w, "%s  %s  代次 %s\n数据库 %d B  WAL %d B  已用页 %d B  可复用页 %d B  托管备份 %d B  正文 %d B  去重节省 %d B\n可见版本 %d  额外保留 %d 批  配置逻辑占用 %d B  原因 %v\n",
 			label, usage.MeasuredAt, usage.Generation, usage.DatabaseBytes, usage.WALBytes, usage.UsedBytes, usage.ReusableBytes, usage.BackupBytes, usage.BodyBytes, usage.DeduplicatedBytes,
 			usage.Versions, usage.ExtraRuns, usage.ExtraBytes, usage.Reasons)
