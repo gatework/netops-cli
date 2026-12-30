@@ -65,3 +65,21 @@ func TestSwitchSuiteHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineHandoffRouting(t *testing.T) {
+	t.Parallel()
+	// Values matching a domain name must remain arguments, even through help
+	// discovery and the two levels of native command dispatch.
+	for _, args := range [][]string{
+		{"issues", "reports", "--limit", "10"},
+		{"issues", "handoff", "--before", "fabric", "--after", "swtele", "--state", "pending", "--export", "handoff"},
+		{"issues", "gaps", "--from", "wireless", "--include-reference"},
+	} {
+		flags := []string{"--environment", "lab", "--json"}
+		argv := slices.Concat(flags, []string{"baseline"}, args)
+		run, got := route(argv)
+		if run == nil || !slices.Equal(got, slices.Concat(flags, args)) {
+			t.Errorf("routing %q: %q", argv, got)
+		}
+	}
+}

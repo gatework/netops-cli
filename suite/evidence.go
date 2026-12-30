@@ -40,7 +40,7 @@ func evidenceRoute(op operator.Operation) bool {
 		return module == "fabric" && op.Effect == "read"
 	case "diagnose":
 		return op.Effect == "read" && (module == "fabric" || module == "baseline")
-	case "rules", "assess", "findings", "gaps", "compare", "finding.recheck":
+	case "report.list", "device.resolve", "sources", "rules", "assess", "findings", "gaps", "compare", "finding.recheck", "standard.explain", "finding.repair_preview":
 		return module == "baseline" && op.Effect == "read"
 	case "refresh.one":
 		return module == "baseline" && op.Effect == "collect"
@@ -51,7 +51,7 @@ func evidenceRoute(op operator.Operation) bool {
 		"client.list", "client.associations", "auth.sessions", "client.diagnose", "assessment.list":
 		return module == "wireless" && op.Effect == "read"
 	case "risk.list", "risk.compare", "reproject":
-		return op.Effect == "read" && (module == "fabric" || module == "wireless")
+		return op.Effect == "read" && (module == "fabric" || module == "wireless" || op.ID == "baseline.risk.compare")
 	case "refresh":
 		return op.Effect == "collect"
 	}
@@ -114,7 +114,7 @@ func addWirelessEvidenceFlags(f *pflag.FlagSet) {
 	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
 	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
 	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
-	f.String("target", "", "终端 IP 或 MAC，认证会话仅支持 MAC")
+	f.String("target", "", "基线设备名、资产 ID 或管理地址，终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
 }
 
@@ -143,8 +143,19 @@ func addFabricEvidenceFlags(f *pflag.FlagSet) {
 
 func addBaselineEvidenceFlags(f *pflag.FlagSet) {
 	f.String("snapshot-id", "", "固定配置快照 ID")
+	f.Bool("latest", false, "选择唯一的最近可信配置，或在报告目录中查找范围一致且次序唯一的最近两份报告")
+	f.String("report-ref", "", "通过 baseline.report.list 或 baseline.sources 取得的正式报告引用")
+	f.String("before-ref", "", "上一份正式报告的 report_ref")
+	f.String("after-ref", "", "后一份正式报告的 report_ref")
+	f.String("group-ref", "", "固定报告中分组行的 group_ref，查看该组问题或缺证")
+	f.String("assessment-ref", "", "沿用前一次基线评估返回的 assessment_ref")
+	f.String("state", "", "偏差状态 open、waived、all 或两份报告间的变化状态，如 new、persistent、observed_pass")
+	f.String("view", "", "基线结果视图，指定 compact 共享设备和证据引用")
+	f.String("group-by", "", "按 rule、site、device 或 platform 汇总基线风险")
 	f.String("report", "", "环境工件目录内的正式报告或分片目录")
+	f.String("patrol-ref", "", "巡检返回的原始观测对象引用")
 	f.String("finding-id", "", "问题标识")
+	f.StringArray("finding-ids", nil, "按正式报告选择批量整改的问题标识，可重复")
 	f.String("topic", "", "按单个基线专项筛选规则")
 	f.String("platform", "", "按设备平台筛选基线规则")
 	f.Bool("objects", false, "基线巡检按对象显示判定")
@@ -187,7 +198,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		"environment", "collection-id", "previous-collection-id", "fabric-collection-id", "baseline-collection-id", "device-key", "table", "before", "limit", "offset", "select", "exclude", "dimension",
 		"operation", "mgmt-ip", "ap-id", "ap-ip", "inventory-only", "confirmation",
 		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
-		"report", "topic", "platform", "objects", "finding-id", "snapshot-id", "revision",
+		"report", "report-ref", "before-ref", "after-ref", "group-by", "group-ref", "assessment-ref", "patrol-ref", "state", "view", "latest", "topic", "platform", "objects", "finding-id", "finding-ids", "snapshot-id", "revision",
 		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
 		"region", "vrf", "issues", "failures-only", "protocol", "layer", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
 	} {
@@ -196,13 +207,13 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		}
 		key := strings.ReplaceAll(name, "-", "_")
 		switch name {
-		case "issues", "failures-only", "weak", "objects", "inventory-only":
+		case "issues", "failures-only", "weak", "objects", "inventory-only", "latest":
 			fields[key], err = f.GetBool(name)
 		case "limit", "offset", "ap-id", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
 		case "fields":
 			fields[key], err = f.GetStringSlice(name)
-		case "select", "exclude", "dimension":
+		case "select", "exclude", "dimension", "finding-ids":
 			fields[key], err = f.GetStringArray(name)
 		default:
 			fields[key], err = f.GetString(name)
@@ -214,17 +225,7 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 	return fields, nil
 }
 
-func runEvidence(c *cobra.Command, args []string) error {
-	var op operator.Operation
-	var err error
-	if strings.HasPrefix(args[0], "baseline.") && args[0] != "baseline.refresh" {
-		op, err = lookup(baseline.AtomicOperations(), args[0])
-	} else {
-		op, err = lookup(followUpOperations(), args[0])
-	}
-	if err != nil || !evidenceRoute(op) {
-		return fmt.Errorf("%w: 仅支持证据查询、基线原子巡检、无线与 Fabric 诊断、离线预览和显式补采", ncli.ErrUsage)
-	}
+func setEvidenceResultSchema(c *cobra.Command, op operator.Operation) {
 	props, _ := op.OutputSchema["properties"].(input)
 	v, _ := props["result_version"].(input)
 	version := "1"
@@ -232,6 +233,22 @@ func runEvidence(c *cobra.Command, args []string) error {
 		version = fmt.Sprint(x)
 	}
 	ncli.SetResultSchema(c, op.ID+".v"+version)
+}
+
+func runEvidence(c *cobra.Command, args []string) error {
+	var op operator.Operation
+	var atomic []operator.Operation
+	var err error
+	if strings.HasPrefix(args[0], "baseline.") && args[0] != "baseline.refresh" {
+		atomic = baseline.AtomicOperations()
+		op, err = lookup(atomic, args[0])
+	} else {
+		op, err = lookup(followUpOperations(), args[0])
+	}
+	if err != nil || !evidenceRoute(op) {
+		return fmt.Errorf("%w: 仅支持证据查询、基线原子巡检、无线与 Fabric 诊断、离线预览和显式补采", ncli.ErrUsage)
+	}
+	setEvidenceResultSchema(c, op)
 	registry, err := operator.NewRegistry([]operator.Operation{op})
 	if err != nil {
 		return err
@@ -274,13 +291,15 @@ func runEvidence(c *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if machine(c) {
-		if err := writeOperation(c, doc); err != nil {
-			return err
-		}
-		return reportedStatus(doc)
+	switch {
+	case machine(c):
+		err = writeOperation(c, doc)
+	case atomic != nil:
+		err = renderBaselineEvidence(c.OutOrStdout(), doc, fields, atomic)
+	default:
+		err = renderEvidence(c, doc)
 	}
-	if err := renderEvidence(c, doc); err != nil {
+	if err != nil {
 		return err
 	}
 	return reportedStatus(doc)

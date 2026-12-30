@@ -2,11 +2,13 @@ package suite
 
 import (
 	"database/sql"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/operator"
 	store "github.com/gatework/netops/v2/store/environment"
@@ -102,5 +104,44 @@ func TestCurrentCheckRequiresTimelyAssessment(t *testing.T) {
 				t.Fatalf("current: %v %v", doc, err)
 			}
 		})
+	}
+}
+
+func TestCheckReplaysConfigurationBeforeSuggestingCollection(t *testing.T) {
+	root := diagnosisRoot(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Add(-time.Minute)
+	d := device.Device{ID: "covered", Mgmt: netip.MustParseAddr("192.0.2.9"), Platform: "h3c"}
+	output := capture.Output{Command: "running-config", Raw: "sysname covered\n", RecordedAt: at}
+	m := store.Member{Device: d, Receipt: cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true},
+		Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{output}}}
+	m.Receipt.Dimensions = []cache.DimensionReceipt{cache.SummarizeCommands("configuration", []cache.CommandReceipt{{
+		Command: output.Command, Digest: output.Digest(), ObservedAt: at, Source: cache.SourceCollected,
+	}})}
+	c := store.Collection{ID: "config-only", Module: "baseline", Started: at, Finished: at, Devices: []store.Member{m}}
+	if err := store.Publish(ctx, root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	for _, collection := range []string{"", c.ID} {
+		doc, err := check(ctx, input{"environment": "lab", "collection": collection})
+		if err != nil || doc["status"] != "partial" {
+			t.Fatalf("%v %v", doc, err)
+		}
+		actions := doc["next_actions"].([]input)
+		if len(actions) != 1 || actions[0]["operation"] != "baseline.assess" {
+			t.Fatalf("expected fixed offline replay: %+v", actions)
+		}
+		args := actions[0]["arguments"].(input)
+		cli := actions[0]["cli"].([]string)
+		if args["device_key"] != m.Receipt.DeviceKey() || args["collection_id"] != c.ID || args["environment"] != "lab" ||
+			!slices.Contains(cli, "baseline.assess") || slices.Contains(cli, "--collect") {
+			t.Fatalf("wrong replay target: %+v", actions)
+		}
+	}
+	for _, scope := range []input{{"environment": "lab", "select": []string{"id=missing"}}, {"environment": "empty", "select": []string{"site=hq"}}} {
+		doc, err := check(ctx, scope)
+		if err != nil || doc["status"] != "partial" || len(doc["next_actions"].([]input)) != 0 {
+			t.Fatalf("no verified scope: %v %v", doc, err)
+		}
 	}
 }

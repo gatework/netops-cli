@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"time"
 
+	policy "github.com/gatework/baseline/operator"
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
@@ -100,6 +101,18 @@ func (s inspectionScope) member(ctx context.Context, module, id string) (replay.
 	return replay.Request{Ref: ref, DeviceKey: s.deviceKey, Member: m.Member}, "", nil
 }
 
+// Resolve an opaque object only inside the fixed configuration member.
+// Older Baseline releases accept explicit port names only. Advertise the
+// additional selector only when the linked provider supports this lookup.
+type portResolver interface {
+	ResolvePort(ctx context.Context, req replay.Request) (string, string, error)
+}
+
+func resolveObject(key string) (portResolver, bool) {
+	resolver, ok := any(policy.InterfaceObservation{ObjectKey: key}).(portResolver)
+	return resolver, ok
+}
+
 type portPin struct {
 	module, id string
 	dim        evidence.Dimension
@@ -154,8 +167,14 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 			return err
 		}
 	}
+	target := inspectionTarget{port: property(args, "port"), object: property(args, "object_key"), dim: dim, inspect: inspect}
 	var end time.Time
 	for i, source := range sources {
+		// A failed lookup must never fall through to a provider-wide
+		// runtime read with an empty port selector.
+		if i > 0 && target.object != "" && sources[0].at.IsZero() {
+			break
+		}
 		if source.id == "" {
 			continue
 		}
@@ -169,8 +188,7 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 		}
 		var first, last time.Time
 		if gap == "" {
-			req.Table = string(dim)
-			first, last, gap, err = inspect(ctx, req, property(args, "port"), t)
+			first, last, gap, err = target.read(ctx, req, i == 0, t)
 			if err != nil {
 				return err
 			}
@@ -187,6 +205,10 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 			end = last
 		}
 	}
+	return r.validatePair(ctx, s, t, sources, end, target.object != "")
+}
+
+func (r *batchPair) validatePair(ctx context.Context, s inspectionScope, t *taskResult, sources []portPin, end time.Time, byObject bool) error {
 	if r.Selection == "current" && len(t.issues) == 0 {
 		if err := r.confirmCurrent(ctx, s.path, sources, t); err != nil {
 			return err
@@ -195,10 +217,40 @@ func (r *batchPair) read(ctx context.Context, args input, dim evidence.Dimension
 	if err := s.checkBoundaries(ctx, sources, t); err != nil {
 		return err
 	}
-	if len(t.issues) == 0 && !contemporaneous(sources[0].at, sources[1].at, end) {
+	// A runtime check linked to a configuration object may not use
+	// observations predating that configuration.
+	if len(t.issues) == 0 && (!contemporaneous(sources[0].at, sources[1].at, end) ||
+		byObject && sources[1].at.Before(sources[0].at)) {
 		t.gap("observation_time_skew")
 	}
 	return ctx.Err()
+}
+
+// A runtime query may use a port name resolved only from the pinned
+// configuration for this device. Failed resolution must not widen the query.
+type inspectionTarget struct {
+	port, object string
+	dim          evidence.Dimension
+	inspect      inspector
+}
+
+func (p *inspectionTarget) read(ctx context.Context, req replay.Request, configuration bool, t *taskResult) (time.Time, time.Time, string, error) {
+	if configuration && p.object != "" {
+		resolver, ok := resolveObject(p.object)
+		if !ok {
+			return time.Time{}, time.Time{}, "", operator.ErrArguments
+		}
+		port, gap, err := resolver.ResolvePort(ctx, req)
+		if gap != "" || err != nil {
+			return time.Time{}, time.Time{}, gap, err
+		}
+		if port == "" {
+			return time.Time{}, time.Time{}, "object_unavailable", nil
+		}
+		p.port = port
+	}
+	req.Table = string(p.dim)
+	return p.inspect(ctx, req, p.port, t)
 }
 
 // runtimeWindow is the public provenance of a projection. Commands and raw
