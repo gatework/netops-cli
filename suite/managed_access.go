@@ -14,6 +14,7 @@ func managedAccess(ops []native.Operation) []native.Operation {
 		{Effect: "read", Permission: "read", Scope: "catalog", Names: "describe"},
 		{Effect: "read", Permission: "read", Scope: "cross_module", Names: "history.status settings.explain jobs.status schedule.sample.status"},
 		{Effect: "read", Permission: "read", Scope: "diagnostic_sources", Names: "diagnose"},
+		{Effect: "read", Permission: "read", Scope: "patrol_sources", Names: "patrol"},
 		{Effect: "read", Permission: "read", Scope: "path_sources", Names: "path"},
 		{Effect: "read", Permission: "read", Scope: "environment", Names: "cache.status snapshot.list topology.discover"},
 		{Effect: "read", Permission: "sensitive_read", Scope: "device_filter", Names: "fabric.compliance"},

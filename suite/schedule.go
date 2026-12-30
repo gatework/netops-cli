@@ -16,6 +16,7 @@ import (
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/netops/v2/store/disk"
 	"github.com/gatework/netops/v2/term"
 )
@@ -55,6 +56,10 @@ func (p *schedulePlan) status(ctx context.Context) error {
 		return err
 	}
 	for i, j := range p.Jobs {
+		p.Jobs[i].Receipt, err = patrol.LastReceipt(ctx, p.dir, p.Environment, j.Name, j.scope)
+		if err != nil {
+			return err
+		}
 		p.Jobs[i].Last, err = history.Last(ctx, j.Name, 1)
 		if err != nil {
 			return err
@@ -75,6 +80,9 @@ func printSchedule(c *cobra.Command, p schedulePlan) error {
 		last := "—"
 		if len(j.Last) > 0 {
 			last = string(j.Last[0].Status) + " " + j.Last[0].Summary
+		}
+		if j.Receipt != nil {
+			last += "  常规回执 " + j.Receipt.State + " " + j.Receipt.At.Format(time.RFC3339)
 		}
 		if _, err := fmt.Fprintf(out, "%s  周期 %s (%s)  计划 %s  最近 %s\n  %q\n", j.Name, j.Period, j.Source, j.Next.Format(time.RFC3339), last, j.Args); err != nil {
 			return err
@@ -107,7 +115,7 @@ func runSchedule(c *cobra.Command, p schedulePlan, once bool) error {
 	for _, task := range p.Jobs {
 		jobs = append(jobs, job.Job{Name: task.Name, Spec: task.spec, Timeout: task.bound, Run: func(ctx context.Context) (string, error) {
 			summary, err := task.runSlot(ctx, func() (string, error) {
-				return p.execute(ctx, exe, task, history)
+				return p.execute(ctx, exe, task, history, once)
 			})
 			if summary == "publication_timeout" || summary == "publication_cancelled" {
 				logger.WarnContext(ctx, "跳过本次采集", "job", task.Name, "reason", summary)
@@ -139,7 +147,7 @@ func runSchedule(c *cobra.Command, p schedulePlan, once bool) error {
 	return printSchedule(c, p)
 }
 
-func (p *schedulePlan) execute(ctx context.Context, exe string, task collectionTask, history *attemptHistory) (string, error) {
+func (p *schedulePlan) execute(ctx context.Context, exe string, task collectionTask, history *attemptHistory, manual bool) (string, error) {
 	current, err := readSchedule(ctx, p.Environment, time.Now())
 	if err != nil {
 		return "policy_changed", err
@@ -159,7 +167,12 @@ func (p *schedulePlan) execute(ctx context.Context, exe string, task collectionT
 	cmd := exec.CommandContext(ctx, exe, task.Args[1:]...) // #nosec G204 -- os.Executable and a typed collect route, no shell or configurable executable.
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = scheduleStopDelay
-	if err := cmd.Run(); err != nil {
+	if manual {
+		err = cmd.Run()
+	} else {
+		_, err = p.runPublished(ctx, cmd, task)
+	}
+	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
@@ -178,6 +191,8 @@ func (p *schedulePlan) execute(ctx context.Context, exe string, task collectionT
 		}
 		return fmt.Sprintf("exit_%d", exit.ExitCode()), failure.New(code, "scheduled collection")
 	}
+	// The scheduler reports process success. The separate regular_receipt
+	// describes re-use and incomplete evidence without triggering collection retries.
 	return "completed", nil
 }
 

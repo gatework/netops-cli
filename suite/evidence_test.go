@@ -303,6 +303,11 @@ func TestWirelessEvidenceRejectsMixedArguments(t *testing.T) {
 	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
 	for _, args := range [][]string{
 		{"wireless.controller.list", "--limit", "101"},
+		{"wireless.collection.resolve", "--operation", "refresh"},
+		{"wireless.collection.resolve", "--operation", "ap.list", "--collection-id", "sample"},
+		{"wireless.ap.peers", "--collection-id", "sample", "--device-key", "ac"},
+		{"wireless.ap.list", "--collection-id", "sample", "--ap-id", "0"},
+		{"wireless.risk.summary", "--collection-id", "sample", "--confirmation", "resolved"},
 		{"wireless.ap.get", "--collection-id", "sample"},
 		{"wireless.client.diagnose", "--target", "192.0.2.1"},
 		{"wireless.client.list", "--collection-id", "sample", "--radio-id", "0"},
@@ -332,6 +337,8 @@ func TestWirelessReplayArgumentsRoundTrip(t *testing.T) {
 		action string
 		fields map[string]any
 	}{
+		{"collection.resolve", map[string]any{"operation": "ap.list", "device_key": "ac"}},
+		{"ap.list", map[string]any{"collection_id": "one", "device_key": "ac", "ap_ip": "192.0.2.2", "ap_id": 1, "inventory_only": false}},
 		{"collections", map[string]any{"limit": 1}},
 		{"members", map[string]any{"collection_id": "one", "offset": 1}},
 		{"current", map[string]any{"device_key": "ac", "dimension": []string{"clients", "access_points"}}},

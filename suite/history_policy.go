@@ -25,7 +25,7 @@ type historyPolicy struct {
 func defaultRetention() historyPolicy {
 	var p historyPolicy
 	p.ConfigVersions = bootstrap.DefaultConfigVersions
-	p.Modules = []string{"netops", "firemon", "baseline", "fabric", "swtele", "wireless"}
+	p.Modules = []string{"netops", "firemon", "baseline", "fabric", "fabric-route", "swtele", "wireless"}
 	p.FullDays, p.DailyDays, _ = (bootstrap.HistorySettings{}).Days()
 	p.source = historySources{ConfigVersions: "default", FullDays: "default", DailyDays: "default"}
 	return p

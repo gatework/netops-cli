@@ -19,6 +19,13 @@ func TestEvidenceBaselineAtomicRoutes(t *testing.T) {
 	catalog := cliCatalog()
 	for _, source := range baseline.AtomicOperations() {
 		t.Run(source.ID, func(t *testing.T) {
+			if source.ID == "baseline.patrol" {
+				item, err := lookup(catalog, source.ID)
+				if err != nil || !slices.Equal(item.Route, []string{"baseline", "patrol"}) || !reflect.DeepEqual(item.InputSchema, source.InputSchema) {
+					t.Fatal("native patrol route", err, item.Route)
+				}
+				return
+			}
 			if !evidenceRoute(source) {
 				t.Fatalf("missing evidence route for %s (%s)", source.ID, source.Effect)
 			}

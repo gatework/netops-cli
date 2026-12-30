@@ -1,5 +1,7 @@
 # netops-cli
 
+[日常巡检与值班交接](docs/patrol.md) 从 `netops patrol` 开始，按域定位证据缺口、确认故障和变化。
+
 ## 首次配置与定时采集
 
 `netops settings defaults --templates` 显示所有起步模板。显式执行 `netops settings init --environment prd` 写入带注释的项目设置、环境设置、清单、模块参考文件和仅含注释的设备凭据文件。已有文件保留。编辑清单、配置可信主机及私有凭据后，执行 `netops settings validate --all-environments`。

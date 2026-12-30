@@ -16,6 +16,7 @@ import (
 
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/patrol"
 	store "github.com/gatework/netops/v2/store/environment"
 	"github.com/gatework/netops/v2/term"
 )
@@ -24,7 +25,9 @@ import (
 func Register(root *cobra.Command) {
 	group := StatusCommand("cli", func() ([]operator.Operation, error) { return cliCatalog(), nil })
 	group.GroupID = "network"
-	root.AddCommand(group)
+	overview := patrol.Overview(patrolSources())
+	overview.GroupID = "network"
+	root.AddCommand(group, overview)
 	registerQueries(root)
 	for _, spec := range inspections {
 		root.AddCommand(spec.command())
@@ -35,7 +38,7 @@ func Register(root *cobra.Command) {
 		switch cmd.Name() {
 		case "jobs":
 			cmd.AddCommand(jobsStatusCommand())
-		case "evidence", "diagnose", "path", "check", "locate", "compare":
+		case "patrol", "evidence", "diagnose", "path", "check", "locate", "compare":
 			cmd.PreRunE = validateSuiteSettings
 		}
 	}
