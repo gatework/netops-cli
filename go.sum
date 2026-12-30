@@ -86,8 +86,8 @@ github.com/gatework/baseline v0.28.0 h1:qjiug6E38vVTOEDsXQDzivJysXYgGewaSzuos40z
 github.com/gatework/baseline v0.28.0/go.mod h1:ugNlAQQayfhQ5k4ZXCmBbyvIrBOY7/7PY7ZoJyliOfE=
 github.com/gatework/expect v0.12.1 h1:5LPYCZ91a0vMJKBdH9YAtFXXwd60d17qHdTfbhn1enw=
 github.com/gatework/expect v0.12.1/go.mod h1:S/0m2fDpOI/BiBWp0JtA3W7+gVWCEYZ6ckpCPKk6Z6Q=
-github.com/gatework/fabric v0.35.0 h1:tCdcTeuccscHysRf99yVSPLslGoWhi49j9t9qUO5KZk=
-github.com/gatework/fabric v0.35.0/go.mod h1:ga4QLDAxBA/2Yq+mUHFB7wTLyIyD4VecaG8l3KCrHBM=
+github.com/gatework/fabric v0.36.0 h1:Fz8EaGc76e1jc92Nsz/f1WbE2pOW5TYGIVoj5Cvk6fs=
+github.com/gatework/fabric v0.36.0/go.mod h1:r62kAFicOuI7CwLZ7o7PAgEs9PabZ3u5eP1WRwob2TA=
 github.com/gatework/firemon v0.36.0 h1:/7VITAF+AgqoOuY+TouPV4xfxjhGu6FSdPqpOPk8Fp0=
 github.com/gatework/firemon v0.36.0/go.mod h1:x2LUeuMf5rxTUxPLCcsi1rv8N/XBjgyGNzJNHDhxNsU=
 github.com/gatework/net-connector v0.32.0 h1:LU99cvnyEMg4T1dHVGqFcWV4FBFUtiarlscyFRLjZcQ=

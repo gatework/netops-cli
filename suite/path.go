@@ -26,6 +26,7 @@ import (
 )
 
 type pathRequest struct {
+	policy                                         policyQuery
 	SrcScope, DstScope                             FabricScope
 	boundaries                                     store.Boundaries
 	Source, Destination, SourceVRF, DestinationVRF string
@@ -39,6 +40,7 @@ type pathReport struct {
 	// One private, independently verified association proof per endpoint.
 	verifiedWireless []bool
 
+	Diagnosis   *pathDiagnosis               `json:"diagnosis,omitempty"`
 	Segments    []pathSegment                `json:"segments"`
 	Source      string                       `json:"source"`
 	Destination string                       `json:"destination"`
@@ -47,6 +49,7 @@ type pathReport struct {
 	Wireless    []wireless.AssociationReport `json:"wireless,omitempty"`
 	SWTele      *swtele.CollectionPath       `json:"swtele,omitempty"`
 	Fabric      *fabric.CollectionPath       `json:"fabric,omitempty"`
+	Impact      []pathImpact                 `json:"impact,omitempty"`
 	Junctions   []pathJunction               `json:"junctions"`
 }
 
@@ -68,6 +71,8 @@ type pathJunction struct {
 func pathOperation() operator.Operation {
 	props := input{"environment": environmentInput()}
 	scopeSchema(props)
+	props["policy-snapshot"] = input{"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "可选的固定物理防火墙配置快照。须与 service 一起提供，按源到目的 IPv4 单独离线核对"}
+	props["service"] = input{"type": "string", "pattern": "^(tcp|udp)/[1-9][0-9]{0,4}$", "description": "配合 policy-snapshot 指定单个目的服务，如 tcp/443"}
 	for _, k := range []string{"source", "destination", "src-vrf", "dst-vrf"} {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
@@ -75,16 +80,19 @@ func pathOperation() operator.Operation {
 		props[k] = input{"type": "array", "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
 	}
 	props["collection"] = input{"type": "array", "maxItems": 3, "uniqueItems": true, "items": input{"type": "string", "pattern": `^(fabric|swtele|wireless)=[^=\s]+$`}}
-	return operator.Operation{ID: "netops.path", Route: []string{"netops", "path"}, Usage: "netops path SOURCE DESTINATION", Effect: "read", Description: "按固定采集解释无线接入、有线转发和 Fabric 路径", InputSchema: input{"type": "object", "properties": props, "required": []string{"source", "destination"}, "additionalProperties": false}, OutputSchema: pathResultSchema(), Invoke: networkPath}
+	return operator.Operation{ID: "netops.path", Route: []string{"netops", "path"}, Usage: "netops path SOURCE DESTINATION", Effect: "read", Description: "按所选采集解释无线接入、有线转发和 Fabric 路径，列出业务影响线索及待核项", InputSchema: input{"type": "object", "properties": props, "required": []string{"source", "destination"}, "additionalProperties": false}, OutputSchema: pathResultSchema(), Invoke: networkPath}
 }
 
 func pathCommand() *cobra.Command {
-	var srcVRF, dstVRF string
+	var srcVRF, dstVRF, policy, service string
 	var src, dst FabricScope
 	var include, exclude, pins []string
 	cmd := &cobra.Command{Use: "path SOURCE DESTINATION", Short: "查看从源 IP 或 MAC 到目的地址的逐段证据", Args: cobra.ExactArgs(2), GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 		env, _ := c.Flags().GetString("environment")
 		in := input{"environment": env, "source": args[0], "destination": args[1], "src-vrf": srcVRF, "dst-vrf": dstVRF, "select": include, "exclude": exclude, "collection": pins}
+		if policy != "" || service != "" {
+			in["policy-snapshot"], in["service"] = policy, service
+		}
 		src.add(in, "src")
 		dst.add(in, "dst")
 		doc, err := networkPath(c.Context(), in)
@@ -100,7 +108,9 @@ func pathCommand() *cobra.Command {
 		}
 		return reportedStatus(doc)
 	}}
-	ncli.SetResultSchema(cmd, "netops.path.v2")
+	ncli.SetResultSchema(cmd, "netops.path.v3")
+	cmd.Flags().StringVar(&policy, "policy-snapshot", "", "选定 Firemon 物理配置快照摘要，配合 --service 严格离线复核")
+	cmd.Flags().StringVar(&service, "service", "", "从源到目的 IPv4 的单项服务，如 tcp/443，需指定 --policy-snapshot")
 	src.bind(cmd, "src")
 	dst.bind(cmd, "dst")
 	cmd.Flags().StringVar(&srcVRF, "src-vrf", "", "源路由实例")
@@ -144,6 +154,9 @@ func parsePath(in input) (pathRequest, error) {
 		return q, err
 	}
 	q.Selector = scope.selector
+	if err := q.parsePolicy(in); err != nil {
+		return q, err
+	}
 	pins, err := conditions(in["collection"])
 	if err != nil {
 		return q, err
@@ -180,7 +193,7 @@ func selectCollections(ctx context.Context, path string, q pathRequest, domains 
 			if len(q.Pins) > 0 && id == "" {
 				continue
 			}
-			ref, err := store.SelectRun(ctx, db, module, id, q.Selector)
+			ref, err := q.selectRun(ctx, db, module, id)
 			if err != nil {
 				return err
 			}
@@ -198,14 +211,27 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if err != nil {
 		return nil, err
 	}
+	if q.policy.snapshot != "" && !optionalPathSource(ctx, "firemon") {
+		return nil, operator.ErrDenied
+	}
 	layout, name, path, profile, err := databaseProfile(ctx, property(in, "environment"))
 	if err != nil {
 		return nil, err
 	}
+	if q.policy.snapshot != "" {
+		q.policy.profile = profile
+		if profile == nil {
+			storage, err := layout.StorageProfile(name)
+			if err != nil {
+				return nil, err
+			}
+			q.policy.profile = &storage
+		}
+	}
 	ctx = store.WithPrivateEnvironment(ctx, name)
 	r := pathReport{Environment: name, Source: q.Source, Destination: q.Destination, Collections: []pathCollection{}, Junctions: []pathJunction{}}
 	doc := newOutcome("path")
-	doc.schema = "netops.path.v2"
+	doc.schema = "netops.path.v3"
 	refs, err := selectPathCollections(ctx, path, q)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -223,25 +249,12 @@ func networkPath(ctx context.Context, in input) (input, error) {
 			return nil, err
 		}
 	}
-	for _, module := range pathDomains {
-		if len(q.Pins) > 0 && q.Pins[module] == "" {
-			continue
-		}
-		ref, ok := refs[module]
-		if !ok {
-			if id := q.Pins[module]; id != "" {
-				doc.gapAt(module+".collection_unavailable", id, "")
-			} else if len(refs) == 0 {
-				doc.gap(module + ".collection_unavailable")
-				doc.suggest(module+".collect", name, in)
-			}
-			continue
-		}
-		if err := r.trace(ctx, path, q, ref, doc, in); err != nil {
-			return nil, err
-		}
+	if err := r.traceSelected(ctx, path, q, refs, doc, in); err != nil {
+		return nil, err
 	}
-	r.join(q, doc)
+	if err := r.joinScoped(ctx, path, q, doc); err != nil {
+		return nil, err
+	}
 	// A wireless association alone cannot establish a forwarding path.
 	if r.SWTele == nil && r.Fabric == nil && len(r.Wireless) > 0 {
 		doc.suggest("swtele.collect", name, in)
@@ -254,9 +267,36 @@ func networkPath(ctx context.Context, in input) (input, error) {
 	if len(q.Pins) == 0 {
 		r.checkFreshness(doc, ttl, in)
 	}
+	if err := r.assessImpact(ctx, path, q, doc, ttl); err != nil {
+		return nil, err
+	}
 	result := doc.document()
 	result["result"] = r
 	return result, nil
+}
+
+func (r *pathReport) traceSelected(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, doc *taskResult, in input) error {
+	for _, module := range pathDomains {
+		if len(q.Pins) > 0 && q.Pins[module] == "" {
+			continue
+		}
+		ref, ok := refs[module]
+		if !ok {
+			if id := q.Pins[module]; id != "" {
+				doc.gapAt(module+".collection_unavailable", id, "")
+			} else if len(q.sites()) > 0 && (module == "fabric" || module == "swtele") {
+				doc.gap(module + ".region_collection_unavailable")
+			} else if len(refs) == 0 && len(q.sites()) == 0 {
+				doc.gap(module + ".collection_unavailable")
+				doc.suggest(module+".collect", r.Environment, in)
+			}
+			continue
+		}
+		if err := r.trace(ctx, path, q, ref, doc, in); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref pathCollection, doc *taskResult, in input) error {
@@ -268,7 +308,7 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 	switch ref.Module {
 	case "fabric":
 		t, err := fabric.TraceCollection(ctx, fabric.TraceCollectionRequest{
-			DBPath: path, CollectionID: ref.ID, Selector: q.Selector,
+			DBPath: path, CollectionID: ref.ID, Selector: q.regionalSelector(),
 			Source: q.Source, Destination: q.Destination,
 			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
 			SrcRegion: q.SrcScope.Region, DstRegion: q.DstScope.Region,
@@ -294,7 +334,7 @@ func (r *pathReport) trace(ctx context.Context, path string, q pathRequest, ref 
 		status, gaps, observations = t.Status, t.Issues, t.Evidence
 	case "swtele":
 		t, err := swtele.TraceCollection(ctx, swtele.TraceCollectionRequest{
-			DBPath: path, CollectionID: ref.ID, Selector: q.Selector,
+			DBPath: path, CollectionID: ref.ID, Selector: q.regionalSelector(),
 			Source: q.Source, Destination: q.Destination,
 			SrcVRF: q.SourceVRF, DstVRF: q.DestinationVRF,
 		})

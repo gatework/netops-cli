@@ -29,7 +29,7 @@ func evidenceRoute(op operator.Operation) bool {
 		return op.Effect == "read"
 	}
 	if fabric.IsAtomic(op.ID) {
-		return op.Effect == "read" || op.ID == "fabric.change.preview" && op.Effect == "plan" || op.ID == "fabric.refresh.one" && op.Effect == "collect"
+		return op.Effect == "read" || op.ID == "fabric.change.preview" && op.Effect == "plan" || (op.ID == "fabric.refresh.one" || op.ID == "fabric.workflow.refresh") && op.Effect == "collect"
 	}
 	module, action, _ := strings.Cut(op.ID, ".")
 	if !slices.Contains([]string{"swtele", "fabric", "wireless", "baseline"}, module) {
@@ -61,6 +61,7 @@ func evidenceRoute(op operator.Operation) bool {
 func evidenceCommand() *cobra.Command {
 	c := evidenceDeclaration()
 	c.RunE = runEvidence
+	c.SetHelpFunc(evidenceHelp)
 	return c
 }
 
@@ -70,7 +71,7 @@ func wireFlagName(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 
 func evidenceDeclaration() *cobra.Command {
 	c := &cobra.Command{Use: "evidence 模块.操作", Short: "查询批次、基线偏差、无线对象与 Fabric 风险，或按选择器显式补采", GroupID: "network", Args: cobra.ExactArgs(1),
-		Example: "  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.collection.resolve --operation ap.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY --ap-id 3 --inventory-only\n  netops evidence wireless.ap.peers --collection-id ID --device-key KEY --ap-key AP\n  netops evidence wireless.risk.summary --collection-id ID --confirmation needs_verification\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.config.aps --collection-id ID --device-key KEY\n  netops evidence wireless.ap.check --collection-id ID --device-key KEY\n  netops evidence wireless.radio.check --collection-id ID --device-key KEY --ap-key AP --radio-id 1\n  netops evidence wireless.service.check --collection-id ID --device-key KEY --target 02:00:5e:20:00:11\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.baseline.evaluate --collection-id ID --subject-id REF\n  netops evidence netops.fabric.compliance --fabric-collection-id ID --baseline-collection-id BASE --subject-id REF\n  netops evidence fabric.refresh.one --collection-id ID --subject-id REF --dimension configuration\n  netops evidence fabric.route.receipts --ip 192.0.2.8 --vrf default --allow-field ip"}
+		Example: "  netops evidence fabric.workflow --task status\n  netops evidence fabric.workflow --task locate --target 192.0.2.8 --allow-field ip\n  netops evidence fabric.collections --limit 5\n  netops evidence fabric.members --collection-id ID\n  netops evidence fabric.model --collection-id ID --device-key KEY --table nve_vnis\n  netops evidence baseline.rules --topic clock --platform h3c\n  netops evidence wireless.controller.list\n  netops evidence wireless.collection.resolve --operation ap.list\n  netops evidence wireless.ap.list --collection-id ID --device-key KEY --ap-id 3 --inventory-only\n  netops evidence wireless.ap.peers --collection-id ID --device-key KEY --ap-key AP\n  netops evidence wireless.risk.summary --collection-id ID --confirmation needs_verification\n  netops evidence wireless.client.diagnose --collection-id ID --target 192.0.2.10\n  netops evidence wireless.config.aps --collection-id ID --device-key KEY\n  netops evidence wireless.ap.check --collection-id ID --device-key KEY\n  netops evidence wireless.radio.check --collection-id ID --device-key KEY --ap-key AP --radio-id 1\n  netops evidence wireless.service.check --collection-id ID --device-key KEY --target 02:00:5e:20:00:11\n  netops evidence wireless.risk.compare --before OLD --after NEW\n  netops evidence fabric.fact.list --collection-id ID --fields up,asn\n  netops evidence fabric.risk.compare --before OLD_EVALUATION --after NEW_EVALUATION\n  netops evidence fabric.baseline.evaluate --collection-id ID --subject-id REF\n  netops evidence netops.fabric.compliance --fabric-collection-id ID --baseline-collection-id BASE --subject-id REF\n  netops evidence fabric.refresh.one --collection-id ID --subject-id REF --dimension configuration\n  netops evidence fabric.route.receipts --ip 192.0.2.8 --vrf default --allow-field ip"}
 	f := c.Flags()
 	// Operator.CommandLine emits literal wire names such as collection_id.
 	// Normalize these aliases to the hyphenated flags shown by --help.
@@ -87,6 +88,11 @@ func evidenceDeclaration() *cobra.Command {
 	f.String("before", "", "上一页的 next_before、无线较早批次 ID 或 Fabric 较早评估 ID")
 	f.String("after", "", "无线较晚批次 ID 或 Fabric 较晚评估 ID")
 	f.String("cursor", "", "上一页返回的 next_cursor")
+	f.Bool("recheck", false, "用原任务引用核对最新可见批次，不采集")
+	f.String("context-ref", "", "使用同一身份和字段许可续查 Fabric 工作流")
+	f.String("access-cursor", "", "续查检修影响明细")
+	f.String("digest", "", "明确授权补采时提供预览摘要")
+	f.String("refresh-cursor", "", "固定原批次，续查 Fabric 补采建议")
 	f.String("subject-id", "", "授权范围内的对象 ID")
 	f.String("evidence-id", "", "证据引用")
 	f.String("evaluation-id", "", "评估 ID")
@@ -114,11 +120,13 @@ func addWirelessEvidenceFlags(f *pflag.FlagSet) {
 	f.String("ap-state", "", "AP 状态 Run、Idle 或 unknown")
 	f.Int("min-usage-percent", 0, "射频实测利用率下限，包含此值")
 	f.Int("rssi-below", 0, "筛选正值信号读数小于此值的无线终端")
-	f.String("target", "", "基线设备名、资产 ID 或管理地址，终端 IP 或 MAC，认证会话仅支持 MAC")
+	f.String("target", "", "Fabric 目标、基线设备名、资产 ID 或管理地址、无线终端 IP 或 MAC，认证会话仅支持 MAC")
 	f.Bool("weak", false, "筛选弱信号终端")
 }
 
 func addFabricEvidenceFlags(f *pflag.FlagSet) {
+	f.String("task", "", "Fabric 任务 status、locate、path、impact、peers 或 gateway")
+	f.String("source", "", "Fabric 路径的起点")
 	f.String("name", "", "精确匹配获权名称")
 	f.String("mac", "", "精确匹配获权 MAC")
 	f.String("ip", "", "精确匹配获权 IP")
@@ -199,15 +207,15 @@ func evidenceArguments(f *pflag.FlagSet) (input, error) {
 		"operation", "mgmt-ip", "ap-id", "ap-ip", "inventory-only", "confirmation",
 		"ap-key", "radio-id", "ap-state", "min-usage-percent", "rssi-below", "target", "weak", "rule", "severity", "after",
 		"report", "report-ref", "before-ref", "after-ref", "group-by", "group-ref", "assessment-ref", "patrol-ref", "state", "view", "latest", "topic", "platform", "objects", "finding-id", "finding-ids", "snapshot-id", "revision",
-		"cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
-		"region", "vrf", "issues", "failures-only", "protocol", "layer", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
+		"cursor", "recheck", "context-ref", "access-cursor", "digest", "refresh-cursor", "subject-id", "evidence-id", "evaluation-id", "kind", "attribute", "predicate", "rule-id",
+		"task", "source", "region", "vrf", "issues", "failures-only", "protocol", "layer", "source-id", "target-id", "change", "vlan", "vni", "name", "mac", "ip", "fields", "scenario",
 	} {
 		if !f.Changed(name) {
 			continue
 		}
 		key := strings.ReplaceAll(name, "-", "_")
 		switch name {
-		case "issues", "failures-only", "weak", "objects", "inventory-only", "latest":
+		case "recheck", "issues", "failures-only", "weak", "objects", "inventory-only", "latest":
 			fields[key], err = f.GetBool(name)
 		case "limit", "offset", "ap-id", "radio-id", "min-usage-percent", "rssi-below", "vlan", "vni":
 			fields[key], err = f.GetInt(name)
@@ -258,7 +266,7 @@ func runEvidence(c *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if (op.ID == "baseline.refresh.one" || op.ID == "fabric.refresh.one") && f.Changed("all") {
+	if (op.ID == "baseline.refresh.one" || op.ID == "fabric.refresh.one" || op.ID == "fabric.workflow.refresh") && f.Changed("all") {
 		return ncli.WithIssue(ncli.ErrUsage, "all", "constraint")
 	}
 	if all, _ := f.GetBool("all"); all {
@@ -310,6 +318,12 @@ func allManagementAddresses() []string { return []string{"ip=0.0.0.0/0", "ip=::/
 
 // Render only the provider's public projection. Structured results keep their native schema.
 func renderEvidence(c *cobra.Command, doc input) error {
+	if name := property(doc, "operation"); name == "fabric.workflow.refresh" || name == "fabric.workflow.refresh.preview" {
+		return renderTaskRefresh(c, doc)
+	}
+	if property(doc, "operation") == "fabric.workflow" {
+		return renderSuiteWorkflow(c, doc)
+	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -345,6 +359,23 @@ func renderEvidence(c *cobra.Command, doc input) error {
 			fmt.Fprintln(w, term.SingleLine(key), " ", term.SingleLine(fmt.Sprint(v.Result[key])))
 		}
 	}
+	renderEvidenceRows(w, rows)
+	for _, field := range []string{"cursor", "before"} {
+		if token := property(v.Result, "next_"+field); token != "" {
+			fmt.Fprintln(w, "下一页保留原查询条件，并使用", term.ShellCommand([]string{"--" + field, token}))
+		}
+	}
+	if next, ok := v.Result["next_offset"].(json.Number); ok && next != "0" {
+		hint := "下一页 --offset " + next.String()
+		if revision := property(v.Result, "revision"); revision != "" {
+			hint += " --revision " + revision
+		}
+		fmt.Fprintln(w, term.SingleLine(hint))
+	}
+	return w.Flush()
+}
+
+func renderEvidenceRows(w *tabwriter.Writer, rows []input) {
 	headers := map[string]bool{}
 	for _, row := range rows {
 		for key := range row {
@@ -366,31 +397,28 @@ func renderEvidence(c *cobra.Command, doc input) error {
 		}
 		fmt.Fprintln(w, strings.Join(cells, "	"))
 	}
-	if next, ok := v.Result["next_offset"].(json.Number); ok && next != "0" {
-		hint := "下一页 --offset " + next.String()
-		if revision := property(v.Result, "revision"); revision != "" {
-			hint += " --revision " + revision
-		}
-		fmt.Fprintln(w, term.SingleLine(hint))
-	}
-	return w.Flush()
 }
 
 func evidenceCaller(c *cobra.Command, op operator.Operation, args input) (context.Context, error) {
-	if !c.Flags().Changed("allow-field") {
-		if op.ID == complianceID || op.ID == "fabric.refresh.one" || op.ID == "fabric.collect.preview" {
-			return fabric.WithLocalFields(c.Context(), property(args, "environment"), nil)
-		}
-		return c.Context(), nil
-	}
-	if !fabric.IsAtomic(op.ID) && op.ID != "fabric.collect.preview" && op.ID != complianceID {
+	scoped := fabric.IsAtomic(op.ID) || op.ID == "fabric.collect.preview" || op.ID == complianceID
+	if c.Flags().Changed("allow-field") && !scoped {
 		return nil, ncli.WithIssue(ncli.ErrUsage, "allow-field", "constraint")
 	}
 	fields, err := c.Flags().GetStringSlice("allow-field")
 	if err != nil {
 		return nil, err
 	}
-	return fabric.WithLocalFields(c.Context(), property(args, "environment"), fields)
+	if err := checkFabricInputs(op, args, fields); err != nil {
+		return nil, err
+	}
+	if !scoped {
+		return c.Context(), nil
+	}
+	ctx, err := fabric.WithLocalFields(c.Context(), property(args, "environment"), fields)
+	if err != nil && !errors.Is(err, ncli.ErrUsage) && !errors.Is(err, operator.ErrDenied) {
+		return nil, term.WithIssue(err, term.Issue{Code: "operation_failed", Reason: "fabric_identity"})
+	}
+	return ctx, err
 }
 
 // Include the atomic read and scoped refresh routes in local CLI discovery.

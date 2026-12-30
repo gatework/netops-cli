@@ -197,7 +197,11 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		}
 		ref, ok := refs[mod]
 		if !ok {
-			d.gap(mod + ".collection_unavailable")
+			if len(q.sites()) > 0 && len(q.Pins) == 0 {
+				d.gap(mod + ".region_collection_unavailable")
+			} else {
+				d.gap(mod + ".collection_unavailable")
+			}
 			continue
 		}
 		d.Collections = append(d.Collections, ref)
@@ -291,7 +295,7 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 	var station ac.StationDiagnosis
 	if r, ok := refs["wireless"]; ok {
 		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{
-			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.Selector,
+			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.regionalSelector(),
 		})
 		if err != nil {
 			return err
@@ -300,7 +304,7 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 		d.inspectStation(station, targets)
 	}
 	if ref, ok := refs["swtele"]; ok {
-		l, err := telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, VRF: q.SourceVRF, Selector: q.Selector})
+		l, err := telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, VRF: q.SourceVRF, Selector: q.regionalSelector()})
 		if err != nil {
 			return err
 		}
@@ -550,7 +554,7 @@ func (d *Diagnosis) verifiedConfigurations(ctx context.Context, path, id string,
 		if err != nil {
 			return nil, err
 		}
-		if !q.Selector.Match(m.Device) {
+		if !q.regionalSelector().Match(m.Device) {
 			continue
 		}
 		if m.Receipt.Source != cache.SourceCollected || len(m.Capture.Outputs) != 1 {
@@ -626,7 +630,9 @@ func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs 
 			return err
 		}
 	}
-	report.join(q, doc)
+	if err := report.joinScoped(ctx, path, q, doc); err != nil {
+		return err
+	}
 	for _, issue := range doc.issues {
 		d.gap(property(issue, "code"))
 	}

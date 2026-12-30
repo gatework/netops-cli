@@ -85,16 +85,33 @@ func describe(ops []operator.Operation, args input) (input, error) {
 		return nil, fmt.Errorf("%w: %w", operator.ErrArguments, err)
 	}
 	moduleFilter, taskFilter := property(args, "module"), property(args, "task")
+	workflow, aliases := fabricTaskAliases(taskFilter)
 	rows := make([]catalogRow, 0, len(ops))
 	for _, op := range ops {
 		module, rest, _ := strings.Cut(op.ID, ".")
 		task, _, _ := strings.Cut(rest, ".")
-		if moduleFilter != "" && moduleFilter != module || taskFilter != "" && taskFilter != task {
+		preferred := workflow != "" && op.ID == "fabric.workflow"
+		matches := taskFilter == "" || taskFilter == task || preferred || module == "fabric" && slices.Contains(aliases, task)
+		if moduleFilter != "" && moduleFilter != module || !matches {
 			continue
 		}
-		rows = append(rows, catalogRow{ID: op.ID, Module: module, Task: task, Description: op.Description, Effect: op.Effect})
+		description := op.Description
+		if preferred {
+			description = "task=" + workflow + "。" + description
+		}
+		rows = append(rows, catalogRow{ID: op.ID, Module: module, Task: task, Description: description, Effect: op.Effect})
 	}
-	slices.SortFunc(rows, func(a, b catalogRow) int { return cmp.Compare(a.ID, b.ID) })
+	slices.SortFunc(rows, func(a, b catalogRow) int {
+		if workflow != "" && a.ID != b.ID {
+			if a.ID == "fabric.workflow" {
+				return -1
+			}
+			if b.ID == "fabric.workflow" {
+				return 1
+			}
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 	total := len(rows)
 	start := min(total, offset)
 	end := min(total, start+limit)

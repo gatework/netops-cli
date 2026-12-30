@@ -71,6 +71,36 @@ netops change --verify "$ATTEMPT" --environment lab
 
 `netops describe --json` 默认返回 25 项操作摘要。可用 `--module wireless` 或 `--task change` 缩小范围，再用 `--offset`、`--limit` 翻页。用 `netops describe netops.path --json` 读取一个操作的完整输入、输出和权限声明。以上查询都返回 `operation=netops.describe`。分页和筛选的 `result_version` 为 2，具名详情及 `--full` 为 1。单项详情、完整目录、分页筛选分别调用。独立的 `net-mcp` 进程通过 stdio 向 agent 提供相同的领域操作。设备下发由人工在所属专业 CLI 中确认执行。
 
+### 先按问题进入 Fabric
+
+面对“叶子交换机检修会影响哪些业务”，先确定待维护设备和授权区域。使用已有批次核对维护条件，看到多个候选时先确认区域和设备引用。维护任务不使用 VRF、VLAN 或 VNI。同一批次继续查询可避免把两次观测拼在一起。以下地址为文档示例。
+
+```sh
+netops describe --module fabric --task 维护
+netops evidence fabric.workflow --task impact --help
+netops evidence fabric.workflow --task impact --target leaf-01 --region west --allow-field hostname --environment lab
+netops evidence fabric.workflow --task locate --target 192.0.2.20 --allow-field ip --environment lab
+netops evidence fabric.workflow --task path --collection-id "$BATCH" --source-id "$FROM" --target-id "$TO" --environment lab
+```
+
+| 问题 | `--task` | 最少输入 |
+| --- | --- | --- |
+| 运行概况 | `status` | 可加 `--region` |
+| 终端接在哪 | `locate` | `--target` 终端地址，或固定批次中的 `--target-id` |
+| 两端为何不通 | `path` | 起点 `--source` 和终点 `--target`，也可分别换成批次内引用 |
+| 维护影响 | `impact` | `--target` 设备名、管理 IP，或批次内设备引用 |
+| 邻居是否异常 | `peers` | 可加 `--region` |
+| 网关是否一致 | `gateway` | 可加区域和转发域 |
+
+本地查询使用已配置的私有身份密钥，授权读取原值时显式声明 `--allow-field ip`、`--allow-field mac` 或 `--allow-field hostname`。可合并为 `--allow-field ip,mac`。引用需沿用用户、环境、授权范围和批次，避免把一个用户的引用交给另一个用户。查询不自动采集。确认对象并收到 `context_ref` 后可通过 `--context-ref` 续查原任务。保留相同环境、身份和字段许可，无须再带 `--task`、`--collection-id`，不能覆盖对象、区域、转发域和条数。一次只用一个游标。检修清单用 `--access-cursor`，补采建议用 `--refresh-cursor`，原始证据用 `--cursor`。未收到引用时，沿用原批次和查询条件。另行获得补采授权后，用新批次和 `--previous-collection-id` 重新核对。
+
+```sh
+netops evidence fabric.workflow --environment lab --allow-field hostname \
+  --context-ref "$CONTEXT_REF" --access-cursor "$NEXT_ACCESS_CURSOR"
+```
+
+按问题找入口可用 `netops describe --module fabric --task 路径`，也可用定位、故障、布线、网关、邻居等关键词。专业入口保留。以 `netops evidence fabric.path.trace --help` 查看必填项和引用来源，以 `netops describe fabric.path.trace --json` 查看完整契约。
+
 ### 固定证据查询网络路径
 
 `netops path` 接受两个 IPv4、IPv6 或 MAC 地址。默认在所选环境中按模块取包含匹配设备的最近采集。用可重复的 `--collection 模块=采集ID` 可重放报告中的同一组证据。显式指定后只查询列出的模块。设备范围使用 `--select` 和 `--exclude`，两端的路由实例分别使用 `--src-vrf`、`--dst-vrf`。
@@ -81,9 +111,23 @@ netops path 192.0.2.20 198.51.100.8 --environment lab --json \
   --collection "wireless=$AC_RUN" --collection "swtele=$SWITCH_RUN" --collection "fabric=$FABRIC_RUN"
 ```
 
+用 `--src-region` 和 `--dst-region` 指定地区。地区与 `--select`、`--exclude` 同时生效。Fabric 和有线转发在本域各选一个覆盖指定地区的批次，不拼接不同地区的历史批次。固定批次不匹配时保留缺口。跨域证据不足时，先看首屏的判断和下一步，或读取 `result.diagnosis` 中的 `finding`、`conclusion`、`next`。再看 `impact` 的核对状态和 `reason`。已确认的异常跳、监控冲突和策略拒绝都是排查线索，仍须与应用请求核对。
+
 报告在 `collections` 保存采集 ID，在各模块结果中保留无线控制器、AP 候选、有线转发分支和 Fabric 逐跳判定。`segments` 给出每段的来源、采集、成员和时间依据。`basis` 的 `observed` 表示实际采到的记录，`inferred` 表示根据配置、拓扑或 RIB 推断，`missing` 表示缺证。`junctions` 说明哪些端点能够跨模块关联。AP、交换机端口、VLAN、路由实例或观测时间缺少佐证时，报告保留已知分段和缺项。跨来源观测的最大时间差为 5 分钟。`evidence` 中的观测 ID 可用于 `netops export --evidence`。公开 SQLite 导出可供查询关联记录，完整重放设备回显使用私有备份。
 
+操作 `netops.path` 的结果版本为 3。原有 `segments`、`junctions` 和分域结果保留。版本 2 的严格消费者需接受版本 3 和可选的 `result.impact`。有 Fabric 路径报告时逐项返回 `matched` 或 `pending`，只代表对应线索的核对状态。前者要求接入口、设备、MAC、VLAN、路由域及时间等证明一致。地址登记还要求已授权的同一时段唯一 IP 和 MAC 匹配。固定批次或带设备选择条件时不会引入当前登记。报告总状态沿用路径判定，不能据此认定业务恢复。
+
+受管 HTTP 路径查询可按接入口核对已有监控记录。仅在另有读取授权、未指定历史批次且设备与接口唯一绑定时，按同一设备标识和观测时间窗查找本地联合记录，核对接口索引、主机、监控项和采样时间。端口状态与接入观测冲突时保留证据并提示复核。CLI、缺少绑定或没有可核查记录时显示监控待核。查询不会联系上游。
+
+已知源和目的 IPv4、服务和策略版本时，可把命令扩展为 `netops path 192.0.2.10 198.51.100.20 --policy-snapshot SNAPSHOT_SHA256 --service tcp/443`。快照参数是同环境的 64 位小写十六进制摘要。服务限单项 TCP 或 UDP 目的端口，端口范围为 1 至 65535。两项须成对提供，不与 `--select` 或 `--exclude` 混用。不会检索其他版本或在线取数。
+
+仅在可读取整份 Firemon 物理配置快照时，才按查询时间独立执行严格核对。脚本应读取 `impact` 中 `domain=policy` 的 `snapshot_decision`。`allow` 表示该版本放行，明确拒绝时为 `deny`，并报告 `firemon.snapshot_denied`。快照不可用、覆盖不全或无法明确判定时不返回决策，报告 `firemon.snapshot_unconfirmed`。在无转发观测时，仍可独立核对指定策略。快照判断不能证明实际经过哪台防火墙、当前访问状态或应用可用性。
+
+`netops locate` 遇到多个转发域时显示候选范围，并在 `next_actions` 提供本页最多十项缩小范围的查询，保留原环境和已指定的批次。路径候选分别显示 `--src-`、`--dst-` 范围选项，远端学习记录单列。
+
 `netops check` 的退出码按整个查询范围确定。已确认偏离时返回 3，缺测设备仍列在 `issues`。只有缺测时返回 1。翻页不改变结论，补采操作在 `next_actions` 中保留环境和设备选择范围。stdio 使用操作 ID 和 `arguments`，固定环境 HTTP 服务使用同一条建议的 `http.endpoint`、`http.tool` 和 `http.arguments`。跨模块 `change --show` 和 `--verify` 根据所选环境中记录的所有者执行；需要专业 CLI 下发时，JSON 的 `result.cli` 给出完整参数数组，退出码为 4。
+
+Fabric 变更交接从 `fabric change --show PLAN_ID --environment 环境名` 开始。操作员先核实计划内容、执行归属和原审批，统一入口不会提供预填确认的下发命令。
 
 ## 环境配置、导出和新目录
 
@@ -105,7 +149,7 @@ netops export --environment default --private -o private-backup.sqlite
 
 加 `--json` 可读取操作名为 `netops.export`、结果版本为 2 的回执。原有 `result.file` 仍指向导出文件。`kind` 区分 `public_sqlite`、`private_backup` 和 `observation_text`。`environment` 来自数据库，`source` 是数据库环境名或原始观测 ID。`bytes` 和 `sha256` 可用于逐字节核对交付文件。
 
-操作 `netops.path` 的结果版本为 2。 `issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
+`issues[].code` 表示可重复匹配的原因，`device_key` 和 `collection_id` 标识受影响的成员和采集。消费 Fabric、SWTele 分域结果的脚本从 `issues[i].code` 取原因，从 `issues[i].device_key` 取受影响成员。
 
 布局 v4 使用新目录，停止旧版写入后预览旧配置，归档旧根，初始化新根。历史只用原工具只读查看，缓存全部重建。运行 `netops settings migrate --from-config "$HOME/.gatework" --dry-run --json` 可检查文件去向、字段调整及冲突，命令不会安装配置或读取凭据内容。
 
