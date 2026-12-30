@@ -50,6 +50,14 @@ const currentMembers = `WITH ranked AS (
 ) `
 
 func check(ctx context.Context, in input) (input, error) {
+	result, err := readAssessments(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return result.document(), nil
+}
+
+func readAssessments(ctx context.Context, in input) (*taskResult, error) {
 	selected, err := parseDeviceScope(in)
 	if err != nil {
 		return nil, err
@@ -64,13 +72,14 @@ func check(ctx context.Context, in input) (input, error) {
 	}
 	missing := &assessmentGaps{collect: map[string][]string{}}
 	timing := newDiagnosisTiming(profile, property(in, "collection") != "")
+	doc.environment = env
 	ctx = store.WithPrivateEnvironment(ctx, env)
 	err = store.Read(ctx, path, func(db *sql.DB) error {
 		return timing.readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		doc.gap("environment_missing")
-		return doc.document(), nil
+		return doc, nil
 	}
 	if err != nil {
 		return nil, err
@@ -80,7 +89,7 @@ func check(ctx context.Context, in input) (input, error) {
 	}
 	doc.status = term.AssessmentStatus(len(doc.issues) > 0, doc.status == "findings", false)
 	missing.suggest(doc, env, selected.exclude, property(in, "collection") != "")
-	return doc.document(), nil
+	return doc, nil
 }
 
 // A collection exists separately from its evaluation. Replay indexed

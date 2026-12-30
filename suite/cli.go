@@ -22,17 +22,27 @@ import (
 )
 
 // Register adds cross-domain tasks to the operator CLI.
-func Register(root *cobra.Command) {
+func Register(root *cobra.Command) { RegisterProgram(root, "netops") }
+
+// RegisterProgram preserves the executable used by the current operator when
+// printing follow-ups, even for a local installation outside PATH.
+func RegisterProgram(root *cobra.Command, program string) {
+	root.Long = "接班先用 patrol 查看检查范围、证据缺口与异常。收到报障用 locate 查位置，diagnose 查接入，check 复核设备上次检查。\n默认读取本地记录。需要新数据时再显式采集。"
+	root.Example = `  netops patrol
+  netops wireless patrol
+  netops locate 192.0.2.10
+  netops diagnose 192.0.2.10
+  netops check --select site=hq`
 	group := StatusCommand("cli", func() ([]operator.Operation, error) { return cliCatalog(), nil })
 	group.GroupID = "network"
 	overview := patrol.Overview(patrolSources())
 	overview.GroupID = "network"
 	root.AddCommand(group, overview)
-	registerQueries(root)
+	registerQueries(root, program)
 	for _, spec := range inspections {
 		root.AddCommand(spec.command())
 	}
-	root.AddCommand(historyCommand(), compareCommand(), evidenceCommand(), diagnoseCommand(), pathCommand(), describeCommand(), exportCommand(), migrationCommand())
+	root.AddCommand(historyCommand(), compareCommand(), evidenceCommand(), diagnoseCommand(program), pathCommand(), describeCommand(), exportCommand(), migrationCommand())
 	routeChange(root)
 	for _, cmd := range root.Commands() {
 		switch cmd.Name() {
@@ -55,19 +65,21 @@ func validateSuiteSettings(c *cobra.Command, _ []string) error {
 	return nil
 }
 
-func registerQueries(root *cobra.Command) {
+func registerQueries(root *cobra.Command, program string) {
 	for _, action := range []string{"locate", "check"} {
 		var opts queryOptions
 		var selection, exclusion []string
-		op := queryOperation("check", "按设备查看巡检结果", check)
+		read := readAssessments
+		short := "按设备复核已保存的检查结果"
 		use := "check"
 		validate := cobra.NoArgs
 		if action == "locate" {
-			op = queryOperation(action, "按 IP 或 MAC 定位终端", locate)
+			read = readLocations
+			short = "按 IP 或 MAC 查找终端位置与候选接入点"
 			use = "locate IP或MAC"
 			validate = cobra.ExactArgs(1)
 		}
-		cmd := &cobra.Command{Use: use, Short: op.Description, Args: validate, GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
+		cmd := &cobra.Command{Use: use, Short: short, Args: validate, GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 			env, _ := c.Flags().GetString("environment")
 			argsIn := input{"environment": env, "collection": opts.collection, "limit": opts.limit, "offset": opts.offset}
 			if action == "locate" {
@@ -76,17 +88,22 @@ func registerQueries(root *cobra.Command) {
 			} else {
 				argsIn["select"], argsIn["exclude"] = selection, exclusion
 			}
-			doc, err := op.Invoke(c.Context(), argsIn)
+			result, err := read(c.Context(), argsIn)
 			if err != nil {
 				return err
 			}
-			if err := render(c, doc); err != nil {
+			doc := result.document()
+			if err := result.renderQuery(c, argsIn, doc, program); err != nil {
 				return err
 			}
 			return reportedStatus(doc)
 		}}
 		opts.bind(cmd)
+		if action == "locate" {
+			cmd.Example = "  netops locate 192.0.2.10\n  netops locate 192.0.2.10 --site west --vlan 100\n  netops locate 02:00:5e:10:00:01 --region east --vrf blue"
+		}
 		if action == "check" {
+			cmd.Example = "  netops check\n  netops check --select site=hq --exclude role=lab"
 			cmd.Flags().StringArrayVar(&selection, "select", nil, "纳入设备，可重复")
 			cmd.Flags().StringArrayVar(&exclusion, "exclude", nil, "排除设备，可重复")
 		}
@@ -257,66 +274,35 @@ func machine(c *cobra.Command) bool {
 	return j || f == "json"
 }
 
-func queryRowText(r input) string {
-	cols := []string{}
-	for _, k := range []string{"module", "device_id", "subject", "kind", "location", "observed_at", "rule", "severity", "status", "collection_id"} {
-		if s := safeField(r[k]); s != "" {
-			if k == "kind" && r["module"] == "swtele" {
-				switch s {
-				case "arp_binding":
-					s = "ARP 绑定"
-				case "mac_forwarding_port":
-					s = "MAC 学习口"
-				}
-			}
-			cols = append(cols, term.SingleLine(s))
-		}
-	}
-	for _, field := range []struct{ key, label string }{{"site", "站点"}, {"vlan", "VLAN"}, {"region", "区域"}, {"vrf", "VRF"}, {"vni", "VNI"}} {
-		if v := safeField(r[field.key]); v != "" {
-			cols = append(cols, field.label+" "+term.SingleLine(v))
-		}
-	}
-	if r["module"] == "fabric" {
-		if key := safeField(r["device_key"]); key != "" {
-			cols = append(cols, "设备 "+term.SingleLine(key))
-		}
-	}
-	if r["stale"] == true {
-		cols = append(cols, "时效待核")
-	}
-	if r["incomplete"] == true {
-		cols = append(cols, "仅供核查")
-	}
-	return strings.Join(cols, "  ")
-}
-
-func render(c *cobra.Command, doc input) error {
+func renderNotices(c *cobra.Command, doc input) error {
 	w := c.OutOrStdout()
-	if machine(c) {
-		return writeOperation(c, doc)
-	}
-	rows, _ := doc["result"].([]input)
-	for _, r := range rows {
-		if _, err := fmt.Fprintln(w, queryRowText(r)); err != nil {
-			return err
-		}
-	}
-	if page, ok := doc["pagination"].(input); ok && page["next_offset"] != nil {
-		if _, err := fmt.Fprintf(w, "共 %v 条。下一页使用 --offset %v。\n", page["total"], page["next_offset"]); err != nil {
-			return err
-		}
-	}
 	issues, _ := doc["issues"].([]input)
 	for _, issue := range issues {
 		if _, err := fmt.Fprintln(w, renderIssue(property(issue, "code"))); err != nil {
 			return err
 		}
 	}
+	if c.Name() == "locate" && (c.Flags().Changed("site") || c.Flags().Changed("vlan") || c.Flags().Changed("region") || c.Flags().Changed("vrf") || c.Flags().Changed("vni")) {
+		// Device collection cannot preserve location filters.
+		return nil
+	}
 	actions, _ := doc["next_actions"].([]input)
 	for _, next := range actions {
+		if next["operation"] == "netops.locate" {
+			continue // Already rendered by locationHints as a read-only choice.
+		}
 		argv, _ := next["cli"].([]string)
-		if _, err := fmt.Fprintln(w, "可用命令", term.ShellCommand(argv)); err != nil {
+		if len(argv) == 0 || slices.ContainsFunc(argv, func(arg string) bool { return term.SingleLine(arg) != arg }) {
+			continue
+		}
+		if argv[0] != "netops" {
+			argv = append([]string{"netops"}, argv...)
+		}
+		title := "需授权补采"
+		if next["operation"] == "baseline.assess" {
+			title = "只读复查"
+		}
+		if _, err := fmt.Fprintf(w, "%s  %s\n", title, term.ShellCommand(argv)); err != nil {
 			return err
 		}
 	}

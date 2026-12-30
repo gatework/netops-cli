@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -27,7 +28,7 @@ var domains = []struct {
 }{
 	{"swtele", "交换网络拓扑、端口、冗余与维护影响评估", swtele.MainSuite, swtele.Commands},
 	{"fabric", "数据中心 Fabric 采集与一致性检查", fabric.Main, fabric.Commands},
-	{"wireless", "无线控制器、AP 和终端诊断", wireless.Main, wireless.Commands},
+	{"wireless", "无线控制器、AP 和终端诊断", wireless.SuiteMain, wireless.SuiteCommands},
 	{"baseline", "配置基线核验和审阅", baseline.Main, baseline.Commands},
 	{"firemon", "防火墙策略检查和变更管理", firemon.Main, firemon.Commands},
 	{"bam", "地址、DNS 和 DHCP 管理", bam.Main, bam.Commands},
@@ -100,7 +101,7 @@ func routeDomain(prefix, args []string) (entry, []string) {
 }
 
 func registerCommands(root *cobra.Command) {
-	suite.Register(root)
+	suite.RegisterProgram(root, os.Args[0])
 	root.AddCommand(suite.ScheduleCommand())
 	for _, domain := range domains {
 		// Dispatch has already happened. These entries are metadata for

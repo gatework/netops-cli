@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,10 @@ func TestCheckReplaysConfigurationBeforeSuggestingCollection(t *testing.T) {
 	c := store.Collection{ID: "config-only", Module: "baseline", Started: at, Finished: at, Devices: []store.Member{m}}
 	if err := store.Publish(ctx, root, "lab", c); err != nil {
 		t.Fatal(err)
+	}
+	out := runDutyQuery(t, 1, "check", "--environment", "lab", "--collection", c.ID)
+	if !strings.Contains(out, "只读复查") || !strings.Contains(out, "baseline.assess") || !strings.Contains(out, c.ID) || strings.Contains(out, "需授权补采") {
+		t.Fatal(out)
 	}
 	for _, collection := range []string{"", c.ID} {
 		doc, err := check(ctx, input{"environment": "lab", "collection": collection})

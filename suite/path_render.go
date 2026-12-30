@@ -67,5 +67,5 @@ func (r *pathReport) render(cmd *cobra.Command, doc input) error {
 	if err := term.Printf(cmd.OutOrStdout(), "%s", summary.String()); err != nil {
 		return err
 	}
-	return render(cmd, doc)
+	return renderNotices(cmd, doc)
 }

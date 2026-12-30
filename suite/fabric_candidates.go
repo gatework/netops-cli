@@ -39,12 +39,12 @@ func explainLocationIssue(code string) string {
 	case "forwarding_evidence_missing":
 		return "已观察到地址绑定，尚无同一设备、批次、转发域下的转发证据。"
 	case "no_published_location":
-		return "当前范围没有可用的终端位置，请核对地址和所选批次。"
+		return "当前范围没有可用的终端位置，请核对地址和所选批次。不能据此判定离线。"
 	case "environment_missing":
 		return "当前环境没有可用观测，请核对环境和已发布批次。"
 	}
 	if strings.HasPrefix(code, "stale_") {
-		return "观测已过期，请核实当前状态。"
+		return "观测已过期，不能代表当前状态。"
 	}
 	return explainGap(code)
 }

@@ -144,10 +144,12 @@ func TestFabricScopeChoices(t *testing.T) {
 	cmd := &cobra.Command{}
 	var out bytes.Buffer
 	cmd.SetOut(&out)
-	if err := render(cmd, q.doc.document()); err != nil {
+	cmd.Use = "locate IP或MAC"
+	q.doc.environment = "lab"
+	if err := q.doc.renderQuery(cmd, input{"target": q.target}, q.doc.document(), "netops"); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"区域 west", "VRF blue vrf", "VNI 102", "设备 device-id", "多个转发域", "--vni=101", "--environment=lab"} {
+	for _, want := range []string{"区域 west", "VRF blue vrf", "VNI 102", "设备 device-id", "多个转发域", "--vni 101", "--environment lab"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("missing %q in %s", want, &out)
 		}
