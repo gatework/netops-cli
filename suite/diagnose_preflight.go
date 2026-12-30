@@ -36,6 +36,12 @@ var nativePreviews = sync.OnceValue(func() []operator.Operation {
 	return slices.Concat(baseline.Operations(), fabric.Operations(), wireless.Operations(), telemetry.Operations())
 })
 
+// The proposal and the preflight for an explicitly authorized refresh
+// must inspect the same native device set and bypass cached values.
+func switchPreviewOptions(args input) {
+	args["max-age"], args["native-only"] = "0s", true
+}
+
 func previewEvidence(ctx context.Context, req DiagnoseRequest, module string) (collection.Preview, error) {
 	op, err := lookup(nativePreviews(), module+".collect.preview")
 	if err != nil || op.Effect != "read" {
@@ -51,7 +57,9 @@ func previewEvidence(ctx context.Context, req DiagnoseRequest, module string) (c
 	}
 	props, _ := op.InputSchema["properties"].(input)
 	delete(args, "max-age")
-	if props["native-only"] != nil {
+	if module == "swtele" {
+		switchPreviewOptions(args)
+	} else if props["native-only"] != nil {
 		args["native-only"] = true
 	}
 	registry, err := operator.NewRegistry([]operator.Operation{op})

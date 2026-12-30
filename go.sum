@@ -92,12 +92,12 @@ github.com/gatework/firemon v0.36.0 h1:/7VITAF+AgqoOuY+TouPV4xfxjhGu6FSdPqpOPk8F
 github.com/gatework/firemon v0.36.0/go.mod h1:x2LUeuMf5rxTUxPLCcsi1rv8N/XBjgyGNzJNHDhxNsU=
 github.com/gatework/net-connector v0.32.0 h1:LU99cvnyEMg4T1dHVGqFcWV4FBFUtiarlscyFRLjZcQ=
 github.com/gatework/net-connector v0.32.0/go.mod h1:kx1KN3iK4eAXSuQhwtQHYnSNkJBW0bRU+mZMPlzj8PA=
-github.com/gatework/netops/v2 v2.13.0 h1:S/SBXcLDR0jded7DJvoujo+U9x8c3RZhfr6DDqYcxAo=
-github.com/gatework/netops/v2 v2.13.0/go.mod h1:DAqw7fU2RkBxaTRtdcweHUl1BmdHXS0tpS80EUN23Ew=
+github.com/gatework/netops/v2 v2.14.0 h1:Arh+Tpoo0odQc41nwPJSUERulZ9e5hq6MX/w2bruaJo=
+github.com/gatework/netops/v2 v2.14.0/go.mod h1:DAqw7fU2RkBxaTRtdcweHUl1BmdHXS0tpS80EUN23Ew=
 github.com/gatework/netparse v0.6.0 h1:8wpeCNfQNHvcI4cdMAuE5zT0vise1s81FmR8omMvfEQ=
 github.com/gatework/netparse v0.6.0/go.mod h1:D/xNQj0CPW8xjXNNQ/36sgw3MDpjFTH20KP/aAjF5yI=
-github.com/gatework/swtele v0.30.0 h1:N5f6rEw10VtDbKGleelPH4HrwLEQ77pw0ImpwbXFg7E=
-github.com/gatework/swtele v0.30.0/go.mod h1:XWbdj+hJJXov9OO2wlhOjPARo4Ppi9B76dE7ew30ewQ=
+github.com/gatework/swtele v0.31.0 h1:HPaZQVa/z4kM7qQhBt2Eor5mCtXYImtrpjGERxvi/gY=
+github.com/gatework/swtele v0.31.0/go.mod h1:6t46wzLXuULltsAtXGEX5Z/66RRfWzyH3g0TGFXyIYg=
 github.com/gatework/wireless v0.32.0 h1:BMKrSqp26BAgQHwfCuDrrEJ4OWG8DZdGwrHDnwIAuxY=
 github.com/gatework/wireless v0.32.0/go.mod h1:VQB5KcZfnnfoVawgGHkGKHaSmGKl7LWgh2RfWVkutUo=
 github.com/gliderlabs/ssh v0.3.8 h1:a4YXD1V7xMF9g5nTkdfnja3Sxy1PVDCj1Zg4Wb8vY6c=

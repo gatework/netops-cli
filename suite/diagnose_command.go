@@ -63,6 +63,10 @@ func (d *Diagnosis) document(req DiagnoseRequest) input {
 	if len(d.Previews) == 0 && len(req.Collections) == 0 && len(req.Select) > 0 {
 		req.Environment = d.Environment
 		for _, mod := range d.refreshDomains() {
+			if mod == "swtele" {
+				t.suggest("swtele.collect", req.Environment, req.collectionArguments(mod))
+				continue
+			}
 			if op, err := lookup(followUpOperations(), diagnosticAction(mod)); err == nil && op.Effect == "collect" {
 				t.addAction(op, req.collectionArguments(mod))
 			}
