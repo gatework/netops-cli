@@ -183,6 +183,8 @@ func TestEvidenceServiceAccountAndValidation(t *testing.T) {
 	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--mac", "0200-5e10-0001", "--ip", "192.0.2.10", "--rssi-below", "20")
 	run(1, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "aps", "--ap-state", "Idle")
 	run(2, "evidence", "wireless.model", "--collection-id", "b", "--device-key", "key", "--table", "controller", "--radio-id", "1")
+	run(2, "evidence", "wireless.risk.list", "--collection-id", "b", "--inventory-only=false")
+	run(2, "evidence", "wireless.ap.list", "--collection-id", "b", "--mgmt-ip", "192.0.2.1")
 	run(1, "evidence", "wireless.config.aps", "--collection-id", "b", "--device-key", "key")
 	run(1, "evidence", "wireless.config.services", "--collection-id", "b", "--device-key", "key")
 	run(1, "evidence", "wireless.ap.check", "--collection-id", "b", "--device-key", "key")
@@ -234,12 +236,14 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 	if op, ok := registry.Lookup("wireless.current"); !ok || !slices.Equal(op.Route, []string{"netops", "evidence", op.ID}) {
 		t.Fatal("missing current evidence route")
 	}
-	for _, action := range []string{
-		"controller.list", "controller.get", "ap.list", "ap.get", "ap.check", "radio.list", "bss.list",
+	actions := []string{
+		"collection.resolve", "controller.list", "controller.get",
+		"ap.list", "ap.get", "ap.peers", "ap.check", "radio.list", "bss.list",
 		"config.aps", "config.services", "radio.check", "service.check",
 		"client.list", "client.associations", "auth.sessions", "client.diagnose",
-		"assessment.list", "risk.list", "risk.compare",
-	} {
+		"assessment.list", "risk.summary", "risk.list", "risk.compare",
+	}
+	for _, action := range actions {
 		id := "wireless." + action
 		op, ok := registry.Lookup(id)
 		if !ok || op.Effect != "read" || !slices.Equal(op.Route, []string{"netops", "evidence", id}) {
@@ -248,14 +252,21 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			in := map[string]any{"environment": "lab", "limit": 1, "offset": 2, "device_key": "ac"}
 			switch action {
-			case "controller.list", "assessment.list":
+			case "collection.resolve":
+				in["operation"], in["rule"] = "risk.summary", "wireless.ap_not_running"
+			case "controller.list":
+				in["mgmt_ip"] = "192.0.2.1"
+			case "assessment.list":
+				// Enumerate saved assessments without selecting a batch.
 			case "risk.compare":
 				in["before"], in["after"] = "earlier", "later"
 			default:
 				in["collection_id"] = "sample"
 			}
 			switch action {
-			case "ap.get", "ap.check", "radio.check":
+			case "ap.list":
+				in["ap_id"], in["ap_ip"], in["inventory_only"] = 3, "198.51.100.21", true
+			case "ap.get", "ap.check", "radio.check", "ap.peers":
 				in["ap_key"] = "ap"
 			case "service.check":
 				in["target"] = "02:00:5e:20:00:11"
@@ -263,7 +274,8 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 				in["radio_id"], in["weak"], in["ap_key"] = 1, false, "ap"
 			case "client.associations", "client.diagnose":
 				in["target"] = "192.0.2.1"
-			case "risk.list":
+			case "risk.list", "risk.summary":
+				in["confirmation"] = "needs_verification"
 				in["rule"], in["severity"] = "wireless.radio_busy", "medium"
 			}
 			argv, err := op.CommandLine(in)
