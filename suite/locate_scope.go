@@ -153,7 +153,8 @@ func (q *locationQuery) narrowerScope(environment string, row input) input {
 	case "fabric":
 		region := property(row, "region")
 		vni, _ := row["vni"].(int)
-		if len(q.domains) < 2 || !q.domains[locationScope{region, vrf, vni}] {
+		scope := locationScope{region, vrf, vni}
+		if len(q.domains) < 2 || !q.domains[scope] || !q.filter.matches(scope) {
 			return nil
 		}
 		args["region"], args["vni"] = region, vni
@@ -169,7 +170,7 @@ func (q *locationQuery) narrowerScope(environment string, row input) input {
 func locationIssue(code string) string {
 	switch code {
 	case "scope_ambiguous":
-		return "同一地址出现在多个范围。请选择站点（--site）、VLAN（--vlan）或区域、VRF 和 VNI 后重查。"
+		return "同一地址匹配多个转发域。请选择站点（--site）、VLAN（--vlan）或区域、VRF 和 VNI 后重查。"
 	case "mac_binding_conflict":
 		return "地址对应多个 MAC，请先核实终端身份。"
 	case "forwarding_evidence_missing":
@@ -187,5 +188,5 @@ func locationIssue(code string) string {
 	case "swtele.time_unverified":
 		return "地址绑定和转发表的观测时间不可比，未关联端口。"
 	}
-	return fmt.Sprintf("证据不足（%s）。", code)
+	return explainLocationIssue(code)
 }

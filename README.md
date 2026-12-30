@@ -87,6 +87,8 @@ netops locate 192.0.2.20 --json
 netops path 192.0.2.20 198.51.100.8 --select site=hq --json
 netops check --select site=hq --json
 netops describe wireless.health.collect --json
+netops describe --module fabric --task 维护
+netops evidence fabric.workflow --task status --environment lab
 netops export -o observations.sqlite
 ```
 
@@ -120,7 +122,7 @@ netops-cli v0.13.0 使用 Firemon v0.32.0。查询、变更和工单复核升级
 
 ## 按批次查看证据
 
-`netops evidence` 与 MCP 使用相同的操作、权限效果、返回 schema 和分页。命令行参数名用连字符，JSON 字段用下划线。支持 swtele、fabric、wireless、baseline。默认输出缩进 JSON，`--json` 输出单行。下面的 ID 和设备键从上一步结果取得。
+`netops evidence` 与 MCP 使用相同的操作、权限效果、返回 schema 和分页。命令行参数名用连字符，JSON 字段用下划线。支持 swtele、fabric、wireless、baseline。默认显示便于阅读的摘要和查询提示，`--json` 输出结构化结果。下面的 ID 和设备键从上一步结果取得。
 
 ```sh
 netops evidence fabric.collections --environment lab --limit 5 --json
