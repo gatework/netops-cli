@@ -74,6 +74,14 @@ type locationQuery struct {
 }
 
 func locate(ctx context.Context, in input) (input, error) {
+	result, err := readLocations(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return result.document(), nil
+}
+
+func readLocations(ctx context.Context, in input) (*taskResult, error) {
 	doc, err := pagedOutcome("locate", in)
 	if err != nil {
 		return nil, err
@@ -116,17 +124,18 @@ func locate(ctx context.Context, in input) (input, error) {
 			return nil, err
 		}
 	}
+	doc.environment = name
 	ctx = store.WithPrivateEnvironment(ctx, name)
 	err = store.Read(ctx, path, func(db *sql.DB) error { return q.read(ctx, db) })
 	if errors.Is(err, fs.ErrNotExist) {
 		q.doc.gap("environment_missing")
-		return q.doc.document(), nil
+		return doc, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	q.finish(name)
-	return q.doc.document(), nil
+	return q.doc, nil
 }
 
 func (q *locationQuery) finish(name string) {

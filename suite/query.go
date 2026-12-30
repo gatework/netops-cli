@@ -48,6 +48,14 @@ const currentMembers = `WITH ranked AS (
 ) `
 
 func check(ctx context.Context, in input) (input, error) {
+	result, err := readAssessments(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return result.document(), nil
+}
+
+func readAssessments(ctx context.Context, in input) (*taskResult, error) {
 	selected, err := parseDeviceScope(in)
 	if err != nil {
 		return nil, err
@@ -62,6 +70,7 @@ func check(ctx context.Context, in input) (input, error) {
 	}
 	missing := map[string][]string{}
 	timing := newDiagnosisTiming(profile, property(in, "collection") != "")
+	doc.environment = env
 	ctx = store.WithPrivateEnvironment(ctx, env)
 	err = store.Read(ctx, path, func(db *sql.DB) error {
 		return timing.readChecks(ctx, db, property(in, "collection"), selected.selector, doc, missing)
@@ -72,7 +81,7 @@ func check(ctx context.Context, in input) (input, error) {
 			doc.suggest("baseline.check.collect", env, in)
 			doc.suggest("wireless.health.collect", env, in)
 		}
-		return doc.document(), nil
+		return doc, nil
 	}
 	if err != nil {
 		return nil, err
@@ -85,7 +94,7 @@ func check(ctx context.Context, in input) (input, error) {
 		doc.suggest("wireless.health.collect", env, in)
 	}
 	if property(in, "collection") != "" {
-		return doc.document(), nil
+		return doc, nil
 	}
 	for _, module := range slices.Sorted(maps.Keys(missing)) {
 		action := assessmentAction(module)
@@ -98,7 +107,7 @@ func check(ctx context.Context, in input) (input, error) {
 			doc.suggest(action, env, scope)
 		}
 	}
-	return doc.document(), nil
+	return doc, nil
 }
 
 func assessmentAction(module string) string {

@@ -170,7 +170,7 @@ func (r Runtime) Commands() *cobra.Command {
 	}
 	(ncli.Workflows{
 		Query:    []string{"inventory", "topology", "locate", "path"},
-		Inspect:  []string{"access-check", "clock-check", "port-check", "uplink-check", "check", "diagnose", "compare"},
+		Inspect:  []string{"patrol", "access-check", "clock-check", "port-check", "uplink-check", "check", "diagnose", "compare"},
 		Collect:  []string{"collect", "exec", "jobs", "schedule"},
 		Evidence: []string{"cache", "snapshot", "history", "evidence", "export", "backup"},
 		Change:   []string{"change"},

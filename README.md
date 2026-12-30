@@ -1,6 +1,16 @@
 # netops-cli
 
-[日常巡检与值班交接](docs/patrol.md) 从 `netops patrol` 开始，按域定位证据缺口、确认故障和变化。
+[日常巡检与值班交接](docs/patrol.md) 从 `netops patrol` 开始，按域核对证据缺口、规则命中、影响和变化。
+
+| 值班任务 | 从这里开始 |
+| --- | --- |
+| 接班，查看各业务的检查结果 | `netops patrol` |
+| 查看无线巡检结果 | `netops wireless patrol` |
+| 查 IP 或 MAC 的位置 | `netops locate 192.0.2.10` |
+| 排查接入异常 | `netops diagnose 192.0.2.10` |
+| 复核选定设备上次保存的检查结果 | `netops check --select site=hq` |
+
+以上命令均读取本地记录。可加 `--environment lab` 切换环境。
 
 ## 首次配置与定时采集
 
@@ -90,7 +100,9 @@ netops describe wireless.health.collect --json
 netops export -o observations.sqlite
 ```
 
-定位与巡检读取当前环境的本地证据。按采集 ID 复核时加 `--collection ID`，读取下一页时加 `--offset N`。
+`locate` 和 `check` 可用 `--collection ID` 查看历史，文本提示可复制的翻页命令。位置记录可能来自不同控制器和时间，过期记录只说明当时的情况。位置为空时核对目标、设备范围和采集记录，不能据此判定离线。
+
+`locate` 找到直接无线关联时，复制“复核同批无线接入”的命令，按当时的记录复核。若有多个 Fabric 范围，按候选区域、VRF 和 VNI 选择“限定范围”命令。`diagnose` 可继续查看同批无线诊断，多控制器候选按控制器分别核实。只复查无线时缺少交换机证据，上联仍待核实。需要同时核对有线接入时，直接运行 `netops diagnose 192.0.2.10`，或显式指定多个来源的批次。
 
 ### 交换机、端口和检修
 

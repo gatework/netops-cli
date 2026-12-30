@@ -223,6 +223,7 @@ func taskSchema(envelope input) input {
 func property(in input, name string) string { v, _ := in[name].(string); return v }
 
 type taskResult struct {
+	environment          string // Resolved once by paged queries for same-environment CLI follow-ups.
 	schema, status       string
 	generated            time.Time
 	rows, issues, next   []input

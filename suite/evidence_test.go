@@ -237,7 +237,7 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 		t.Fatal("missing current evidence route")
 	}
 	actions := []string{
-		"collection.resolve", "controller.list", "controller.get",
+		"coverage", "redundancy", "collection.resolve", "controller.list", "controller.get",
 		"ap.list", "ap.get", "ap.peers", "ap.check", "radio.list", "bss.list",
 		"config.aps", "config.services", "radio.check", "service.check",
 		"client.list", "client.associations", "auth.sessions", "client.diagnose",
@@ -256,8 +256,11 @@ func TestWirelessEvidenceRoutes(t *testing.T) {
 				in["operation"], in["rule"] = "risk.summary", "wireless.ap_not_running"
 			case "controller.list":
 				in["mgmt_ip"] = "192.0.2.1"
-			case "assessment.list":
-				// Enumerate saved assessments without selecting a batch.
+			case "coverage", "assessment.list":
+				// Both can be scoped without selecting a batch.
+			case "redundancy":
+				delete(in, "device_key")
+				in["collection_id"] = "sample"
 			case "risk.compare":
 				in["before"], in["after"] = "earlier", "later"
 			default:
@@ -302,6 +305,8 @@ func TestWirelessEvidenceRejectsMixedArguments(t *testing.T) {
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_DATA_HOME", t.TempDir())
 	for _, args := range [][]string{
+		{"wireless.coverage", "--collection-id", "sample"},
+		{"wireless.redundancy", "--device-key", "ac"},
 		{"wireless.controller.list", "--limit", "101"},
 		{"wireless.collection.resolve", "--operation", "refresh"},
 		{"wireless.collection.resolve", "--operation", "ap.list", "--collection-id", "sample"},
