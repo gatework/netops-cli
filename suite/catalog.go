@@ -292,6 +292,10 @@ func (d *taskResult) suggestTargets(operation, env string, scope input, targets 
 }
 
 func (d *taskResult) suggest(operation, env string, scope input) {
+	// A provider preview cannot reproduce per-endpoint region constraints.
+	if (property(scope, "src-region") != "" || property(scope, "dst-region") != "") && strings.HasSuffix(operation, ".collect") {
+		return
+	}
 	if operation == "swtele.collect" {
 		operation = "swtele.collect.preview"
 	}

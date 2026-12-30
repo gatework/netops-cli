@@ -71,14 +71,19 @@ func queryRow(row input) string {
 			value = "站点 " + value
 		case "vlan":
 			value = "VLAN " + value
-		case "region", "vrf", "vni":
-			value = k + "=" + value
+		case "region":
+			value = "区域 " + value
+		case "vrf", "vni":
+			value = strings.ToUpper(k) + " " + value
 		case "kind":
 			value = cmp.Or(map[string]string{"wireless_association": "关联 AP", "registration": "地址登记", "arp_binding": "ARP 绑定", "mac_forwarding_port": "MAC 学习口", "evpn_mac_ip": "EVPN 绑定"}[value], value)
 		case "status":
 			value = cmp.Or(map[string]string{"fail": "规则命中", "pass": "通过", "unassessed": "未评估"}[value], value)
 		}
 		fields = append(fields, term.SingleLine(value))
+	}
+	if key := safeField(row["device_key"]); row["module"] == "fabric" && key != "" {
+		fields = append(fields, "设备 "+term.SingleLine(key))
 	}
 	if row["stale"] == true {
 		fields = append(fields, "时效待核")

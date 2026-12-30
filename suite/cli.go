@@ -156,7 +156,7 @@ func describeCommand() *cobra.Command {
 		return renderCatalog(c, doc)
 	}}
 	cmd.Flags().StringVar(&module, "module", "", "按模块筛选，如 fabric")
-	cmd.Flags().StringVar(&task, "task", "", "按业务任务筛选，如 change")
+	cmd.Flags().StringVar(&task, "task", "", "按业务任务筛选，如 change，Fabric 可用定位、路径、维护、布线、故障、网关、邻居")
 	cmd.Flags().IntVar(&limit, "limit", catalogPageSize, "每页操作数（最多 100）")
 	cmd.Flags().IntVar(&offset, "offset", 0, "从第几项开始（自零计）")
 	cmd.Flags().BoolVar(&full, "full", false, "兼容旧版，列出所有操作的完整契约")
@@ -175,6 +175,9 @@ func renderCatalog(c *cobra.Command, doc input) error {
 	}
 	switch data := doc["result"].(type) {
 	case operator.Operation:
+		if strings.HasPrefix(data.ID, "fabric.") && evidenceRoute(data) {
+			return renderFabricHelp(w, data, "")
+		}
 		if err := term.Printf(w, "%s  %s\n命令  %s\n效果  %s\n", data.ID, data.Description, strings.Join(data.Route, " "), data.Effect); err != nil {
 			return err
 		}
@@ -186,21 +189,43 @@ func renderCatalog(c *cobra.Command, doc input) error {
 			}
 		}
 	case []catalogRow:
-		for _, row := range data {
-			if err := term.Printf(w, "%-36s %-14s %s\n", row.ID, row.Effect, row.Description); err != nil {
-				return err
-			}
-		}
-		p, _ := doc["pagination"].(input)
-		if next, ok := p["next_offset"]; ok {
-			return term.Printf(w, "共 %v 项，下一页使用 --offset %v。\n", p["total"], next)
-		}
+		return renderCatalogRows(c, doc, data)
 	case []operator.Operation:
 		for _, op := range data {
 			if err := term.Printf(w, "%-36s %-14s %s\n", op.ID, op.Effect, op.Description); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func renderCatalogRows(c *cobra.Command, doc input, data []catalogRow) error {
+	w := c.OutOrStdout()
+	if len(data) == 0 {
+		if page, _ := doc["pagination"].(input); page["total"] != 0 {
+			return term.Printf(w, "共 %v 项，当前页为空。请减小 --offset。\n", page["total"])
+		}
+		if module, _ := c.Flags().GetString("module"); module == "fabric" {
+			return term.Printf(w, "没有匹配的 Fabric 操作。可选总览、定位、路径、维护、网关、邻居、布线或资源。示例  netops describe --module fabric --task 维护\n")
+		}
+		return term.Printf(w, "没有匹配的操作。请检查 --module 或去掉 --task 浏览目录。\n")
+	}
+	if task, _ := c.Flags().GetString("task"); data[0].ID == "fabric.workflow" {
+		if choice, _ := fabricTaskAliases(task); choice != "" {
+			if err := term.Printf(w, "从这里开始  netops evidence fabric.workflow --task %s --help\n", choice); err != nil {
+				return err
+			}
+		}
+	}
+	for _, row := range data {
+		if err := term.Printf(w, "%-36s %-14s %s\n", row.ID, row.Effect, row.Description); err != nil {
+			return err
+		}
+	}
+	p, _ := doc["pagination"].(input)
+	if next, ok := p["next_offset"]; ok {
+		return term.Printf(w, "共 %v 项，下一页使用 --offset %v。\n", p["total"], next)
 	}
 	return nil
 }
@@ -253,7 +278,7 @@ func renderNotices(c *cobra.Command, doc input) error {
 	w := c.OutOrStdout()
 	issues, _ := doc["issues"].([]input)
 	for _, issue := range issues {
-		if _, err := fmt.Fprintf(w, "待核实  %s（%s）\n", locationIssue(property(issue, "code")), term.SingleLine(property(issue, "code"))); err != nil {
+		if _, err := fmt.Fprintln(w, renderIssue(property(issue, "code"))); err != nil {
 			return err
 		}
 	}

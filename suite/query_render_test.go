@@ -68,7 +68,7 @@ func TestLocationChoicesAndPaging(t *testing.T) {
 	f := newLocationFixture(t)
 	f.publish(t, "batch", f.member(t, "batch", "192.0.2.1", "east", "blue", 10100), f.member(t, "batch", "192.0.2.2", "east", "red", 10100))
 	out := runDutyQuery(t, 1, "locate", locateIP, "--region", "east", "--vni", "10100", "--collection", "batch", "--limit", "1")
-	if !strings.Contains(out, "多个转发范围") || strings.Contains(out, "netops diagnose") {
+	if !strings.Contains(out, "多个转发域") || strings.Contains(out, "netops diagnose") {
 		t.Fatal(out)
 	}
 	for _, title := range []string{"限定范围", "下一页"} {

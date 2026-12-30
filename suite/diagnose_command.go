@@ -338,6 +338,20 @@ func explainGapCode(code string) string {
 	switch code {
 	case "no_endpoint_evidence":
 		return "没有能与目标对应的观测，请核对地址和设备范围，不能据此判定离线"
+	case "region_attachment_unverified":
+		return "接入设备的历史区域与所查终端不一致，请核对批次、设备迁移记录和区域"
+	case "region_collection_unavailable":
+		return "没有同时覆盖指定区域和设备范围的单批次，请核对两端区域、设备筛选条件和批次范围"
+	case "snapshot_denied":
+		return "指定快照拒绝该方向及服务，请先确认流量实际经过该防火墙，再核对生效版本"
+	case "snapshot_unconfirmed":
+		return "指定策略快照不足以判断，请复核设备范围、地址归属、方向和端口"
+	case "member_or_time_unverified":
+		return "两份观测未能核对为同一设备和时段，请比对设备标识及五分钟内的采集记录"
+	case "endpoint_identity_unverified":
+		return "两份观测未能核对为同一终端，请在对应转发域核实 MAC"
+	case "member_identity_unverified":
+		return "未匹配到唯一交换机，请核对管理地址、设备标识和采集批次"
 	case "collection_unavailable":
 		return "所选范围内没有这个批次，请核对环境和采集 ID"
 	case "unsupported_capability":
@@ -346,6 +360,12 @@ func explainGapCode(code string) string {
 		return "本轮补采失败或不完整，未用旧成功结果替代"
 	case "stale_evidence":
 		return "观测超过环境配置的有效期，不能代表当前状态"
+	}
+	return explainAccessGap(code)
+}
+
+func explainAccessGap(code string) string {
+	switch code {
 	case "no_association":
 		return "所选控制器未发现该终端，不能据此判定离线"
 	case "multiple_associations", "ambiguous_association", "endpoint_ambiguous":
