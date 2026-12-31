@@ -123,7 +123,15 @@ func (r *pathReport) switchMember(mgmt string) (telemetry.PathMember, bool) {
 			count++
 		}
 	}
-	return member, count == 1 && member.DeviceKey != "" && len(member.Evidence) > 0
+	if count != 1 || mgmt == "" || member.DeviceKey == "" || len(member.Evidence) == 0 {
+		return telemetry.PathMember{}, false
+	}
+	for _, m := range r.SWTele.Members {
+		if m.Management != mgmt && m.DeviceKey == member.DeviceKey {
+			return telemetry.PathMember{}, false
+		}
+	}
+	return member, true
 }
 
 func (r *pathReport) fabricMember(name string) (overlay.PathMember, bool) {
@@ -165,7 +173,7 @@ func (r *pathReport) joinFabric(address string, location access.Location, end ov
 		return
 	}
 	overlay, unique := r.fabricMember(end.Switch)
-	if !unique || overlay.DeviceKey != observed.DeviceKey || !contemporaneous(port.ObservedAt, port.RoleObservedAt, overlay.FirstObservedAt, overlay.ObservedAt) {
+	if !unique || overlay.DeviceKey != observed.DeviceKey || overlay.Management != "" && overlay.Management != port.Mgmt || !contemporaneous(port.ObservedAt, port.RoleObservedAt, overlay.FirstObservedAt, overlay.ObservedAt) {
 		doc.gap("fabric.member_or_time_unverified")
 		return
 	}
@@ -190,12 +198,26 @@ func (r *pathReport) joinWireless(record wireless.AssociationReport, location ac
 			return false
 		}
 	}
-	peer, unique := location.AccessPeer()
 	observed, identified := r.switchMember(port.Mgmt)
-	if !identified || !unique || peer.Kind != access.PeerAP || !strings.EqualFold(peer.Name, c.AP) {
+	if !identified || !verifiedAP(c, location) || c.Attachment.Forwarding != wireless.ForwardAtAP {
 		return false
 	}
-	r.Junctions = append(r.Junctions, pathJunction{Endpoint: record.Subject, Source: "wireless", Destination: "swtele", SourceCollection: record.CollectionID, DestinationCollection: r.SWTele.CollectionID, VLAN: port.VLAN, Evidence: append(slices.Clone(observed.Evidence), c.ObservationID), Device: port.Mgmt, Interface: port.Interface, Basis: "station_mac_vlan_and_advertised_ap"})
+	r.Junctions = append(r.Junctions, pathJunction{Endpoint: record.Subject, Source: "wireless", Destination: "swtele", SourceCollection: record.CollectionID, DestinationCollection: r.SWTele.CollectionID, VLAN: port.VLAN, Evidence: append(slices.Clone(observed.Evidence), c.ObservationID, c.Attachment.ObservationID), Device: port.Mgmt, Interface: port.Interface, Basis: "station_mac_vlan_and_advertised_ap"})
+	return true
+}
+
+// A controller-local name is not a hardware identifier. Require the actual
+// chassis address, independent AP registration and a contemporaneous FDB row.
+func verifiedAP(c wireless.AssociationCandidate, location access.Location) bool {
+	p, ok := location.Attachment()
+	peer, unique := location.AccessPeer()
+	a := c.Attachment
+	if !ok || !unique || peer.Kind != access.PeerAP || !strings.EqualFold(peer.Name, c.AP) ||
+		a.Gap != "" || a.MAC.IsZero() || !a.MAC.Unicast() || peer.ChassisMAC != swtele.MAC(a.MAC) ||
+		a.ObservationID == "" || a.ObservationID == c.ObservationID || peer.Owns(location.IP, location.MAC) ||
+		!contemporaneous(p.ObservedAt, p.RoleObservedAt, c.ObservedAt, a.ObservedAt) {
+		return false
+	}
 	return true
 }
 

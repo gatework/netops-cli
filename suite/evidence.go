@@ -428,7 +428,7 @@ func cliCatalog() []operator.Operation {
 	atomic := baseline.AtomicOperations()
 	bindEvidenceReads(atomic)
 	for _, item := range atomic {
-		if item.ID == "baseline.patrol" {
+		if item.ID == "baseline.patrol" || item.ID == "baseline.review" {
 			continue
 		} // Native patrol is already in the module catalog.
 		item.Route = []string{"netops", "evidence", item.ID}

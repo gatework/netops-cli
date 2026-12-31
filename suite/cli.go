@@ -37,7 +37,9 @@ func RegisterProgram(root *cobra.Command, program string) {
 	group.GroupID = "network"
 	overview := patrol.Overview(patrolSources())
 	overview.GroupID = "network"
-	root.AddCommand(group, overview)
+	review := patrol.ReviewOverview(patrolSources(), reviewCases())
+	review.GroupID = "network"
+	root.AddCommand(group, overview, review)
 	registerQueries(root, program)
 	for _, spec := range inspections {
 		root.AddCommand(spec.command())
@@ -48,7 +50,7 @@ func RegisterProgram(root *cobra.Command, program string) {
 		switch cmd.Name() {
 		case "jobs":
 			cmd.AddCommand(jobsStatusCommand())
-		case "patrol", "evidence", "diagnose", "path", "check", "locate", "compare":
+		case "review", "patrol", "evidence", "diagnose", "path", "check", "locate", "compare":
 			cmd.PreRunE = validateSuiteSettings
 		}
 	}
@@ -81,6 +83,9 @@ func registerQueries(root *cobra.Command, program string) {
 		}
 		cmd := &cobra.Command{Use: use, Short: short, Args: validate, GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 			env, _ := c.Flags().GetString("environment")
+			if err := validateQueryFlags(c); err != nil {
+				return err
+			}
 			argsIn := input{"environment": env, "collection": opts.collection, "limit": opts.limit, "offset": opts.offset}
 			if action == "locate" {
 				argsIn["target"] = args[0]

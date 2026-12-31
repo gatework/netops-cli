@@ -9,6 +9,7 @@ import (
 
 	ncli "github.com/gatework/netops/v2/cli"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/operator"
 )
 
@@ -79,6 +80,11 @@ func refreshDiagnosis(ctx context.Context, req DiagnoseRequest, previous Diagnos
 		}
 		if err != nil || id == "" {
 			failed = append(failed, mod+".collection_failed")
+			for _, code := range failure.Classify(err) {
+				if code != failure.CodeInternal {
+					failed = append(failed, mod+".collection_"+code.String())
+				}
+			}
 		}
 		if id != "" {
 			req.Collections = append(req.Collections, mod+"="+id)

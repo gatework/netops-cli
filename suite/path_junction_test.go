@@ -28,12 +28,12 @@ func TestPathJunctionRequiresConsistentObservations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", Up: true, VLAN: 20, ObservedAt: now, RoleObservedAt: now, Peers: []access.Peer{{Kind: access.PeerAP, Name: "AP-1"}}}
+	port := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", Up: true, VLAN: 20, ObservedAt: now, RoleObservedAt: now, Peers: []access.Peer{{Kind: access.PeerAP, Name: "AP-1", ChassisMAC: swtele.MAC{2, 1}}}}
 	location := access.Location{Confidence: access.Exact, MAC: mac, Access: []access.Port{port}, Bindings: []access.Binding{{VRF: "blue"}}}
 	end := fabric.PathEnd{Switch: "leaf", MAC: "0011.2233.4455", Port: "Ethernet1/1", VLAN: 20, VRF: "blue"}
 	member := fabric.PathMember{DeviceKey: "leaf-key", Name: "leaf", Management: port.Mgmt, FirstObservedAt: now.Add(-time.Minute), ObservedAt: now, Evidence: []string{"obs-leaf"}}
 	report := pathReport{SWTele: &telemetry.CollectionPath{CollectionID: "wired", Members: []telemetry.PathMember{{DeviceKey: "leaf-key", Management: port.Mgmt, Evidence: []string{"obs-fdb"}}}}, Fabric: &fabric.CollectionPath{CollectionID: "overlay", Members: []fabric.PathMember{member}}}
-	association := wireless.AssociationReport{Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: now}}, Candidates: []wireless.AssociationCandidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}}}
+	association := wireless.AssociationReport{Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: now}}, Candidates: []wireless.AssociationCandidate{{ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Attachment: wireless.AssociationAttachment{MAC: wireless.MAC{2, 1}, ObservedAt: now, ObservationID: "obs-ap", Forwarding: wireless.ForwardAtAP}, Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}}}
 	doc := newOutcome("path")
 	report.joinFabric(mac.String(), location, end, doc)
 	if !report.joinWireless(association, location) || len(report.Junctions) != 2 || report.Junctions[0].VRF != "blue" || report.Junctions[1].SourceCollection != "ac" {

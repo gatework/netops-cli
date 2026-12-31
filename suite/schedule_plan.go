@@ -19,15 +19,16 @@ type schedulePlan struct {
 }
 
 type collectionTask struct {
-	Name        string        `json:"name"`
-	Period      string        `json:"period"`
-	Source      string        `json:"period_source"`
-	Offset      string        `json:"offset_utc"`
-	Timeout     string        `json:"timeout"`
-	Next        time.Time     `json:"next_utc"`
-	Args        []string      `json:"argv"`
-	Last        []job.Run     `json:"last,omitempty"`
-	Receipt     *patrol.Round `json:"regular_receipt,omitempty"`
+	Name        string              `json:"name"`
+	Period      string              `json:"period"`
+	Source      string              `json:"period_source"`
+	Offset      string              `json:"offset_utc"`
+	Timeout     string              `json:"timeout"`
+	Next        time.Time           `json:"next_utc"`
+	Args        []string            `json:"argv"`
+	Last        []job.Run           `json:"last,omitempty"`
+	Skipped     *patrol.SkippedSlot `json:"last_skipped,omitempty"`
+	Receipt     *patrol.Round       `json:"regular_receipt,omitempty"`
 	publication chan struct{}
 	scope       evidence.Digest
 	spec        job.Spec

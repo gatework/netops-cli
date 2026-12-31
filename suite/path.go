@@ -77,9 +77,9 @@ func pathOperation() operator.Operation {
 		props[k] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
 	for _, k := range []string{"select", "exclude", "collection"} {
-		props[k] = input{"type": "array", "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
+		props[k] = input{"type": "array", "minItems": 1, "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
 	}
-	props["collection"] = input{"type": "array", "maxItems": 3, "uniqueItems": true, "items": input{"type": "string", "pattern": `^(fabric|swtele|wireless)=[^=\s]+$`}}
+	props["collection"] = input{"type": "array", "minItems": 1, "maxItems": 3, "uniqueItems": true, "items": input{"type": "string", "pattern": `^(fabric|swtele|wireless)=[^=\s]+$`}}
 	return operator.Operation{ID: "netops.path", Route: []string{"netops", "path"}, Usage: "netops path SOURCE DESTINATION", Effect: "read", Description: "按所选采集解释无线接入、有线转发和 Fabric 路径，列出业务影响线索及待核项", InputSchema: input{"type": "object", "properties": props, "required": []string{"source", "destination"}, "additionalProperties": false}, OutputSchema: pathResultSchema(), Invoke: networkPath}
 }
 
@@ -89,7 +89,15 @@ func pathCommand() *cobra.Command {
 	var include, exclude, pins []string
 	cmd := &cobra.Command{Use: "path SOURCE DESTINATION", Short: "查看从源 IP 或 MAC 到目的地址的逐段证据", Args: cobra.ExactArgs(2), GroupID: "network", RunE: func(c *cobra.Command, args []string) error {
 		env, _ := c.Flags().GetString("environment")
-		in := input{"environment": env, "source": args[0], "destination": args[1], "src-vrf": srcVRF, "dst-vrf": dstVRF, "select": include, "exclude": exclude, "collection": pins}
+		if err := validateQueryFlags(c); err != nil {
+			return err
+		}
+		in := input{"environment": env, "source": args[0], "destination": args[1]}
+		for key, value := range (input{"src-vrf": srcVRF, "dst-vrf": dstVRF, "select": include, "exclude": exclude, "collection": pins}) {
+			if c.Flags().Changed(key) {
+				in[key] = value
+			}
+		}
 		if policy != "" || service != "" {
 			in["policy-snapshot"], in["service"] = policy, service
 		}
@@ -132,6 +140,9 @@ func endpointAddress(field, value string) (string, error) {
 }
 
 func parsePath(in input) (pathRequest, error) {
+	if err := validateQueryScope(in); err != nil {
+		return pathRequest{}, err
+	}
 	var q pathRequest
 	var err error
 	q.Source, err = endpointAddress("source", property(in, "source"))
@@ -186,9 +197,14 @@ func selectPathCollections(ctx context.Context, path string, q pathRequest) (map
 }
 
 func selectCollections(ctx context.Context, path string, q pathRequest, domains []string) (map[string]pathCollection, error) {
+	return selectByDomain(ctx, path, domains, func(string) pathRequest { return q })
+}
+
+func selectByDomain(ctx context.Context, path string, domains []string, request func(string) pathRequest) (map[string]pathCollection, error) {
 	refs := map[string]pathCollection{}
 	err := store.Read(ctx, path, func(db *sql.DB) error {
 		for _, module := range domains {
+			q := request(module)
 			id := q.Pins[module]
 			if len(q.Pins) > 0 && id == "" {
 				continue

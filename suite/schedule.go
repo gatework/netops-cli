@@ -60,6 +60,13 @@ func (p *schedulePlan) status(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		slot, err := patrol.LastSkip(ctx, p.dir, p.Environment, j.Name, j.scope)
+		if err != nil {
+			return err
+		}
+		if !slot.At.IsZero() {
+			p.Jobs[i].Skipped = &slot
+		}
 		p.Jobs[i].Last, err = history.Last(ctx, j.Name, 1)
 		if err != nil {
 			return err
@@ -83,6 +90,9 @@ func printSchedule(c *cobra.Command, p schedulePlan) error {
 		}
 		if j.Receipt != nil {
 			last += "  常规回执 " + j.Receipt.State + " " + j.Receipt.At.Format(time.RFC3339)
+		}
+		if j.Skipped != nil {
+			last += "  最近跳过 " + j.Skipped.Reason + " " + j.Skipped.At.Format(time.RFC3339)
 		}
 		if _, err := fmt.Fprintf(out, "%s  周期 %s (%s)  计划 %s  最近 %s\n  %q\n", j.Name, j.Period, j.Source, j.Next.Format(time.RFC3339), last, j.Args); err != nil {
 			return err
@@ -117,6 +127,14 @@ func runSchedule(c *cobra.Command, p schedulePlan, once bool) error {
 			summary, err := task.runSlot(ctx, func() (string, error) {
 				return p.execute(ctx, exe, task, history, once)
 			})
+			if !once && patrol.IsDispatchSkip(summary) {
+				finish, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+				defer stop()
+				save := patrol.RecordSkip(finish, p.dir, p.Environment, task.Name, task.scope, patrol.SkippedSlot{At: time.Now().UTC(), Reason: summary})
+				if save != nil {
+					logger.WarnContext(ctx, "跳过记录未保存", "job", task.Name)
+				}
+			}
 			if summary == "publication_timeout" || summary == "publication_cancelled" {
 				logger.WarnContext(ctx, "跳过本次采集", "job", task.Name, "reason", summary)
 			}

@@ -24,14 +24,12 @@ import (
 func TestPathRequiresVerifiedWirelessPeers(t *testing.T) {
 	root := diagnosisRoot(t)
 	now := time.Now().UTC().Add(-time.Minute)
-	seed := publishStation(t.Context(), t, root, "seed", "AP-1", now)
-	seed.Capture.Outputs = seed.Capture.Outputs[:1]
-	seed.Receipt.Dimensions = seed.Receipt.Dimensions[:1]
+	seed := endpointStationFixture(t, now, "seed", "AP", "0010")
 	mac, err := swtele.ParseMAC("02:00:5e:10:00:01")
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", Up: true, VLAN: 100, ObservedAt: now, RoleObservedAt: now, Peers: []access.Peer{{Kind: access.PeerAP, Name: "AP-1"}}}
+	port := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", Up: true, VLAN: 100, ObservedAt: now, RoleObservedAt: now, Peers: []access.Peer{{Kind: access.PeerAP, Name: "AP-1", ChassisMAC: swtele.MAC{2, 0, 0x5e, 0x20, 0, 0x10}}}}
 	for _, id := range []string{"single", "empty", "failed", "reused", "mismatch", "skew"} {
 		t.Run(id, func(t *testing.T) {
 			m := seed

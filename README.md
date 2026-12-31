@@ -16,6 +16,8 @@
 
 接班时用 `netops baseline issues reports` 找到报告，再用 `netops baseline issues handoff --before morning --after evening` 核对新增、持续、缺证和待复验项。追加 `--json` 获取结构化结果。后次通过仍需独立配置证据复验。
 
+值班复核用 `netops review --case endpoint`、`--case dns` 或 `--case monitor`。先核对授权范围和证据缺口，再按对象交接配置、运行和业务结论。详见[复核与固定工单](docs/patrol.md#下一班怎样复核)。
+
 ## 首次配置与定时采集
 
 `netops settings defaults --templates` 显示所有起步模板。显式执行 `netops settings init --environment prd` 写入带注释的项目设置、环境设置、清单、模块参考文件和仅含注释的设备凭据文件。已有文件保留。编辑清单、配置可信主机及私有凭据后，执行 `netops settings validate --all-environments`。
@@ -215,6 +217,10 @@ netops evidence wireless.reproject --environment lab --collection-id ID --device
 前台只读采集通过 `netops settings show --effective --json` 查看各模块额度。根配置的 `collect.parallel` 默认 50，环境的 `collect.max_parallel` 控制同机同环境合计。环境文件的 `collect.modules.<模块>.parallel` 是模块默认值。显式 `--parallel` 仅调整当前调用，服务、宿主和目标数量继续约束实际并发。使用 `netops jobs list --json` 查看队列、登录和回显计数。
 
 可通过 `netops swtele collect --all --native-only --kind runtime --dry-run --json` 预览采集。独立工具和领域子命令共用 Go 入口。对于通用设备，`netops collect --select 192.0.2.1 --kind both --command 'show version' --dry-run --json` 同时预览运行配置与只读命令。只在批准的设备范围内执行。
+
+## 终端到网关
+
+用 `netops diagnose endpoint 192.0.2.71` 从接入和认证查到第一跳网关候选。提供 `--from` 与 `--until` 可分列事发与当前证据。详见[终端排障和交接](docs/endpoint.md)。
 
 ## 固定批次诊断
 
