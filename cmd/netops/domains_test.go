@@ -13,8 +13,13 @@ func TestDomainRouting(t *testing.T) {
 	for _, domain := range domains {
 		t.Run(domain.name, func(t *testing.T) {
 			t.Parallel()
+			bare := []string{"--help"}
+			if domain.name == "swtele" {
+				bare = nil
+			}
 			for _, tc := range []struct{ args, want []string }{
-				{[]string{domain.name}, []string{"--help"}},
+				{[]string{domain.name}, bare},
+				{[]string{"help", domain.name}, []string{"--help"}},
 				{[]string{domain.name, "collect", "--json"}, []string{"collect", "--json"}},
 				{[]string{"--environment", "prd", "--json", domain.name, "collect"}, []string{"--environment", "prd", "--json", "collect"}},
 				{[]string{"--format", "json", domain.name, "collect"}, []string{"--format", "json", "collect"}},
@@ -46,7 +51,7 @@ func TestDomainRouting(t *testing.T) {
 }
 
 func TestSwitchSuiteHelp(t *testing.T) {
-	if action := os.Getenv("GATEWORK_TEST_SWITCH_HELP"); action == "impact" || action == "review" {
+	if action := os.Getenv("GATEWORK_TEST_SWITCH_HELP"); action == "impact" || action == "review" || action == "maintenance" || action == "diag" {
 		run, args := route([]string{"help", "swtele", action})
 		os.Exit(run(args))
 	}
@@ -55,7 +60,12 @@ func TestSwitchSuiteHelp(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	for _, tc := range []struct{ action, flag string }{{"impact", "--maintenance"}, {"review", "--before"}} {
+	type topic struct{ action, flag string }
+	topics := []topic{{"impact", "--maintenance"}, {"review", "--before"}, {"diag", "netops swtele diag 192.0.2.10"}}
+	if command, _, err := switchCommands().Find([]string{"maintenance"}); err == nil && command.Name() == "maintenance" {
+		topics = append(topics, topic{"maintenance", "--each-member"})
+	}
+	for _, tc := range topics {
 		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestSwitchSuiteHelp$")
 		cmd.Env = []string{"HOME=" + home, "GATEWORK_HOME=" + home, "GATEWORK_TEST_SWITCH_HELP=" + tc.action, "GOMAXPROCS=2"}
 		cmd.Dir = home
@@ -80,6 +90,23 @@ func TestOfflineHandoffRouting(t *testing.T) {
 		run, got := route(argv)
 		if run == nil || !slices.Equal(got, slices.Concat(flags, args)) {
 			t.Errorf("routing %q: %q", argv, got)
+		}
+	}
+}
+
+func TestSwitchShortcutsAndBareRoute(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ args, want []string }{
+		{[]string{"swtele"}, nil},
+		{[]string{"swtele", "--help"}, []string{"--help"}},
+		{[]string{"--environment", "lab", "swtele", "edge", "GE1/0/1"}, []string{"--environment", "lab", "edge", "GE1/0/1"}},
+		{[]string{"--json", "swtele", "192.0.2.1"}, []string{"--json", "192.0.2.1"}},
+		{[]string{"swtele", "--", "edge"}, []string{"--", "edge"}},
+		{[]string{"swtele", "maintenance", "edge", "Po1"}, []string{"maintenance", "edge", "Po1"}},
+	} {
+		run, got := route(tc.args)
+		if run == nil || got == nil || !slices.Equal(got, tc.want) {
+			t.Errorf("route(%q) = %q", tc.args, got)
 		}
 	}
 }

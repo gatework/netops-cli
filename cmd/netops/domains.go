@@ -26,12 +26,19 @@ var domains = []struct {
 	main          entry
 	tree          func() *cobra.Command
 }{
-	{"swtele", "交换网络拓扑、端口、冗余与维护影响评估", swtele.MainSuite, swtele.Commands},
+	{"swtele", "交换网络拓扑、端口、冗余与维护影响评估", swtele.MainSuite, switchCommands},
 	{"fabric", "数据中心 Fabric 采集与一致性检查", fabric.Main, fabric.Commands},
 	{"wireless", "无线控制器、AP 和终端诊断", wireless.SuiteMain, wireless.SuiteCommands},
 	{"baseline", "配置基线核验和审阅", baseline.Main, baseline.Commands},
 	{"firemon", "防火墙策略检查和变更管理", firemon.Main, firemon.Commands},
 	{"bam", "地址、DNS 和 DHCP 管理", bam.Main, bam.Commands},
+}
+
+// The suite also builds against SWTele releases that predate SuiteCommands.
+func switchCommands() *cobra.Command {
+	root := swtele.Commands()
+	ncli.SetHelpProgram(root, "netops", "swtele")
+	return root
 }
 
 // Route before bootstrap so only the selected command binds its settings,
@@ -92,8 +99,11 @@ func routeDomain(prefix, args []string) (entry, []string) {
 		return nil, nil
 	}
 	out := slices.Concat(prefix, tail)
-	// A nil Cobra argument list reuses os.Args[1:], including our domain
-	// name. Bare module roots are help, never a lookup or a second dispatch.
+	// Let SWTele choose its landing view. A non-nil empty slice prevents
+	// older Cobra callers from reusing os.Args (including the domain name).
+	if !help && len(out) == 0 && args[0] == "swtele" {
+		return run, []string{}
+	}
 	if help || len(out) == 0 {
 		out = append(out, "--help")
 	}
