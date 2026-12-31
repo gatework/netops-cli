@@ -75,11 +75,11 @@ func buildWithWireless(wirelessOps []operator.Operation) []operator.Operation {
 }
 
 func assemble(ops []operator.Operation) []operator.Operation {
-	ops = append(ops, patrol.OverviewOperation(patrolSources()), queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
+	ops = append(ops, patrol.OverviewOperation(patrolSources()), patrol.ReviewOperation(patrolSources(), reviewCases()), queryOperation("locate", "从当前环境的历史观测定位 IP 或 MAC", locate), queryOperation("check", "查看所选设备的检查结果和证据缺口", check))
 	for _, spec := range inspections {
 		ops = append(ops, spec.operation())
 	}
-	ops = append(ops, diagnosticOperation("settings.explain"), diagnosticOperation("jobs.status"), sampleStatusOperation(), historyOperation(), compareOperation(), diagnoseOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
+	ops = append(ops, diagnosticOperation("settings.explain"), diagnosticOperation("jobs.status"), sampleStatusOperation(), historyOperation(), compareOperation(), diagnoseOperation(), endpointOperation(), pathOperation(), catalogOperation(func() []operator.Operation { return ops }), network.CLIHandoff("export", "导出公开结构、私有备份或证据文件"))
 	routeChangeOperations(ops)
 	slices.SortFunc(ops, func(a, b operator.Operation) int { return cmp.Compare(a.ID, b.ID) })
 	return ops
@@ -155,7 +155,7 @@ func queryOperation(action, description string, run func(context.Context, input)
 		properties["vni"] = input{"type": "integer", "minimum": 1, "maximum": maxFabricVNI}
 	} else {
 		for _, key := range []string{"select", "exclude", "dimension"} {
-			properties[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}}
+			properties[key] = input{"type": "array", "minItems": 1, "items": input{"type": "string", "minLength": 1}}
 		}
 	}
 	op := operator.Operation{
@@ -165,7 +165,12 @@ func queryOperation(action, description string, run func(context.Context, input)
 		Effect:       "read",
 		InputSchema:  input{"type": "object", "properties": properties, "required": required, "additionalProperties": false},
 		OutputSchema: queryResultSchema(action),
-		Invoke:       run,
+		Invoke: func(ctx context.Context, in input) (input, error) {
+			if err := validateQueryScope(in); err != nil {
+				return nil, err
+			}
+			return run(ctx, in)
+		},
 	}
 	if action == "locate" {
 		return bindLocationRoute(op)

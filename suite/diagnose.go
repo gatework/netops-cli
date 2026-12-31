@@ -291,34 +291,8 @@ type endpointDevice struct {
 }
 
 func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration) error {
-	targets := map[string]endpointDevice{}
-	var station ac.StationDiagnosis
-	if r, ok := refs["wireless"]; ok {
-		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{
-			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.regionalSelector(),
-		})
-		if err != nil {
-			return err
-		}
-		station = result
-		d.inspectStation(station, targets)
-	}
-	if ref, ok := refs["swtele"]; ok {
-		l, err := telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, VRF: q.SourceVRF, Selector: q.regionalSelector()})
-		if err != nil {
-			return err
-		}
-		d.inspectSwitch(l, station, q.SourceVRF, targets)
-	} else if len(station.Associations.Candidates) > 0 {
-		d.gap("wireless.uplink_unverified")
-	}
-	if r, ok := refs["baseline"]; ok {
-		if err := d.checkBaseline(ctx, path, r, targets, q, configTTL); err != nil {
-			return err
-		}
-	}
-	if isAssistant(ctx) {
-		d.projectStation(station)
+	if _, err := d.inspectSources(ctx, path, q, refs, configTTL, nil); err != nil {
+		return err
 	}
 	if q.Destination != "" {
 		return d.trace(ctx, path, q, refs)
@@ -326,8 +300,89 @@ func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, ref
 	return nil
 }
 
-func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice) {
+// endpointAccess keeps the station assessment attached to its step without
+// expanding the legacy Diagnosis wire contract. A code alone is insufficient:
+// the same quality code can mean anything from excellent to poor.
+type endpointAccess struct {
+	Diagnosis
+	endpointDetails
+}
+
+type endpointDetails struct {
+	wireless map[int]endpointFinding
+	labels   endpointLabels
+}
+
+type endpointFinding struct {
+	level     diagnose.Level
+	usesRadio bool
+}
+
+func (d *endpointAccess) inspectAccess(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration) (telemetry.CollectionLocation, error) {
+	d.wireless = make(map[int]endpointFinding)
+	return d.inspectSources(ctx, path, q, refs, configTTL, &d.endpointDetails)
+}
+
+func (d *Diagnosis) inspectSources(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration, details *endpointDetails) (telemetry.CollectionLocation, error) {
+	extended := details != nil
+	var l telemetry.CollectionLocation
+	targets := map[string]endpointDevice{}
+	var station ac.StationDiagnosis
+	if r, ok := refs["wireless"]; ok {
+		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{
+			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.regionalSelector(),
+		})
+		if err != nil {
+			return l, err
+		}
+		station = result
+		d.inspectStation(station, targets, details)
+		if extended {
+			d.inspectAP(station)
+			if len(result.Associations.Candidates) == 1 {
+				c := result.Associations.Candidates[0]
+				if len(c.Stations) == 1 && q.SrcScope.VLAN > 0 && c.Stations[0].VLAN != q.SrcScope.VLAN {
+					delete(targets, c.DeviceKey)
+					d.gap("wireless.vlan_scope_conflict")
+				}
+			}
+		}
+	}
+	if ref, ok := refs["swtele"]; ok {
+		var err error
+		l, err = telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, InspectAccess: extended, VLAN: q.SrcScope.VLAN, VRF: q.SourceVRF, Selector: q.regionalSelector()})
+		if err != nil {
+			return l, err
+		}
+		d.inspectSwitch(l, station, q.SourceVRF, targets)
+		if extended {
+			d.inspectPort(&l, station, targets)
+		}
+	} else if len(station.Associations.Candidates) > 0 {
+		d.gap("wireless.uplink_unverified")
+	}
+	if r, ok := refs["baseline"]; ok {
+		if err := d.checkBaseline(ctx, path, r, targets, q, configTTL); err != nil {
+			return l, err
+		}
+	}
+	// Endpoint judgements and handoff digests always use the same scoped
+	// AP keys. Only the local display layer keeps the corresponding names.
+	if extended || isAssistant(ctx) {
+		d.projectStation(station)
+	}
+	return l, nil
+}
+
+func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice, details *endpointDetails) {
 	station := result.Associations
+	if details != nil && details.labels != nil {
+		for _, c := range station.Candidates {
+			if c.AP != "" {
+				details.labels[ac.APKey(c.DeviceKey, c.AP)] = c.AP
+			}
+		}
+	}
 	stationConfirmed := result.AssociationVerified && completeControllers(station)
 	for _, reason := range result.Reasons {
 		d.gap("wireless." + reason)
@@ -336,12 +391,26 @@ func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[strin
 		d.gap("wireless.incomplete")
 	}
 	d.association(station, targets, stationConfirmed)
+	d.stationFindings(result, details)
+}
+
+func (d *Diagnosis) stationFindings(result ac.StationDiagnosis, details *endpointDetails) {
+	station := result.Associations
 	for _, rep := range result.Reports {
 		for _, finding := range rep.Findings {
 			step := DiagnosticStep{Module: "wireless", Collection: station.CollectionID, Kind: string(finding.Layer), Basis: "inferred", Code: string(finding.Code)}
 			if len(station.Candidates) == 1 {
 				c := station.Candidates[0]
 				step.ObservedAt, step.DeviceKey, step.ObservationID = c.ObservedAt, c.DeviceKey, c.ObservationID
+				if details != nil && (len(c.Stations) != 1 || c.Stations[0].MAC != rep.MAC || rep.MAC.IsZero() || !rep.MAC.Unicast()) {
+					step.ObservationID = ""
+				}
+			}
+			if details != nil && finding.Level.Valid() {
+				details.wireless[len(d.Steps)] = endpointFinding{
+					level:     finding.Level,
+					usesRadio: finding.Code == diagnose.CodeQuality && rep.Signal.ChannelUsageStatus != "" && rep.Signal.ChannelUsageStatus != "missing",
+				}
 			}
 			d.Steps = append(d.Steps, step)
 			if finding.Level >= diagnose.LevelWarn {
@@ -349,7 +418,6 @@ func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[strin
 			}
 		}
 	}
-
 }
 
 // A switch observation may belong to another host reusing the same IP.
@@ -382,14 +450,14 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 	if l.Status == "findings" {
 		d.Status = "findings"
 	}
-	allowPolicy := d.switchIdentity(l, result)
+	allowPolicy := d.switchIdentity(l, result) && authorizedAttachment(l)
 	join := pathReport{SWTele: &telemetry.CollectionPath{CollectionID: l.CollectionID, Members: l.Members}}
 	port, unique := l.Location.Attachment()
 	if !unique {
 		d.gap("swtele.attachment_unverified")
 	}
 	station := result.Associations
-	if len(station.Candidates) > 0 {
+	if len(station.Candidates) > 0 || advertisedAP(port) {
 		// A matching client MAC does not prove that this switch serves its AP.
 		allowPolicy = allowPolicy && vrf == "" && join.joinWireless(station, l.Location)
 		if !allowPolicy {
@@ -397,28 +465,24 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 		}
 	}
 	for _, p := range slices.Concat(l.Location.Access, l.Location.Candidates) {
-		step := DiagnosticStep{Module: "swtele", Collection: l.CollectionID, Kind: "access", Basis: "inferred", Code: string(l.Location.Confidence), Interface: p.Interface, VLAN: p.VLAN, ObservedAt: p.ObservedAt, VRF: l.Location.RoutingVRF}
-		if !l.Location.MAC.IsZero() {
-			step.MAC = l.Location.MAC.String()
+		step := d.switchStep(&join, l, p, port, unique)
+		if !allowPolicy && l.AccessChecked {
+			step.Basis = "inferred"
 		}
-		if m, ok := join.switchMember(p.Mgmt); ok {
-			step.DeviceKey, step.Device = m.DeviceKey, m.Name
-			if unique && port.Mgmt == p.Mgmt && port.Interface == p.Interface && p.Up && contemporaneous(p.ObservedAt, p.RoleObservedAt) {
-				step.Basis = "observed"
-				if allowPolicy {
-					targets[m.DeviceKey] = endpointDevice{p.ObservedAt, p.Interface}
-				}
+		if step.Basis == "observed" && allowPolicy {
+			if _, collision := targets[step.DeviceKey]; collision {
+				delete(targets, step.DeviceKey)
+				d.gap("baseline.endpoint_identity_conflict")
+				allowPolicy = false
 			} else {
-				d.gap("swtele.port_unverified")
+				targets[step.DeviceKey] = endpointDevice{p.ObservedAt, p.Interface}
 			}
-		} else {
-			d.gap("swtele.member_identity_unverified")
 		}
 		d.Steps = append(d.Steps, step)
 	}
 	if len(station.Candidates) > 0 && allowPolicy {
 		member, _ := join.switchMember(port.Mgmt)
-		d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", DeviceKey: member.DeviceKey, Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.ObservedAt})
+		d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", DeviceKey: member.DeviceKey, Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.RoleObservedAt, ObservationID: l.AccessNeighbor})
 	}
 }
 
@@ -437,7 +501,7 @@ func (d *Diagnosis) association(r wireless.AssociationReport, targets map[string
 			if !confirmed {
 				step.Basis = "inferred"
 			}
-			if confirmed && len(r.Candidates) == 1 && !st.MAC.IsZero() && st.MAC.Unicast() {
+			if confirmed && c.DeviceKey != "" && len(r.Candidates) == 1 && !st.MAC.IsZero() && st.MAC.Unicast() {
 				targets[c.DeviceKey] = endpointDevice{at: c.ObservedAt}
 			}
 			d.authorization(c, st, step, confirmed && len(r.Candidates) == 1)
@@ -557,7 +621,7 @@ func (d *Diagnosis) verifiedConfigurations(ctx context.Context, path, id string,
 		if !q.regionalSelector().Match(m.Device) {
 			continue
 		}
-		if m.Receipt.Source != cache.SourceCollected || len(m.Capture.Outputs) != 1 {
+		if m.Receipt.Source != cache.SourceCollected || m.Receipt.IdentityConflict() || m.Receipt.DeviceKey() != o.DeviceKey || m.Capture.Host.Unmap() != m.Device.Mgmt.Unmap() || len(m.Capture.Outputs) != 1 {
 			d.gap("baseline.receipt_unverified")
 			continue
 		}

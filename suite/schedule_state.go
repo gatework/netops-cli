@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/patrol"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/runs"
 )
@@ -100,8 +101,7 @@ func (h *attemptHistory) Last(ctx context.Context, name string, n int) ([]job.Ru
 
 func (h *attemptHistory) Record(ctx context.Context, r job.Run) error {
 	// Preflight refusals never overwrite a real attempt or extend its timer.
-	switch r.Summary {
-	case "backoff", "policy_changed", "history_error", "publication_timeout", "publication_cancelled":
+	if patrol.IsDispatchSkip(r.Summary) {
 		return nil
 	}
 	return h.update(ctx, r.Job, func(s *scheduleState, task collectionTask) error {

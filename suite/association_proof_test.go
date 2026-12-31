@@ -70,8 +70,10 @@ func TestStationPathNeedsCompleteUniqueProof(t *testing.T) {
 			}
 			r.join(q, doc)
 			want := 0
-			if id == "ok" {
-				want = 1
+			// Even a complete client table cannot bind a same-named AP without
+			// a hardware witness and an explicit local forwarding observation.
+			if id == "ok" && !slices.ContainsFunc(doc.issues, func(issue input) bool { return issue["code"] == "wireless.uplink_unverified" }) {
+				t.Fatal("missing AP proof was not reported")
 			}
 			if len(r.Junctions) != want {
 				t.Fatalf("joins %v gaps %v", r.Junctions, doc.issues)

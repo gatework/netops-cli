@@ -27,7 +27,7 @@ func assistantView(catalog []operator.Operation) []operator.Operation {
 	ops := slices.DeleteFunc(catalog, swteleop.HumanOnly)
 	for i, item := range ops {
 		switch item.ID {
-		case "netops.path", "netops.locate", "netops.diagnose":
+		case "netops.path", "netops.locate", "netops.diagnose", endpointID:
 			ops[i].Invoke = func(ctx context.Context, args input) (input, error) {
 				return item.Invoke(context.WithValue(ctx, assistantKey{}, true), args)
 			}

@@ -24,7 +24,7 @@ func diagnoseOperation() operator.Operation {
 		props[key] = input{"type": "string", "minLength": 1, "maxLength": 128}
 	}
 	for _, key := range []string{"select", "exclude", "collection"} {
-		props[key] = input{"type": "array", "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
+		props[key] = input{"type": "array", "minItems": 1, "items": input{"type": "string", "minLength": 1}, "maxItems": 256}
 	}
 	return operator.Operation{
 		ID: "netops.diagnose", Route: []string{"netops", "diagnose"}, Usage: "netops diagnose TARGET", Effect: "read",
@@ -36,6 +36,9 @@ func diagnoseOperation() operator.Operation {
 }
 
 func invokeDiagnosis(ctx context.Context, in input) (input, error) {
+	if err := validateQueryScope(in); err != nil {
+		return nil, err
+	}
 	req := DiagnoseRequest{Environment: property(in, "environment"), Target: property(in, "target"), To: property(in, "to"), SourceVRF: property(in, "src-vrf"), DestinationVRF: property(in, "dst-vrf")}
 	if err := req.SrcScope.decode(in, "src"); err != nil {
 		return nil, err
@@ -100,6 +103,9 @@ func diagnoseCommand(program string) *cobra.Command {
 	cmd := &cobra.Command{Use: "diagnose IP或MAC", Short: "诊断终端接入、认证、基线和转发路径", GroupID: "network", Args: cobra.ExactArgs(1),
 		Example: "  netops diagnose 192.0.2.10\n  netops diagnose 192.0.2.10 --to 203.0.113.8\n  netops diagnose 192.0.2.10 --collection swtele=ID --collection wireless=ID\n  netops diagnose 192.0.2.10 --collect --select site=hq",
 		RunE: func(c *cobra.Command, args []string) error {
+			if err := validateQueryFlags(c); err != nil {
+				return err
+			}
 			req.Target = args[0]
 			req.Environment, _ = c.Flags().GetString("environment")
 			if err := collectionScope(&req, collect, all); err != nil {
@@ -152,6 +158,7 @@ func diagnoseCommand(program string) *cobra.Command {
 	f.BoolVar(&all, "all", false, "补采整个环境，可用 --exclude 排除设备")
 	f.BoolVar(&collect, "collect", false, "只读补采有证据缺口的来源并生成新批次")
 	ncli.SetResultSchema(cmd, "netops.diagnose.v1")
+	cmd.AddCommand(endpointCommand())
 	return cmd
 }
 
