@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## v0.30.0（2026-12-31）
+
+- 接入 SWTele v0.32.0。运行 `netops swtele` 查看值班摘要，输入 IP、MAC、设备名或设备加端口进行查询。帮助与下一步保留套件入口。
+- 使用 `netops swtele maintenance edge01 Po1 --each-member` 逐根推演，省略 `--each-member` 表示整组退出。检修与诊断遇到同名目标时提供候选。脚本应保留退出码 1 的部分结果，并检查 JSON 的 `status`。
+
 ## v0.29.0（2026-12-30）
 
 - 统一入口增加无线值班、覆盖和主备复核命令，直接输入 IP、MAC 或 AP 名称可查本地记录。缺证时沿用固定批次复查。
