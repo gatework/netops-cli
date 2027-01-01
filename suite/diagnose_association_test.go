@@ -66,7 +66,7 @@ func TestDiagnosisRequiresVerifiedSwitchPolicyTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := ac.StationDiagnosis{AssociationVerified: true, Associations: wireless.AssociationReport{
-		Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: now}},
+		Subject: mac.String(), CollectionID: "ac", Controllers: []wireless.AssociationController{{DeviceKey: "controller", Status: evidence.StatusComplete, ObservedAt: now}},
 		Candidates: []wireless.AssociationCandidate{{DeviceKey: "controller", ObservationID: "obs-ac", ObservedAt: now, AP: "AP-1", Attachment: wireless.AssociationAttachment{MAC: wireless.MAC{2, 1}, ObservedAt: now, ObservationID: "obs-ap", Forwarding: wireless.ForwardAtAP}, Stations: []wireless.AssociatedStation{{MAC: station, VLAN: 20}}}},
 	}}
 	for _, tc := range []struct {
@@ -111,7 +111,7 @@ func TestAPPortDoesNotImplyClientAttachment(t *testing.T) {
 			p := access.Port{Mgmt: "192.0.2.1", Interface: "Eth1/1", VLAN: 100, Up: true, ObservedAt: at, RoleObservedAt: at, Peers: []access.Peer{peer}}
 			loc := access.Location{IP: netip.MustParseAddr("192.0.2.10"), MAC: swtele.MAC(stationMAC), Confidence: access.Exact, Access: []access.Port{p}}
 			l := telemetry.CollectionLocation{AccessChecked: true, AccessDeviceID: "leaf", CollectionID: "sw", Status: "ok", Location: loc, AccessPort: telemetry.PortObservation{DeviceKey: "edge", Interface: p.Interface, State: "up", ObservedAt: at}, Members: []telemetry.PathMember{{DeviceKey: "edge", Management: p.Mgmt, Evidence: []string{"fdb"}}}, Uplinks: []telemetry.PortObservation{{DeviceKey: "edge", Interface: "Eth1/2", State: "up"}}}
-			a := ac.StationDiagnosis{AssociationVerified: true, Associations: wireless.AssociationReport{Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: at}}, Candidates: []wireless.AssociationCandidate{{DeviceKey: "controller", AP: "ap1", ObservationID: "station", ObservedAt: at, Attachment: wireless.AssociationAttachment{ObservationID: "ap", MAC: apMAC, ObservedAt: at, Forwarding: wireless.ForwardAtAP}, Stations: []wireless.AssociatedStation{{MAC: stationMAC, VLAN: 100}}}}}}
+			a := ac.StationDiagnosis{AssociationVerified: true, Associations: wireless.AssociationReport{Controllers: []wireless.AssociationController{{DeviceKey: "controller", Status: evidence.StatusComplete, ObservedAt: at}}, Candidates: []wireless.AssociationCandidate{{DeviceKey: "controller", AP: "ap1", ObservationID: "station", ObservedAt: at, Attachment: wireless.AssociationAttachment{ObservationID: "ap", MAC: apMAC, ObservedAt: at, Forwarding: wireless.ForwardAtAP}, Stations: []wireless.AssociatedStation{{MAC: stationMAC, VLAN: 100}}}}}}
 			switch scenario {
 			case "wireless_absent":
 				a = ac.StationDiagnosis{}

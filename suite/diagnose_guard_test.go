@@ -48,6 +48,7 @@ func TestUnsupportedConfigurationStopsEveryDomain(t *testing.T) {
 
 func TestDiagnosisClockBoundary(t *testing.T) {
 	root := diagnosisRoot(t)
+	diagnosisInventory(t, primaryAC)
 	req := DiagnoseRequest{Environment: "lab", Target: "192.0.2.10"}
 	sample := time.Now().UTC()
 	publishStation(t.Context(), t, root, "valid", "AP1", sample.Add(-time.Minute))

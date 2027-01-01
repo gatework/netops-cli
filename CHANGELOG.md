@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## v0.32.0（2027-01-01）
+
+- `netops diagnose` 支持无线账号、症状和报障时段，结果升为 v2。新增控制器覆盖核验与 AP 硬件、时段交叉核验。保留 `netops diagnose endpoint` 入口，迁移说明见[无线报障诊断](docs/diagnose.md)。
+- 为 netops baseline change --verify-runtime 提供固定配置与 SWTele 时钟观测的离线解码能力，复用 clock-check 的判定，不隐式采集。
+- 巡检增加事件查询与交接复核，保留只读默认行为。
+- `netops.patrol`、`wireless.patrol`、`wireless.assessment.list`、`wireless.redundancy` 和 `netops.diagnose` 的结果升级为 v2。脚本请按 `operation` 和 `result_version` 分流。
+
 ## v0.31.0（2026-12-31）
 
 - 新增 `netops diagnose endpoint` 与 `netops review`，联查事发时段、当前接入、认证、上联和第一跳网关，支持固定批次复核。

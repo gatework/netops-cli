@@ -67,7 +67,7 @@ func TestEndpointWirelessFindings(t *testing.T) {
 			}
 			result := ac.StationDiagnosis{
 				AssociationVerified: tc.name != "controller not confirmed",
-				Associations:        wireless.AssociationReport{CollectionID: "batch", Controllers: []wireless.AssociationController{{Status: evidence.StatusComplete, ObservedAt: at}}, Candidates: []wireless.AssociationCandidate{c}},
+				Associations:        wireless.AssociationReport{CollectionID: "batch", Controllers: []wireless.AssociationController{{DeviceKey: "controller", Status: evidence.StatusComplete, ObservedAt: at}}, Candidates: []wireless.AssociationCandidate{c}},
 				Reports:             []diagnose.Report{report},
 			}
 			d := endpointAccess{wireless: make(map[int]endpointFinding)}

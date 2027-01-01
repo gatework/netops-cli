@@ -16,6 +16,21 @@ firemon patrol --detail
 
 六个独立入口也可写成 `netops <模块> patrol`。总览按域查询用 `--module`，指定区域时同时选 fabric。所有巡检均离线读取已有记录，不采集、不核销、不执行整改。新环境用 `netops settings init --environment lab` 显式创建配置。已有文件保留。
 
+## 同一批 AP 告警先查哪一条
+
+```sh
+netops patrol --detail
+netops patrol --event "$REF" --detail
+netops patrol --module wireless --focus ap --issues
+netops patrol --module wireless --before "$BEFORE" --after "$AFTER" --event "$REF" --json
+```
+
+从明细复制 `e_` 开头的单条事件引用或 `g_` 开头的本批次关联组引用。事件按同一环境、规则和稳定对象追踪。先看有影响证据的 P1，再看 P2。P3 中要区分证据缺失、影响待核与本轮规则通过。事件消失不能确认恢复。`event.basis` 的 `saved` 代表已保存的评估或常规调度依据，`preview` 代表离线预览，均不在查询时新增记录。
+
+关联在授权范围内、筛选和分页之前计算。组内数字是原告警条数，同设备、同对象、同清单站点与同上联的组可能重叠。只查无线时没有交换机联查。需要核对共同上联时使用不限定模块的 `netops patrol`，保留原环境和调度回执。
+
+只有无线和 SWTele 都获准读取、常规轮次通过校验，且 AP 的 MAC、转发表、接入口和唯一上联在五分钟内相互吻合，才关联上联。每次最多重放八个不同 AP 的位置。超出时显示 `uplink_join_budget`，保留全部告警，整批暂不归并上联。可用 `netops locate` 按报障 AP 的 MAC 单独核实。共同上联只提供排查方向。
+
 ## 先核对本轮依据
 
 - 只有常规调度进程会登记轮次。普通查询、单设备补采、专项采样和 `schedule run --once` 不会成为自动比较的基准。常规计划默认关闭，快速指标 30 分钟，其他运行态 120 分钟，运行配置 48 小时。领域规则仍可要求更短的有效期。

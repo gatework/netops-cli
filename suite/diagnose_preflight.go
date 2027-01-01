@@ -100,7 +100,7 @@ func admitRefresh(ctx context.Context, req DiagnoseRequest, previous Diagnosis, 
 		keys := map[string]bool{}
 		plan.Reason = "preview_unavailable"
 		if inv != nil && selectionErr == nil && len(req.Select) > 0 {
-			if scope, err := preview(ctx, req, mod); err == nil {
+			if scope, err := preview(ctx, req.refreshScope(), mod); err == nil {
 				plan.Reason = plan.check(ctx, inv, sel, req.Select, scope, keys)
 			} else if failure.Primary(err) == failure.CodeUnsupported || operator.ErrorIssue(err).Code == "unsupported" {
 				plan.Reason = "unsupported_capability"

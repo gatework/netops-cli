@@ -71,34 +71,40 @@ func (s inspectionScope) member(ctx context.Context, module, id string) (replay.
 	case err != nil:
 		return req, "", err
 	}
+	req = replay.Request{Ref: ref, DeviceKey: s.deviceKey, Member: m.Member}
+	return req, inspectionMemberGap(req), nil
+}
+
+func inspectionMemberGap(req replay.Request) string {
+	m := req.Member
 	receipt := m.Receipt
-	if receipt.DeviceKey() != s.deviceKey || receipt.Identity != cache.IdentityMatched || receipt.IdentityConflict() {
-		return req, "identity_unverified", nil
+	if receipt.DeviceKey() != req.DeviceKey || receipt.Identity != cache.IdentityMatched || receipt.IdentityConflict() {
+		return "identity_unverified"
 	}
 	if !receipt.Stored || receipt.Failure != "" || receipt.CloseFailure != "" || receipt.StorageFailure != "" {
-		return req, "member_incomplete", nil
+		return "member_incomplete"
 	}
 	if receipt.Source != cache.SourceCollected {
-		return req, "independent_observation_required", nil
+		return "independent_observation_required"
 	}
-	if module == "baseline" {
+	if req.Ref.Module == "baseline" {
 		if len(receipt.Dimensions) != 1 || len(receipt.Dimensions[0].Commands) != 1 {
-			return req, "receipt_unverified", nil
+			return "receipt_unverified"
 		}
 		p := receipt.Dimensions[0].Commands[0]
 		if p.Identity != cache.IdentityMatched || p.CollectionID == "" {
-			return req, "identity_unverified", nil
+			return "identity_unverified"
 		}
 	} else {
 		dev := m.Device
-		if swtele.ObservationKey(dev) != s.deviceKey || ledger.CaptureConflict(m.Capture) {
-			return req, "identity_unverified", nil
+		if swtele.ObservationKey(dev) != req.DeviceKey || ledger.CaptureConflict(m.Capture) {
+			return "identity_unverified"
 		}
 		if vendors.DriverPlatform(dev.Platform) == "" {
-			return req, "unsupported_platform", nil
+			return "unsupported_platform"
 		}
 	}
-	return replay.Request{Ref: ref, DeviceKey: s.deviceKey, Member: m.Member}, "", nil
+	return ""
 }
 
 // Resolve an opaque object only inside the fixed configuration member.
