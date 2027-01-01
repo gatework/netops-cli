@@ -7,10 +7,14 @@
 | 接班，查看各业务的检查结果 | `netops patrol` |
 | 查看无线巡检结果 | `netops wireless patrol` |
 | 查 IP 或 MAC 的位置 | `netops locate 192.0.2.10` |
+| [用户报慢或无法接入](docs/diagnose.md) | `netops diagnose 192.0.2.10 --symptom slow` |
+| 已获授权，只知道用户账号 | `netops diagnose --account demo-user --symptom connect` |
 | 排查接入异常 | `netops diagnose 192.0.2.10` |
 | 复核选定设备上次保存的检查结果 | `netops check --select site=hq` |
 
 以上命令均读取本地记录。可加 `--environment lab` 切换环境。
+
+用 `netops baseline status --pending` 查询待验设备。对已登记、完成配置与业务复查且已持久化的 NTP 整改，用 `netops baseline change --verify-runtime REGISTRATION_ID --offline` 核对已有时钟观测并保存回执。多台设备须指定 `--device-key`。配对不唯一时同时指定 `--configuration-id` 和 `--runtime-id`，不会触发采集。工单由人工关闭。
 
 用 `netops baseline check --offline --save shift-001` 固定报告，再用 `netops baseline issues list --from shift-001` 查看未结偏差，`netops baseline issues gaps --from shift-001` 排查缺证。使用配套 Baseline 候选版本。脚本仍可用 `netops evidence baseline.findings --report shift-001 --json` 获取原子数据。
 

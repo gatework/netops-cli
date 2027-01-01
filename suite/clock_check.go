@@ -103,3 +103,30 @@ func (r *clockCheck) conclude(t *taskResult) {
 		}
 	}
 }
+
+// InspectClockPair decodes only the two members pinned by Baseline in one
+// private read. Baseline owns the registration, time window and change fences.
+// Neither interactive results nor an externally supplied verdict are inputs.
+func InspectClockPair(ctx context.Context, configuration, runtime replay.Request) (syncState, comparison, gap string, err error) {
+	if configuration.Ref.Module != "baseline" || runtime.Ref.Module != "swtele" ||
+		configuration.Ref.Environment == "" || configuration.Ref.Environment != runtime.Ref.Environment ||
+		configuration.DeviceKey == "" || configuration.DeviceKey != runtime.DeviceKey ||
+		configuration.Ref.ID == "" || runtime.Ref.ID == "" || configuration.Ref.ID == runtime.Ref.ID {
+		return "", "", "identity_unverified", nil
+	}
+	r := clockCheck{SourceComparison: "unknown"}
+	t := newOutcome("clock.check")
+	for _, req := range []replay.Request{configuration, runtime} {
+		if reason := inspectionMemberGap(req); reason != "" {
+			return "", "", reason, nil
+		}
+		if _, _, reason, err := r.inspect(ctx, req, "", t); reason != "" || err != nil {
+			return "", "", reason, err
+		}
+	}
+	r.conclude(t)
+	if len(t.issues) > 0 {
+		return r.SyncObservation, r.SourceComparison, "clock_source_unverified", nil
+	}
+	return r.SyncObservation, r.SourceComparison, "", nil
+}

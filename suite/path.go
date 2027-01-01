@@ -26,6 +26,7 @@ import (
 )
 
 type pathRequest struct {
+	controllers                                    [2]wireless.ClientScope
 	policy                                         policyQuery
 	SrcScope, DstScope                             FabricScope
 	boundaries                                     store.Boundaries
@@ -258,6 +259,9 @@ func networkPath(ctx context.Context, in input) (input, error) {
 		if profile.Paths.Dir != "" {
 			ttl = profile.FastAge()
 		}
+	}
+	if _, ok := refs["wireless"]; ok && len(q.Pins) == 0 {
+		q.bindControllerScopes(ctx, profile, newDiagnosisTiming(profile, false))
 	}
 	if _, ok := refs["fabric"]; ok && len(q.Pins) == 0 {
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)

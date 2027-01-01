@@ -34,6 +34,14 @@ func diagnosisRoot(tb testing.TB) string {
 
 func publishStation(ctx context.Context, t *testing.T, root, id, ap string, at time.Time) store.Member {
 	t.Helper()
+	m := stationMember(id, ap, at)
+	if err := store.Publish(ctx, root, "lab", store.Collection{ID: id, Module: "wireless", Started: at, Finished: at, Devices: []store.Member{m}}); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func stationMember(id, ap string, at time.Time) store.Member {
 	dev := device.Device{ID: "ac1", Platform: "h3c_wireless", Mgmt: netip.MustParseAddr("192.0.2.2"), Site: "hq"}
 	raw := `display wlan client verbose
 Total number of clients: 1
@@ -70,9 +78,6 @@ Authorization VLAN : 120
 	byMAC := m.Locations[0]
 	byMAC.Subject = "02:00:5e:10:00:01"
 	m.Locations = append(m.Locations, byMAC)
-	if err := store.Publish(ctx, root, "lab", store.Collection{ID: id, Module: "wireless", Started: at, Finished: at, Devices: []store.Member{m}}); err != nil {
-		t.Fatal(err)
-	}
 	return m
 }
 

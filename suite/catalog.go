@@ -29,7 +29,7 @@ func patrolSources() []patrol.Provider {
 	return []patrol.Provider{
 		{Module: "fabric", Read: fabric.ReadPatrol},
 		{Module: "swtele", Read: swtele.ReadPatrol},
-		{Module: "wireless", Read: wireless.ReadPatrol},
+		{Module: "wireless", Read: readWirelessDuty},
 		{Module: "baseline", Read: baseline.ReadPatrol},
 		{Module: "bam", Read: bam.ReadPatrol},
 		{Module: "firemon", Read: firemon.ReadPatrol},

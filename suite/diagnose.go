@@ -29,20 +29,33 @@ import (
 type DiagnoseRequest struct {
 	SrcScope, DstScope                                 FabricScope
 	Environment, Target, To, SourceVRF, DestinationVRF string
+	Account                                            string `json:"-"`
+	Since, Until                                       string
+	Symptom, PolicySnapshot, Service                   string
 	Select, Exclude, Collections                       []string
 }
 
 // Diagnosis contains observations, not a claim that a packet traversed a path.
 type Diagnosis struct {
-	Previews    []CollectionPreview `json:"collection_previews,omitempty"`
-	Target      string              `json:"target"`
-	To          string              `json:"to,omitempty"`
-	Environment string              `json:"environment"`
-	Status      string              `json:"status"`
-	Collections []store.Run         `json:"collections"`
-	Steps       []DiagnosticStep    `json:"steps"`
-	Gaps        []string            `json:"gaps"`
-	Evidence    []string            `json:"evidence"`
+	Window             *DiagnosticWindow        `json:"window,omitempty"`
+	SymptomAssessment  SymptomAssessment        `json:"symptom_assessment"`
+	ControllerCoverage *wireless.ClientCoverage `json:"controller_coverage,omitempty"`
+	Symptom            string                   `json:"symptom"`
+	Facts              []DiagnosticClaim        `json:"facts"`
+	Exclusions         []DiagnosticClaim        `json:"exclusions"`
+	Hypotheses         []DiagnosticClaim        `json:"hypotheses"`
+	Impact             DiagnosticImpact         `json:"impact"`
+	NextSteps          []string                 `json:"next_steps"`
+	Previews           []CollectionPreview      `json:"collection_previews,omitempty"`
+	Target             string                   `json:"target"`
+	To                 string                   `json:"to,omitempty"`
+	Environment        string                   `json:"environment"`
+	Status             string                   `json:"status"`
+	Collections        []store.Run              `json:"collections"`
+	Steps              []DiagnosticStep         `json:"steps"`
+	Gaps               []string                 `json:"gaps"`
+	Evidence           []string                 `json:"evidence"`
+	byAccount          bool
 }
 
 // DiagnosticStep carries a reason code and a private-evidence reference,
@@ -57,6 +70,11 @@ type DiagnosticStep struct {
 	Kind           string    `json:"kind"`
 	Basis          string    `json:"basis"`
 	Code           string    `json:"code"`
+	Level          string    `json:"level,omitempty"`
+	Evidence       []string  `json:"evidence,omitempty"`
+	RSSI           int       `json:"rssi,omitempty"`
+	ChannelUsage   *int      `json:"channel_usage_percent,omitempty"`
+	QualityScore   *int      `json:"quality_score,omitempty"`
 	DeviceKey      string    `json:"device_key,omitempty"`
 	Interface      string    `json:"interface,omitempty"`
 	AP             string    `json:"ap,omitempty"`
@@ -78,7 +96,7 @@ func diagnosisDomains(to string) []string {
 func (req DiagnoseRequest) parse() (pathRequest, error) {
 	var q pathRequest
 	var err error
-	q.Source, err = endpointAddress("target", req.Target)
+	q.Source, err = req.source()
 	if err != nil {
 		return q, err
 	}
@@ -106,7 +124,13 @@ func (req DiagnoseRequest) parse() (pathRequest, error) {
 		return q, err
 	}
 	q.Selector = scope.selector
+	if err := q.parsePolicy(input{"source": req.Target, "destination": req.To, "policy-snapshot": req.PolicySnapshot, "service": req.Service}); err != nil {
+		return q, err
+	}
 	q.Pins, err = collectionPins(req.Collections, diagnosisDomains(req.To))
+	if err == nil && req.Account != "" && len(q.Pins) > 0 && q.Pins["wireless"] == "" {
+		return q, ncli.WithIssue(fmt.Errorf("%w: 账号回放需要指定无线采集", ncli.ErrUsage), "collection", "constraint")
+	}
 	return q, err
 }
 
@@ -160,36 +184,94 @@ func (t diagnosisTiming) check(d *Diagnosis, module string, at time.Time) {
 	}
 }
 
+func (req DiagnoseRequest) authorized(ctx context.Context) bool {
+	access := operator.DiagnosisAccessFromContext(ctx)
+	return operator.DeviceAuthorization(ctx) == nil &&
+		(!req.hasWindow() || access.StationHistory) &&
+		(req.Account == "" || access.Account) &&
+		(req.PolicySnapshot == "" && req.Service == "" || access.PolicySnapshot)
+}
+
 func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool) (Diagnosis, error) {
+	if !req.authorized(ctx) {
+		return Diagnosis{}, operator.ErrDenied
+	}
 	q, err := req.parse()
 	if err != nil {
 		return Diagnosis{}, err
 	}
-	if operator.DeviceAuthorization(ctx) != nil {
-		return Diagnosis{}, errors.New("diagnose: full source access required")
+	window, err := req.incidentWindow(time.Now())
+	if err != nil {
+		return Diagnosis{}, err
 	}
 	layout, name, path, profile, err := databaseProfile(ctx, req.Environment)
 	if err != nil {
 		return Diagnosis{}, err
 	}
 	ctx = store.WithPrivateEnvironment(ctx, name)
-	d := Diagnosis{Target: q.Source, To: q.Destination, Environment: name, Status: "ok", Collections: []store.Run{}, Steps: []DiagnosticStep{}, Gaps: []string{}, Evidence: []string{}}
-	domains := diagnosisDomains(q.Destination)
-	refs, err := selectCollections(ctx, path, q, domains)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return Diagnosis{}, err
-	}
-	if err != nil {
-		refs = nil
+	d := newDiagnosis(req, name, q.Source, q.Destination)
+	if req.hasWindow() {
+		d.Window = &window
+		at := window.End.Add(-time.Nanosecond)
+		targets := q.bindControllerScopes(ctx, profile, diagnosisTiming{asOf: at, runtimeTTL: at.Sub(window.Start)})
+		return diagnoseWindow(ctx, d, path, q, req.Account, targets)
 	}
 	timing := newDiagnosisTiming(profile, historical)
-	// A refresh pins the acquisitions produced in this request but remains a
-	// current diagnosis. Only explicit historical requests bypass the index.
+	q.bindControllerScopes(ctx, profile, timing)
+	if req.Account != "" {
+		refs, err := d.collections(ctx, path, q, []string{"wireless"}, timing)
+		if err != nil {
+			return Diagnosis{}, err
+		}
+		if err := d.resolveAccount(ctx, path, &q, refs["wireless"], req.Account, timing); err != nil {
+			return Diagnosis{}, err
+		}
+		if q.Source == "" {
+			return d.finish(ctx, timing)
+		}
+	}
+	// Keep the resolution batch pinned if a newer collection is published
+	// concurrently. Do not turn a current account query into a historical one.
+	domains := diagnosisDomains(q.Destination)
+	if req.Account != "" {
+		domains = domains[1:]
+	}
+	refs, err := d.collections(ctx, path, q, domains, timing)
+	if err != nil {
+		return Diagnosis{}, err
+	}
+	if req.Account != "" {
+		refs["wireless"] = d.Collections[0]
+	}
 	if _, ok := refs["fabric"]; ok && !historical {
 		q.boundaries, err = fabricBoundaries(ctx, layout, name)
 		if err != nil {
 			return Diagnosis{}, err
 		}
+	}
+	if q.policy.snapshot != "" {
+		q.policy.profile = profile
+		if profile == nil {
+			storage, err := layout.StorageProfile(name)
+			if err != nil {
+				return Diagnosis{}, err
+			}
+			q.policy.profile = &storage
+		}
+	}
+	if err := d.inspect(ctx, path, q, refs, timing); err != nil {
+		return Diagnosis{}, err
+	}
+	return d.finish(ctx, timing)
+}
+
+func (d *Diagnosis) collections(ctx context.Context, path string, q pathRequest, domains []string, timing diagnosisTiming) (map[string]pathCollection, error) {
+	refs, err := selectCollections(ctx, path, q, domains)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err != nil {
+		refs = map[string]pathCollection{}
 	}
 	for _, mod := range domains {
 		if len(q.Pins) > 0 && q.Pins[mod] == "" {
@@ -209,24 +291,29 @@ func diagnoseEndpoint(ctx context.Context, req DiagnoseRequest, historical bool)
 		if ref.Finished.IsZero() {
 			d.gap(mod + ".incomplete_collection")
 		} else {
-			timing.check(&d, mod, ref.Finished)
+			timing.check(d, mod, ref.Finished)
 		}
 	}
-	if err := d.inspect(ctx, path, q, refs, timing.configTTL); err != nil {
-		return Diagnosis{}, err
-	}
+	return refs, nil
+}
+
+func (d *Diagnosis) finish(ctx context.Context, timing diagnosisTiming) (Diagnosis, error) {
 	d.validateTimes()
 	for _, step := range d.Steps {
 		d.addRef(step.ObservationID)
-		timing.check(&d, step.Module, step.ObservedAt)
+		for _, ref := range step.Evidence {
+			d.addRef(ref)
+		}
+		timing.check(d, step.Module, step.ObservedAt)
 	}
 	if len(d.Steps) == 0 {
 		d.gap("no_endpoint_evidence")
 	}
+	d.summarize()
 	if err := ctx.Err(); err != nil {
 		return Diagnosis{}, err
 	}
-	return d, nil
+	return *d, nil
 }
 
 // Never turn a sequence of observations of different network states into a single path.
@@ -290,14 +377,9 @@ type endpointDevice struct {
 	port string
 }
 
-func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration) error {
-	if _, err := d.inspectSources(ctx, path, q, refs, configTTL, nil); err != nil {
-		return err
-	}
-	if q.Destination != "" {
-		return d.trace(ctx, path, q, refs)
-	}
-	return nil
+func (d *Diagnosis) inspect(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, timing diagnosisTiming) error {
+	_, err := d.inspectSources(ctx, path, q, refs, timing, nil)
+	return err
 }
 
 // endpointAccess keeps the station assessment attached to its step without
@@ -320,17 +402,17 @@ type endpointFinding struct {
 
 func (d *endpointAccess) inspectAccess(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration) (telemetry.CollectionLocation, error) {
 	d.wireless = make(map[int]endpointFinding)
-	return d.inspectSources(ctx, path, q, refs, configTTL, &d.endpointDetails)
+	return d.inspectSources(ctx, path, q, refs, diagnosisTiming{configTTL: configTTL}, &d.endpointDetails)
 }
 
-func (d *Diagnosis) inspectSources(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, configTTL time.Duration, details *endpointDetails) (telemetry.CollectionLocation, error) {
+func (d *Diagnosis) inspectSources(ctx context.Context, path string, q pathRequest, refs map[string]pathCollection, timing diagnosisTiming, details *endpointDetails) (telemetry.CollectionLocation, error) {
 	extended := details != nil
 	var l telemetry.CollectionLocation
 	targets := map[string]endpointDevice{}
 	var station ac.StationDiagnosis
 	if r, ok := refs["wireless"]; ok {
 		result, err := ac.DiagnoseStation(ctx, ac.AssociationRequest{
-			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: q.regionalSelector(),
+			DBPath: path, CollectionID: r.ID, Subject: q.Source, Selector: sourceSelector(q), Scope: q.controllers[0],
 		})
 		if err != nil {
 			return l, err
@@ -338,19 +420,21 @@ func (d *Diagnosis) inspectSources(ctx context.Context, path string, q pathReque
 		station = result
 		d.inspectStation(station, targets, details)
 		if extended {
-			d.inspectAP(station)
-			if len(result.Associations.Candidates) == 1 {
-				c := result.Associations.Candidates[0]
-				if len(c.Stations) == 1 && q.SrcScope.VLAN > 0 && c.Stations[0].VLAN != q.SrcScope.VLAN {
-					delete(targets, c.DeviceKey)
-					d.gap("wireless.vlan_scope_conflict")
+			d.inspectEndpointAP(station, q, targets)
+		} else {
+			if d.requiresStation(station) && (!station.AssociationVerified || len(targets) == 0 || !d.validStationTime(timing)) {
+				d.gap("wireless.station_unverified")
+				if isAssistant(ctx) || d.byAccount {
+					d.projectStation(station)
 				}
+				return l, nil
 			}
+			d.registration(ctx, path, q, station, timing)
 		}
 	}
 	if ref, ok := refs["swtele"]; ok {
 		var err error
-		l, err = telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, InspectAccess: extended, VLAN: q.SrcScope.VLAN, VRF: q.SourceVRF, Selector: q.regionalSelector()})
+		l, err = telemetry.LocateCollection(ctx, telemetry.LocateCollectionRequest{DBPath: path, CollectionID: ref.ID, Target: q.Source, InspectAccess: extended, VLAN: q.SrcScope.VLAN, VRF: q.SourceVRF, Selector: sourceSelector(q)})
 		if err != nil {
 			return l, err
 		}
@@ -362,16 +446,38 @@ func (d *Diagnosis) inspectSources(ctx context.Context, path string, q pathReque
 		d.gap("wireless.uplink_unverified")
 	}
 	if r, ok := refs["baseline"]; ok {
-		if err := d.checkBaseline(ctx, path, r, targets, q, configTTL); err != nil {
+		if err := d.checkBaseline(ctx, path, r, targets, q, timing.configTTL); err != nil {
 			return l, err
 		}
 	}
 	// Endpoint judgements and handoff digests always use the same scoped
 	// AP keys. Only the local display layer keeps the corresponding names.
-	if extended || isAssistant(ctx) {
+	if extended || isAssistant(ctx) || d.byAccount {
 		d.projectStation(station)
 	}
+	if !extended && q.Destination != "" {
+		return l, d.trace(ctx, path, q, refs)
+	}
 	return l, nil
+}
+
+// A path between two IPs can be entirely wired. A rejected wireless
+// identity cannot be used as a shortcut to the wired endpoint.
+func (d *Diagnosis) requiresStation(station ac.StationDiagnosis) bool {
+	return d.wirelessTicket() && (d.To == "" || len(station.Associations.Candidates) > 0 || d.byAccount)
+}
+
+func (d *Diagnosis) inspectEndpointAP(station ac.StationDiagnosis, q pathRequest, targets map[string]endpointDevice) {
+	d.inspectAP(station)
+	candidates := station.Associations.Candidates
+	if len(candidates) != 1 || q.SrcScope.VLAN <= 0 {
+		return
+	}
+	c := candidates[0]
+	if len(c.Stations) == 1 && c.Stations[0].VLAN != q.SrcScope.VLAN {
+		delete(targets, c.DeviceKey)
+		d.gap("wireless.vlan_scope_conflict")
+	}
 }
 
 func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[string]endpointDevice, details *endpointDetails) {
@@ -383,6 +489,10 @@ func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[strin
 			}
 		}
 	}
+	d.noteCoverage(station.ClientCoverage())
+	for _, id := range result.TunnelEvidence {
+		d.addRef(id)
+	}
 	stationConfirmed := result.AssociationVerified && completeControllers(station)
 	for _, reason := range result.Reasons {
 		d.gap("wireless." + reason)
@@ -390,7 +500,10 @@ func (d *Diagnosis) inspectStation(result ac.StationDiagnosis, targets map[strin
 	if !result.Complete && len(result.Reasons) == 0 {
 		d.gap("wireless.incomplete")
 	}
-	d.association(station, targets, stationConfirmed)
+	d.association(station, targets, stationConfirmed, result.TunnelEvidence)
+	if d.uncertainControllers() {
+		return
+	}
 	d.stationFindings(result, details)
 }
 
@@ -398,7 +511,13 @@ func (d *Diagnosis) stationFindings(result ac.StationDiagnosis, details *endpoin
 	station := result.Associations
 	for _, rep := range result.Reports {
 		for _, finding := range rep.Findings {
-			step := DiagnosticStep{Module: "wireless", Collection: station.CollectionID, Kind: string(finding.Layer), Basis: "inferred", Code: string(finding.Code)}
+			step := DiagnosticStep{Module: "wireless", Collection: station.CollectionID, Kind: string(finding.Layer), Basis: "inferred", Code: string(finding.Code), Level: finding.Level.String()}
+			if finding.Code == diagnose.CodeQuality && rep.Signal.RSSI > 0 {
+				step.RSSI, step.QualityScore = rep.Signal.RSSI, &rep.Quality.Total
+				if rep.Signal.ChannelUsageStatus == "measured" {
+					step.ChannelUsage = rep.Signal.ChannelUsage
+				}
+			}
 			if len(station.Candidates) == 1 {
 				c := station.Candidates[0]
 				step.ObservedAt, step.DeviceKey, step.ObservationID = c.ObservedAt, c.DeviceKey, c.ObservationID
@@ -482,16 +601,16 @@ func (d *Diagnosis) inspectSwitch(l telemetry.CollectionLocation, result ac.Stat
 	}
 	if len(station.Candidates) > 0 && allowPolicy {
 		member, _ := join.switchMember(port.Mgmt)
-		d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", DeviceKey: member.DeviceKey, Collection: l.CollectionID, Kind: "ap_uplink", Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.RoleObservedAt, ObservationID: l.AccessNeighbor})
+		d.Steps = append(d.Steps, DiagnosticStep{Module: "swtele", DeviceKey: member.DeviceKey, Collection: l.CollectionID, Kind: "ap_uplink", Evidence: join.Junctions[0].Evidence, Basis: "observed", Code: "station_mac_vlan_and_advertised_ap", Interface: port.Interface, AP: station.Candidates[0].AP, VLAN: port.VLAN, ObservedAt: port.RoleObservedAt, ObservationID: l.AccessNeighbor})
 	}
 }
 
-func (d *Diagnosis) association(r wireless.AssociationReport, targets map[string]endpointDevice, confirmed bool) {
+func (d *Diagnosis) association(r wireless.AssociationReport, targets map[string]endpointDevice, confirmed bool, tunnelEvidence []string) {
 	if len(r.Candidates) > 1 {
 		d.gap("wireless.multiple_associations")
 	}
 	for _, c := range r.Candidates {
-		step := DiagnosticStep{Module: "wireless", Collection: r.CollectionID, Kind: "association", Basis: "observed", Code: "station", DeviceKey: c.DeviceKey, AP: c.AP, ObservedAt: c.ObservedAt, ObservationID: c.ObservationID}
+		step := DiagnosticStep{Module: "wireless", Collection: r.CollectionID, Kind: "association", Basis: "observed", Code: "station", DeviceKey: c.DeviceKey, AP: c.AP, ObservedAt: c.ObservedAt, ObservationID: c.ObservationID, Evidence: tunnelEvidence}
 		if len(c.Stations) != 1 || c.ObservationID == "" || c.ObservedAt.IsZero() {
 			d.gap("wireless.station_unverified")
 			step.Basis = "inferred"
@@ -697,6 +816,7 @@ func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs 
 	if err := report.joinScoped(ctx, path, q, doc); err != nil {
 		return err
 	}
+	d.pathClaims(ctx, q, &report, doc)
 	for _, issue := range doc.issues {
 		d.gap(property(issue, "code"))
 	}
@@ -706,7 +826,7 @@ func (d *Diagnosis) trace(ctx context.Context, path string, q pathRequest, refs 
 	if doc.status == "findings" {
 		d.Status = "findings"
 	}
-	if isAssistant(ctx) {
+	if isAssistant(ctx) || d.byAccount {
 		report.projectWireless()
 	}
 	for _, s := range report.segments() {
